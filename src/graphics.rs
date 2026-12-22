@@ -1,7 +1,17 @@
 //! Decode Kitty APCs in isolation. No source command or compressed image is
 //! copied to the outer tty. Only direct, validated RGB(A) pixels are uploaded.
 use crate::backend::Size;
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use base64::{
+    Engine, alphabet,
+    engine::{
+        DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    },
+};
+const B64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 use flate2::read::ZlibDecoder;
 use ratatui::layout::Rect;
 use std::{
@@ -15,7 +25,8 @@ use std::{
 };
 
 const LIMIT: usize = 16 * 1024 * 1024;
-const MAX_APC: usize = 128 * 1024;
+// icat emits 128 KiB of payload per chunk in addition to its control header.
+const MAX_APC: usize = 128 * 1024 + 4096;
 static NEXT: AtomicU32 = AtomicU32::new(0x430000);
 fn next() -> u32 {
     NEXT.fetch_add(1, Ordering::Relaxed)

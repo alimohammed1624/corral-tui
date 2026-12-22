@@ -3,7 +3,10 @@
 //! publishes an authoritative Tree (including changes since List) and subsequent
 //! replacements. On Attach send Reset, zero or more Replay chunks, then Live,
 //! or a full Grid then patches. Never interleave replay with live output.
-//! Detach stops output. Reconnect publishes Connected and a fresh Tree, and
+//! Visibility(id, None) releases input/size ownership but keeps receiving
+//! output. Visibility(id, Some(size)) resumes a cached stream without replay
+//! or implicit focus. Never resize or claim a hidden stream. Detach stops output.
+//! Reconnect publishes Connected and a fresh Tree, and
 //! invalidates attachments. Dropping the request channel ends the actor.
 pub mod demo;
 pub mod herdr;
@@ -141,11 +144,40 @@ pub enum Target {
     Tab(Id),
     Pane(Id),
 }
+impl Target {
+    /// An empty session is distinct from a missing target.
+    pub fn terminals(&self, tree: &[Session]) -> Option<std::collections::HashSet<Id>> {
+        let mut tabs = tree.iter().flat_map(|s| &s.tabs);
+        let pane_ids = |t: &Tab| {
+            t.root
+                .panes()
+                .into_iter()
+                .map(|p| p.id.clone())
+                .collect::<Vec<_>>()
+        };
+        match self {
+            Self::Session(id) => Some(
+                tree.iter()
+                    .find(|s| &s.id == id)?
+                    .tabs
+                    .iter()
+                    .flat_map(pane_ids)
+                    .collect(),
+            ),
+            Self::Tab(id) => Some(pane_ids(tabs.find(|t| &t.id == id)?).into_iter().collect()),
+            Self::Pane(id) => tabs
+                .any(|t| t.root.panes().iter().any(|p| &p.id == id))
+                .then(|| std::collections::HashSet::from([id.clone()])),
+        }
+    }
+}
 #[derive(Debug)]
 pub enum Request {
     List,
     Subscribe,
     Attach(Id, Size),
+    /// None hides a cached stream. Some(size) is visible again, not a claim.
+    Visibility(Id, Option<Size>),
     Detach(Id),
     Input(Id, Vec<u8>),
     /// Mouse reports can be produced without selecting the pane.
@@ -157,7 +189,14 @@ pub enum Request {
     Resize(Id, Size),
     CreateSession,
     CreateTab(Id),
-    Close(Target),
+    /// Verify the complete set of namespaced pane IDs against a fresh server
+    /// view at execution time. Reject a vanished target or mismatched membership.
+    Close {
+        target: Target,
+        expected: std::collections::HashSet<Id>,
+        /// Version bound to the tree at prompt creation.
+        version: Option<u64>,
+    },
     Rename(Target, String),
     Split(Id, Axis),
     /// Explicit user selection only, never implicit initial focus.
@@ -168,7 +207,11 @@ pub enum Request {
 #[derive(Debug)]
 pub enum Event {
     Connection(Connection),
+    /// When available, immediately precedes the one Tree it describes.
+    TreeVersion(u64),
     Tree(Vec<Session>),
+    /// Persistent backend-specific tree diagnostic. None signals recovery.
+    TreeProblem(Option<String>),
     Terminal(Id, Output),
     /// In-order PTY size change. Keep the emulator independent of the viewport.
     Size(Id, Size),
@@ -231,6 +274,7 @@ pub struct Modes {
     pub bracketed_paste: bool,
     pub focus: bool,
     pub alternate: bool,
+    pub alternate_scroll: bool,
     pub mouse: Mouse,
     pub sgr_mouse: bool,
     pub utf8_mouse: bool,

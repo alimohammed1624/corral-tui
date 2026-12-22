@@ -33,6 +33,7 @@ pub struct Model {
     pub seq: u64,
     pub version: u64,
     pub layout: Arc<Layout>,
+    pub document: Option<Arc<crate::Document>>,
     /// If the app changes schema, keep reporting terminals independently.
     pub layout_error: Option<String>,
     pub terminals: BTreeMap<String, Arc<Terminal>>,
@@ -51,13 +52,13 @@ impl Model {
     async fn refresh(&mut self, c: &Client) -> Result<()> {
         let doc = c.doc_get(LAYOUT).await?;
         self.version = doc.version;
-        match Layout::parse(&doc.value) {
+        match Layout::project(&doc.value) {
             Ok(layout) => {
+                self.document = Some(Arc::new(doc));
                 self.layout = Arc::new(layout);
                 self.layout_error = None;
             }
             Err(e) => {
-                self.layout = Arc::default();
                 self.layout_error = Some(e.to_string());
             }
         }

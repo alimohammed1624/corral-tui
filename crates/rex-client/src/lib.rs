@@ -41,6 +41,8 @@ pub enum Error {
     Disconnected,
     #[error("timed out; request may have run")]
     Timeout,
+    #[error("Selection changed, review and try again")]
+    SelectionChanged,
     #[error("client queue full")]
     Busy,
     #[error("size limit exceeded")]

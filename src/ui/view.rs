@@ -1,6 +1,7 @@
 use super::*;
 use ratatui::{
     Frame,
+    buffer::CellDiffOption,
     layout::Margin,
     style::{Color, Style, Styled},
     widgets::{Block, Clear},
@@ -47,54 +48,79 @@ fn agent(a: Agent) -> (&'static str, Color) {
         Agent::Unknown => ("· unknown", Color::DarkGray),
     }
 }
+fn viewport_size(rect: Rect, cell: (u16, u16)) -> Size {
+    let r = inner(rect);
+    let mut size = Size::new(r.width, r.height);
+    (size.cell_width, size.cell_height) = cell;
+    size
+}
 impl App {
     fn sync_panes(&mut self) {
-        self.attached.retain(|id, _| {
-            if self.tiles.panes.iter().any(|(key, _)| key == id) {
-                return true;
+        // Keep only recently seen streams warm. Some servers cannot replay
+        // graphics. Hidden streams relinquish size ownership immediately.
+        for id in self.attached.keys() {
+            if !self.hidden.contains(id)
+                && !self.tiles.panes.iter().any(|(key, _)| key == id)
+                && let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend)
+            {
+                self.hidden.push_back(id.clone());
+                self.outbox.push((i, Request::Visibility(id.clone(), None)));
             }
-            if let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) {
-                self.outbox.push((i, Request::Detach(id.clone())));
+        }
+        const MAX_HIDDEN: usize = 8;
+        self.hidden.retain(|id| {
+            if let Some((_, rect)) = self.tiles.panes.iter().find(|(key, _)| key == id) {
+                let size = viewport_size(*rect, self.cell);
+                self.attached.insert(id.clone(), size);
+                self.outbox
+                    .push((self.active, Request::Visibility(id.clone(), Some(size))));
+                false
+            } else {
+                true
             }
-            self.screens.remove(id);
-            false
         });
+        while self.hidden.len() > MAX_HIDDEN {
+            let id = self.hidden.pop_front().unwrap();
+            self.attached.remove(&id);
+            self.screens.remove(&id);
+            if let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) {
+                self.outbox.push((i, Request::Detach(id)));
+            }
+        }
         let i = self.active;
         let Some(s) = self.servers.get(i) else { return };
         if !s.loaded || !matches!(s.connection, Connection::Connected) {
             return;
         }
         for (id, rect) in &self.tiles.panes {
-            let r = inner(*rect);
-            let mut size = Size::new(r.width, r.height);
-            (size.cell_width, size.cell_height) = self.cell;
-            let screen = self
-                .screens
+            let size = viewport_size(*rect, self.cell);
+            self.screens
                 .entry(id.clone())
                 .or_insert_with(|| Screen::new(size));
             if let Some(old) = self.attached.get_mut(id) {
                 if size != *old && s.supports(Cap::RESIZE) {
                     *old = size;
-                    // The demo's PTY accepts the exact local viewport. Server
-                    // streams instead carry their own ordered Event::Size.
-                    if self.local_demo {
-                        screen.resize(size);
-                    }
                     self.outbox.push((i, Request::Resize(id.clone(), size)));
                 }
             } else {
                 self.attached.insert(id.clone(), size);
                 self.outbox.push((i, Request::Attach(id.clone(), size)));
-                if self.pending_focus.as_ref() == Some(id) && s.supports(Cap::FOCUS) {
-                    self.pending_focus = None;
-                    self.outbox.push((i, Request::Focus(id.clone())));
+            }
+            if self.pending_focus.as_ref() == Some(id) && s.supports(Cap::FOCUS) {
+                self.pending_focus = None;
+                self.outbox.push((i, Request::Focus(id.clone())));
+                if self.screens[id].modes().focus {
+                    self.outbox
+                        .push((i, Request::FocusReport(id.clone(), true)));
                 }
             }
         }
     }
     pub fn draw(&mut self, f: &mut Frame) {
         self.draws.clear();
+        self.underlines.clear();
         self.links.clear();
+        self.tree_area = Rect::default();
         self.cursor = None;
         self.dirty = false;
         let area = f.area();
@@ -127,6 +153,7 @@ impl App {
                     Connection::Connecting => "Connecting…".into(),
                     Connection::Reconnecting => "Reconnecting…".into(),
                     Connection::Disconnected(reason) => format!("Disconnected · {reason}"),
+                    Connection::Connected if s.problem.is_some() => s.problem.clone().unwrap(),
                     Connection::Connected if !s.loaded => "Loading sessions…".into(),
                     _ if self.selected_session().is_some() => {
                         format!("No terminal tabs · Ctrl-{} c to create a tab", self.prefix)
@@ -173,7 +200,13 @@ impl App {
                 i,
                 first,
             ));
+            if let Some(problem) = &host.problem {
+                lines.push((format!(" ! {problem}"), Style::default().yellow(), i, None));
+            }
             for s in &host.sessions {
+                if self.focus.as_ref() == Some(&s.id) {
+                    selected = lines.len();
+                }
                 lines.push((
                     format!("   {}", s.title),
                     Style::default().bold(),
@@ -268,17 +301,31 @@ impl App {
             }
         }
         let height = f.area().height - 2;
-        let start = (selected + 1).saturating_sub(height as usize);
+        self.tree_area = Rect::new(0, 1, width, height);
+        let height = height as usize;
+        let last = lines.len().saturating_sub(height);
+        if self.reveal_selection {
+            self.tree_start = self
+                .tree_start
+                .clamp((selected + 1).saturating_sub(height), selected);
+            self.reveal_selection = false;
+        }
+        self.tree_start = self.tree_start.min(last);
+        let start = self.tree_start;
         line(f, Rect::new(0, 0, width, 1), "  corral", accent());
-        for (n, (name, style, i, id)) in lines
-            .into_iter()
-            .skip(start)
-            .take(height as usize)
-            .enumerate()
-        {
+        // Scrolling is independent of focus. Pin an offscreen selection
+        // at the nearer edge so even the first and last item can stay active.
+        for n in 0..height.min(lines.len()) {
+            let index =
+                if n == 0 && selected < start || n + 1 == height && selected >= start + height {
+                    selected
+                } else {
+                    start + n
+                };
+            let (name, style, i, id) = &lines[index];
             let r = Rect::new(0, 1 + n as u16, width.saturating_sub(1), 1);
-            line(f, r, &name, style);
-            self.links.push((r, i, id));
+            line(f, r, name, *style);
+            self.links.push((r, *i, id.clone()));
         }
     }
     fn tabs(&mut self, f: &mut Frame, bar: Rect) {
@@ -361,6 +408,10 @@ impl App {
                     if width == 0 {
                         f.buffer_mut()[(r.x + x, r.y + y)].set_style(cell.style);
                     } else if width <= 2 && x + width as u16 <= r.width {
+                        let underline = s.underline(x + ox, y + oy);
+                        if underline > 0 {
+                            self.underlines.insert((r.x + x, r.y + y), underline);
+                        }
                         f.buffer_mut()[(r.x + x, r.y + y)]
                             .set_symbol(&cell.text)
                             .set_style(cell.style);
@@ -412,6 +463,69 @@ impl App {
             }
         }
     }
+    /// Last step before the Crossterm backend. Ratatui's normal VS16 diff
+    /// may repaint a wide glyph's trailing cell *after* the glyph. Reserve
+    /// those cells explicitly, and never let a width discrepancy shift the
+    /// next write. Only the controls generated here can enter a frame.
+    pub fn encode_frame(&self, f: &mut Frame, widths: bool) {
+        let area = f.area();
+        let buffer = f.buffer_mut();
+        for y in area.top()..area.bottom() {
+            let mut x = area.left();
+            while x < area.right() {
+                let cell = &mut buffer[(x, y)];
+                let text = cell.symbol();
+                let underline = self.underlines.get(&(x, y)).copied().unwrap_or_default();
+                if text.is_ascii() && underline == 0 {
+                    x += 1;
+                    continue;
+                }
+                let w = text.width().clamp(1, 2) as u16;
+                if x + w > area.right() || text.chars().any(char::is_control) {
+                    cell.set_symbol(" ");
+                    x += 1;
+                    continue;
+                }
+                let mut encoded = String::new();
+                // Erase both columns before drawing on terminals that cannot
+                // guarantee a glyph's width. The second column might still
+                // contain text even when this terminal draws the glyph narrow.
+                if !widths && w == 2 {
+                    encoded.push_str("\x1b[2X");
+                }
+                if underline != 0 {
+                    encoded.push_str(&format!("\x1b[4:{underline}m"));
+                }
+                let placeholder = text.starts_with('\u{10eeee}');
+                if widths && !text.is_ascii() && !placeholder {
+                    encoded.push_str(&format!("\x1b]66;w={w};{text}\x07"));
+                } else if !placeholder
+                    && text
+                        .chars()
+                        .skip(1)
+                        .any(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+                {
+                    // Legacy terminals disagree about expansion of joined
+                    // emoji. A single replacement occupies a known span.
+                    encoded.push_str(if w == 2 { "� " } else { "�" });
+                } else {
+                    encoded.push_str(text);
+                }
+                if underline != 0 {
+                    encoded.push_str("\x1b[4:1m");
+                }
+                if !text.is_ascii() && x + w < area.right() {
+                    encoded.push_str(&format!("\x1b[{};{}H", y + 1, x + w + 1));
+                }
+                cell.set_symbol(&encoded)
+                    .set_diff_option(CellDiffOption::ForcedWidth(w.try_into().unwrap()));
+                if w == 2 {
+                    buffer[(x + 1, y)].set_diff_option(CellDiffOption::Skip);
+                }
+                x += w;
+            }
+        }
+    }
     fn status(&self, f: &mut Frame, r: Rect) {
         let mut text = if self.pending {
             let split = if self.supports(Cap::SPLIT) {
@@ -432,6 +546,12 @@ impl App {
             )
         } else if let Some((msg, _)) = &self.message {
             format!(" {msg}")
+        } else if let Some(problem) = self
+            .servers
+            .get(self.active)
+            .and_then(|s| s.problem.as_ref())
+        {
+            format!(" ! {problem}")
         } else if let Some(Server {
             connection: Connection::Disconnected(reason),
             ..
@@ -456,7 +576,7 @@ impl App {
         f.buffer_mut().set_style(r, Style::default().reversed());
         line(f, r, &text, Style::default().reversed());
     }
-    fn popup(&self, f: &mut Frame) {
+    fn popup(&mut self, f: &mut Frame) {
         let area = f.area();
         let (title, mut lines, selected) = match &self.overlay {
             Overlay::Help => {
@@ -512,15 +632,29 @@ impl App {
                 vec![(format!("› {name}▏"), accent())],
                 0,
             ),
-            Overlay::Confirm(target) => {
-                let what = match target {
+            Overlay::Cancelled(reason) => (
+                "Cancelled".into(),
+                vec![
+                    (reason.to_string(), Style::default().yellow()),
+                    ("Esc or Enter to dismiss".into(), Style::default()),
+                ],
+                0,
+            ),
+            Overlay::Confirm(prompt) => {
+                let what = match prompt.target {
                     Target::Tab(_) => "tab",
                     Target::Pane(_) => "pane",
                     Target::Session(_) => "session",
                 };
                 (
                     format!("Close {what}?"),
-                    vec![("y  Close     n  Cancel".into(), Style::default().yellow())],
+                    vec![
+                        (
+                            format!("{} terminal(s) · {}", prompt.expected.len(), prompt.label),
+                            Style::default(),
+                        ),
+                        ("y  Close     n  Cancel".into(), Style::default().yellow()),
+                    ],
                     0,
                 )
             }
@@ -534,6 +668,18 @@ impl App {
             width,
             height,
         );
+        self.underlines
+            .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
+        // A wide glyph straddling the left edge must not consume the
+        // popup's border cell when the final frame is encoded.
+        if r.x > 0 {
+            for y in r.top()..r.bottom() {
+                let cell = &mut f.buffer_mut()[(r.x - 1, y)];
+                if cell.symbol().width() > 1 {
+                    cell.reset();
+                }
+            }
+        }
         f.render_widget(Clear, r);
         border(f, r, &title, true);
         let skip = (selected + 1)

@@ -1,6 +1,14 @@
 use crate::{Client, Error, ProgramStatus, Result, Session, SessionSummary, model::nullable};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+
+#[derive(Clone, Copy, Debug)]
+pub enum CloseTarget<'a> {
+    Session,
+    Window(&'a str),
+    Block(&'a str),
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreatedSession {
@@ -156,6 +164,45 @@ impl Client {
         )
         .await
     }
+    /// Check all layers, including blocks not rendered by this client. Rex
+    /// has no revision-conditional close, so do no other RPC between the
+    /// fresh view and the mutation.
+    pub async fn close_checked(
+        &self,
+        sid: &str,
+        target: CloseTarget<'_>,
+        expected: &HashSet<&str>,
+    ) -> Result<()> {
+        let fresh = self.view(sid).await?;
+        let mut actual = HashSet::new();
+        let mut found = matches!(target, CloseTarget::Session);
+        for window in &fresh.windows {
+            if let CloseTarget::Window(id) = target {
+                if id != window.window_id {
+                    continue;
+                }
+                found = true;
+            }
+            for block in window.layers.iter().flat_map(|l| &l.blocks) {
+                if let CloseTarget::Block(id) = target
+                    && id != block.block_id
+                {
+                    continue;
+                }
+                found = true;
+                actual.insert(block.block_id.as_str());
+            }
+        }
+        if !found || actual != *expected {
+            return Err(Error::SelectionChanged);
+        }
+        match target {
+            CloseTarget::Session => self.destroy(sid).await,
+            CloseTarget::Window(id) => self.close_window(sid, id).await,
+            CloseTarget::Block(id) => self.close_block(sid, id).await,
+        }
+    }
+
     pub async fn destroy(&self, sid: &str) -> Result<()> {
         self.op("session.destroy", json!({"session_id":sid})).await
     }

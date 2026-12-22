@@ -157,6 +157,10 @@ async fn streams() {
             .unwrap();
         until(&mut b, "REPAINT").await;
         assert_eq!(other.list(false).await.unwrap().terminals[0].cols, 80);
+        if b.size_control() {
+            b.prefer_size(Size { cols: 76, rows: 22 }).await.unwrap();
+            assert_eq!(other.list(false).await.unwrap().terminals[0].cols, 80);
+        }
         b.focus(true).await.unwrap();
         a.input(b"hello\r").await.unwrap();
         until(&mut b, "input=hello").await;
@@ -282,7 +286,12 @@ async fn document_cas() {
     let after = c.doc_get(LAYOUT).await.unwrap();
     let container = &after.value["spaces"][0]["tabs"][0]["root"]["children"][0];
     assert_eq!(container["type"], "column");
-    assert_eq!(container["children"][0], *old);
+    let mut inner = old.clone();
+    assert_eq!(
+        container["size"],
+        inner.as_object_mut().unwrap().remove("size").unwrap()
+    );
+    assert_eq!(container["children"][0], inner);
     assert_eq!(
         container["children"][1]["content"]["terminal"],
         second.terminal
@@ -294,13 +303,11 @@ async fn document_cas() {
         .split(&second.pane, Axis::Row, program("cat"))
         .await
         .unwrap_err();
-    let Error::Unplaced { address, .. } = failure else {
-        panic!("{failure}")
-    };
-    c.kill(&address).await.unwrap();
+    assert!(matches!(failure, Error::Layout(_)));
+    assert_eq!(c.list(false).await.unwrap().terminals.len(), 1);
     let after = c.doc_get(LAYOUT).await.unwrap();
     assert_eq!(
-        after.value["spaces"][0]["tabs"][0]["root"]["children"][0]["children"][0],
+        after.value["spaces"][0]["tabs"][0]["root"]["children"][0],
         *old
     );
     c.edit().await.unwrap().close(&first.pane).await.unwrap();
@@ -511,9 +518,10 @@ async fn group_close_and_dividers_preserve_concurrent_edits() {
         .unwrap();
     let mut doc = c.doc_get(LAYOUT).await.unwrap();
     let tab = &mut doc.value["spaces"][0]["tabs"][0];
-    let split = &mut tab["root"]["children"][0];
+    let split = &mut tab["root"];
     let id = split["id"].as_str().unwrap().to_owned();
     split["children"][0]["size"] = json!({"weight":1.0,"future":42});
+    split["children"][1]["size"] = json!({"weight":1.0});
     let shared = split["children"][1]["content"].clone();
     doc.value["spaces"][0]["tabs"]
         .as_array_mut()
@@ -530,8 +538,16 @@ async fn group_close_and_dividers_preserve_concurrent_edits() {
         .await
         .unwrap();
     let after = c.doc_get(LAYOUT).await.unwrap();
-    let size = &after.value["spaces"][0]["tabs"][0]["root"]["children"][0]["children"][0]["size"];
+    let size = &after.value["spaces"][0]["tabs"][0]["root"]["children"][0]["size"];
     assert_eq!(size, &json!({"future":42,"weight":1.4}));
+    let mut modified = after.clone();
+    modified.value["spaces"][0]["tabs"][0]["root"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"block","id":"desktop","content":{"mod":"editor"}}));
+    c.doc_set(LAYOUT, &modified.value, after.version)
+        .await
+        .unwrap();
     assert!(stale.close_group(Target::Tab(&first.tab)).await.is_err());
     assert_eq!(c.list(false).await.unwrap().terminals.len(), 2);
     let stale = c.edit().await.unwrap();
@@ -541,8 +557,38 @@ async fn group_close_and_dividers_preserve_concurrent_edits() {
         .rename(Target::Space(&s), "updated")
         .await
         .unwrap();
+    // Renames and edits in a different space must survive the retry.
+    let other = core.endpoint().connect().await.unwrap();
+    other
+        .edit()
+        .await
+        .unwrap()
+        .rename(Target::Tab(&first.tab), "new name")
+        .await
+        .unwrap();
+    let extra = other
+        .edit()
+        .await
+        .unwrap()
+        .create_space("unrelated", "")
+        .await
+        .unwrap();
+    other
+        .edit()
+        .await
+        .unwrap()
+        .verify(stale.base(), Target::Tab(&first.tab))
+        .unwrap();
     stale.close_group(Target::Tab(&first.tab)).await.unwrap();
     let after = c.doc_get(LAYOUT).await.unwrap();
+    assert_eq!(after.value["spaces"][1]["id"], extra);
+    other
+        .edit()
+        .await
+        .unwrap()
+        .close_group(Target::Space(&extra))
+        .await
+        .unwrap();
     assert_eq!(after.value["spaces"][0]["name"], "updated");
     assert_eq!(after.value["spaces"][0]["tabs"][0]["id"], "shared");
     let live = c.list(false).await.unwrap().terminals;
@@ -556,4 +602,143 @@ async fn group_close_and_dividers_preserve_concurrent_edits() {
         .unwrap();
     assert_eq!(c.doc_get(LAYOUT).await.unwrap().value["spaces"], json!([]));
     assert!(c.list(false).await.unwrap().terminals.is_empty());
+}
+
+#[tokio::test]
+async fn split_cycles_depth_limit_and_stale_close() {
+    let Some(core) = Private::new() else { return };
+    let client = core.endpoint().connect().await.unwrap();
+    let other = core.endpoint().connect().await.unwrap();
+    let first = client
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("project", program("cat"))
+        .await
+        .unwrap();
+    for i in 0..52 {
+        let axis = if i % 2 == 0 { Axis::Column } else { Axis::Row };
+        let next = client
+            .edit()
+            .await
+            .unwrap()
+            .split(&first.pane, axis, program("cat"))
+            .await
+            .unwrap();
+        client
+            .edit()
+            .await
+            .unwrap()
+            .close(&next.pane)
+            .await
+            .unwrap();
+        let doc = client.doc_get(LAYOUT).await.unwrap();
+        assert_eq!(
+            doc.value["spaces"][0]["tabs"][0]["root"]["children"][0]["id"],
+            first.pane
+        );
+    }
+    let stale = client.edit().await.unwrap();
+    let mut doc = other.doc_get(LAYOUT).await.unwrap();
+    let root = &mut doc.value["spaces"][0]["tabs"][0]["root"];
+    let mut block = root["children"][0].take();
+    block["content"]["terminal"] = "t99999".into();
+    for i in 0..48 {
+        block = json!({"id":format!("desktop{i}"),"type":"row","children":[block]});
+    }
+    *root = block;
+    other
+        .doc_set(LAYOUT, &doc.value, doc.version)
+        .await
+        .unwrap();
+    assert!(stale.close(&first.pane).await.is_err());
+    let live = client.list(false).await.unwrap();
+    assert_eq!(live.terminals[0].address, first.terminal);
+    let count = client.list(true).await.unwrap().terminals.len();
+    assert!(
+        client
+            .edit()
+            .await
+            .unwrap()
+            .split(&first.pane, Axis::Column, program("cat"))
+            .await
+            .is_err()
+    );
+    assert_eq!(client.list(true).await.unwrap().terminals.len(), count);
+    client.kill(&first.terminal).await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_selection_and_mixed_divider() {
+    let Some(core) = Private::new() else { return };
+    let client = core.endpoint().connect().await.unwrap();
+    let first = client
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("proj", program("cat"))
+        .await
+        .unwrap();
+    let second = client
+        .edit()
+        .await
+        .unwrap()
+        .split(&first.pane, Axis::Row, program("cat"))
+        .await
+        .unwrap();
+    let mut doc = client.doc_get(LAYOUT).await.unwrap();
+    let children = &mut doc.value["spaces"][0]["tabs"][0]["root"]["children"];
+    children[0]["size"] = json!({"px":400,"future":true});
+    children[1]["size"] = json!({"weight":2});
+    client
+        .doc_set(LAYOUT, &doc.value, doc.version)
+        .await
+        .unwrap();
+    let shown = client.doc_get(LAYOUT).await.unwrap();
+    let target = Target::Tab(&first.tab);
+    client
+        .edit()
+        .await
+        .unwrap()
+        .resize_pixels(&first.tab, &[first.pane], &[second.pane], 600, 1000.)
+        .await
+        .unwrap();
+    client
+        .edit()
+        .await
+        .unwrap()
+        .rename(target, "renamed")
+        .await
+        .unwrap();
+    client
+        .edit()
+        .await
+        .unwrap()
+        .create_space("other", "")
+        .await
+        .unwrap();
+    let editor = client.edit().await.unwrap();
+    let children = &editor.base().value["spaces"][0]["tabs"][0]["root"]["children"];
+    assert_eq!(children[0]["size"], json!({"px":600.0,"future":true}));
+    assert_eq!(children[1]["size"]["weight"], 2);
+    editor.verify(&shown, target).unwrap();
+    let mut doc = editor.base().clone();
+    doc.value["spaces"][0]["tabs"][0]["root"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"desktop","type":"block","content":{"mod":"editor"}}));
+    client
+        .doc_set(LAYOUT, &doc.value, doc.version)
+        .await
+        .unwrap();
+    assert!(client.edit().await.unwrap().verify(&shown, target).is_err());
+    assert!(editor.close_group(target).await.is_err());
+    assert_eq!(client.list(false).await.unwrap().terminals.len(), 2);
+    client
+        .edit()
+        .await
+        .unwrap()
+        .close_group(target)
+        .await
+        .unwrap();
 }

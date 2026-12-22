@@ -128,3 +128,79 @@ pub(super) fn title(names: &[&str]) -> String {
         .unwrap_or("shell")
         .to_owned()
 }
+
+/// A narrow preview must not leave a shared PTY unusable for other clients.
+pub(super) fn usable(size: Size) -> bool {
+    size.cols >= 12 && size.rows >= 3
+}
+
+/// Debounce a continuous drag. Keep the pending request and deadline outside
+/// the future so incoming PTY output can cancel recv without losing the edit.
+#[derive(Default)]
+pub(super) struct Requests {
+    pending: Option<(Request, tokio::time::Instant)>,
+    deferred: Option<Request>,
+}
+impl Requests {
+    pub async fn recv(&mut self, rx: &mut Receiver<Request>) -> Option<Request> {
+        loop {
+            let request = if let Some(req) = self.deferred.take() {
+                Some(req)
+            } else if let Some((_, deadline)) = &self.pending {
+                match tokio::time::timeout_at(*deadline, rx.recv()).await {
+                    Ok(req) => req,
+                    Err(_) => return self.pending.take().map(|p| p.0),
+                }
+            } else {
+                rx.recv().await
+            };
+            if let Some((prev, _)) = &self.pending
+                && !matches!((prev,&request),(Request::Divider(a,_),Some(Request::Divider(b,_))) if a==b)
+            {
+                self.deferred = request;
+                return self.pending.take().map(|p| p.0);
+            }
+            match request {
+                Some(d @ Request::Divider(..)) => {
+                    self.pending =
+                        Some((d, tokio::time::Instant::now() + Duration::from_millis(85)))
+                }
+                other => return other,
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn drag_flushes_latest_on_idle_before_action_and_on_shutdown() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let mut requests = Requests::default();
+        let drag = |n| Request::Divider(Id::new("test", "d"), n);
+        for n in 1..50 {
+            tx.send(drag(n)).await.unwrap();
+        }
+        assert!(matches!(
+            requests.recv(&mut rx).await,
+            Some(Request::Divider(_, 49))
+        ));
+        for req in [drag(55), drag(60), Request::CreateSession, drag(70)] {
+            tx.send(req).await.unwrap();
+        }
+        drop(tx);
+        assert!(matches!(
+            requests.recv(&mut rx).await,
+            Some(Request::Divider(_, 60))
+        ));
+        assert!(matches!(
+            requests.recv(&mut rx).await,
+            Some(Request::CreateSession)
+        ));
+        assert!(matches!(
+            requests.recv(&mut rx).await,
+            Some(Request::Divider(_, 70))
+        ));
+        assert!(requests.recv(&mut rx).await.is_none());
+    }
+}

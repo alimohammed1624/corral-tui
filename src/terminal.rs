@@ -14,6 +14,7 @@ use alacritty_terminal::{
     vte::ansi::{Color as VtColor, CursorShape, Processor, Rgb},
 };
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Span;
 use std::{cell::RefCell, rc::Rc, time::Instant};
 use unicode_width::UnicodeWidthStr;
 
@@ -39,6 +40,8 @@ impl EventListener for Listener {
 // clears or individual scroll operations. Stop at those VT boundaries so we
 // can use the real cursor immediately before dispatching the final byte.
 enum Effect {
+    CellPixels,
+    Intensity(Flags),
     Index,
     ReverseIndex,
     Scroll(i32),
@@ -50,10 +53,13 @@ enum Effect {
     Switch,
 }
 #[derive(Default)]
-struct Observe(Option<Effect>);
+struct Observe(Option<Effect>, Option<char>);
 impl vte::Perform for Observe {
     fn terminated(&self) -> bool {
         self.0.is_some()
+    }
+    fn print(&mut self, c: char) {
+        self.1 = Some(c);
     }
     fn execute(&mut self, b: u8) {
         if matches!(b, 10..=12) {
@@ -85,9 +91,35 @@ impl vte::Perform for Observe {
         if !intermediate.is_empty() {
             return;
         }
+        if c == 'm' && params.iter().any(|v| matches!(v, [221 | 222])) {
+            let mut clear = Flags::empty();
+            let mut args = params.iter();
+            while let Some(arg) = args.next() {
+                match arg {
+                    [221] => clear.insert(Flags::BOLD),
+                    [222] => clear.insert(Flags::DIM),
+                    [1] => clear.remove(Flags::BOLD),
+                    [2] => clear.remove(Flags::DIM),
+                    [38 | 48 | 58] => {
+                        let count = match args.next() {
+                            Some([2]) => 3,
+                            Some([5]) => 1,
+                            _ => 0,
+                        };
+                        for _ in 0..count {
+                            args.next();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.0 = Some(Effect::Intensity(clear));
+            return;
+        }
         let mut fields = params.iter().map(|f| i32::from(f[0]));
         let n = fields.next().unwrap_or(0);
         self.0 = match c {
+            't' if n == 16 => Some(Effect::CellPixels),
             'J' if n == 2 => Some(Effect::Clear),
             'J' if n == 3 => Some(Effect::ClearHistory),
             'r' => Some(Effect::Margins(n.max(1) - 1, fields.next().unwrap_or(0))),
@@ -98,6 +130,32 @@ impl vte::Perform for Observe {
             _ => None,
         };
     }
+}
+
+// Buffer a synchronized update before *either* the grid or graphics parser
+// consumes it. Otherwise Alacritty defers only its own writes, so the cursor
+// used for a grapheme extension or image placement is a frame behind.
+#[derive(Default)]
+struct SyncBoundary(Option<bool>);
+impl vte::Perform for SyncBoundary {
+    fn terminated(&self) -> bool {
+        self.0.is_some()
+    }
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediate: &[u8], ignore: bool, c: char) {
+        if !ignore
+            && intermediate == b"?"
+            && params.len() == 1
+            && params.iter().next() == Some(&[2026][..])
+            && matches!(c, 'h' | 'l')
+        {
+            self.0 = Some(c == 'h');
+        }
+    }
+}
+struct PendingFrame {
+    deadline: Instant,
+    data: Vec<u8>,
+    live: bool,
 }
 
 struct Snapshot {
@@ -114,6 +172,9 @@ pub struct Screen {
     pub graphics: Graphics,
     primary: Option<Graphics>,
     observer: vte::Parser,
+    sync_parser: vte::Parser,
+    pending: Option<PendingFrame>,
+    partial: Vec<u8>,
     margins: std::ops::Range<i32>,
     snapshot: Option<Snapshot>,
     pub title: String,
@@ -142,6 +203,9 @@ impl Screen {
             apc: Parser::default(),
             graphics: Graphics::default(),
             observer: vte::Parser::new(),
+            sync_parser: vte::Parser::new(),
+            pending: None,
+            partial: vec![],
             margins: 0..i32::from(size.rows),
             primary: None,
             snapshot: None,
@@ -190,6 +254,7 @@ impl Screen {
             application_cursor: m.contains(Mode::APP_CURSOR),
             bracketed_paste: m.contains(Mode::BRACKETED_PASTE),
             alternate: m.contains(Mode::ALT_SCREEN),
+            alternate_scroll: m.contains(Mode::ALTERNATE_SCROLL),
             focus: m.contains(Mode::FOCUS_IN_OUT),
             sgr_mouse: m.contains(Mode::SGR_MOUSE),
             utf8_mouse: m.contains(Mode::UTF8_MOUSE),
@@ -229,7 +294,99 @@ impl Screen {
             blinking: style.blinking,
         })
     }
-    fn advance(&mut self, bytes: &[u8]) {
+    // Alacritty addresses scalar values, while the renderer addresses
+    // grapheme clusters. Keep a split UTF-8 scalar together across PTY reads
+    // so we can extend the preceding cell before the VT advances its cursor.
+    fn advance(&mut self, mut bytes: &[u8]) {
+        if !self.partial.is_empty() {
+            let mut complete = std::mem::take(&mut self.partial);
+            complete.extend_from_slice(bytes);
+            self.advance(&complete);
+            return;
+        }
+        while !bytes.is_empty() {
+            let ascii = bytes.iter().take_while(|b| b.is_ascii()).count();
+            if ascii > 0 {
+                self.process(&bytes[..ascii]);
+                bytes = &bytes[ascii..];
+                continue;
+            }
+            let n = match bytes[0] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => 1,
+            };
+            let slice = &bytes[..n.min(bytes.len())];
+            if let Err(e) = std::str::from_utf8(slice) {
+                if e.error_len().is_none() {
+                    self.partial.extend_from_slice(slice);
+                    break;
+                }
+                self.process(&bytes[..1]);
+                bytes = &bytes[1..];
+                continue;
+            }
+            self.process(slice);
+            bytes = &bytes[n..];
+        }
+    }
+    fn extend_cluster(&mut self, c: char) -> bool {
+        if self.parser.sync_timeout().sync_timeout().is_some() {
+            return false;
+        }
+        let grid = self.term.grid();
+        let mut point = grid.cursor.point;
+        if !grid.cursor.input_needs_wrap {
+            if point.column.0 == 0 {
+                return false;
+            }
+            point.column.0 -= 1;
+        }
+        if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            point.column.0 = point.column.0.saturating_sub(1);
+        }
+        let prev = &grid[point];
+        let extra = prev.zerowidth().unwrap_or_default();
+        let mut symbol = prev.c.to_string();
+        symbol.extend(extra);
+        symbol.push(c);
+        if Span::raw(&symbol)
+            .styled_graphemes(Style::default())
+            .count()
+            != 1
+        {
+            return false;
+        }
+        if extra.len() == 32 {
+            return true;
+        }
+        if symbol.width() == 2 && !prev.flags.contains(Flags::WIDE_CHAR) {
+            // VS16, regional indicators and keycaps can promote a narrow
+            // base. Let the normal wide-cell path handle wrapping and insert
+            // mode, then replace its lead cell with the original cluster.
+            let mut cell = prev.clone();
+            let cursor = &mut self.term.grid_mut().cursor;
+            cursor.point = point;
+            cursor.input_needs_wrap = false;
+            self.text("界".as_bytes());
+            let grid = self.term.grid_mut();
+            let mut start = grid.cursor.point;
+            start.column.0 = start
+                .column
+                .0
+                .saturating_sub(if grid.cursor.input_needs_wrap { 1 } else { 2 });
+            if !grid[start].flags.contains(Flags::WIDE_CHAR) {
+                return true;
+            }
+            cell.flags.insert(Flags::WIDE_CHAR);
+            grid[start] = cell;
+            point = start;
+        }
+        self.term.grid_mut()[point].push_zerowidth(c);
+        true
+    }
+    fn process(&mut self, bytes: &[u8]) {
         for line in bytes.split_inclusive(|b| matches!(b, 10..=12)) {
             let mut rest = line;
             while !rest.is_empty() {
@@ -237,6 +394,13 @@ impl Screen {
                 let n = self.observer.advance_until_terminated(&mut observe, rest);
                 let (chunk, tail) = rest.split_at(n);
                 rest = tail;
+                if let Some(c) = observe.1
+                    && !c.is_ascii()
+                    && chunk == c.encode_utf8(&mut [0; 4]).as_bytes()
+                    && self.extend_cluster(c)
+                {
+                    continue;
+                }
                 if let Some(effect) = observe.0 {
                     self.text(&chunk[..n - 1]);
                     let before = self.term.grid().cursor.point.line.0;
@@ -272,6 +436,11 @@ impl Screen {
         let top = self.margins.start;
         let rows = i32::from(self.size.rows);
         match effect {
+            Effect::CellPixels => self.events.send_event(VtEvent::PtyWrite(format!(
+                "\x1b[6;{};{}t",
+                self.size.cell_height, self.size.cell_width
+            ))),
+            Effect::Intensity(clear) => self.term.grid_mut().cursor.template.flags.remove(clear),
             Effect::Index if y + 1 == self.margins.end => self.scroll_images(top, 1),
             Effect::ReverseIndex if y == top => self.scroll_images(top, -1),
             Effect::Lines(n) if self.margins.contains(&y) => self.scroll_images(y, n),
@@ -301,6 +470,13 @@ impl Screen {
     }
     pub fn timeout(&mut self) -> Option<Vec<u8>> {
         if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.deadline <= Instant::now())
+        {
+            return Some(self.finish_frame());
+        }
+        if self
             .parser
             .sync_timeout()
             .sync_timeout()
@@ -316,6 +492,8 @@ impl Screen {
         let mut bytes = vec![];
         for event in self.events.0.borrow_mut().drain(..) {
             match event {
+                // icat uses a VT220-style primary DA as the response barrier.
+                VtEvent::PtyWrite(s) if s == "\x1b[?6c" => bytes.extend(b"\x1b[?62;22c"),
                 VtEvent::PtyWrite(s) => bytes.extend(s.into_bytes()),
                 VtEvent::TextAreaSizeRequest(reply) => bytes.extend(
                     reply(WindowSize {
@@ -347,35 +525,90 @@ impl Screen {
             Output::Grid(grid) => self.patch(grid),
             Output::Replay(bytes) | Output::Live(bytes) => {
                 self.snapshot = None;
-                for part in self.apc.push(&bytes) {
-                    match part {
-                        Part::Text(text) => self.advance(&text),
-                        Part::Graphics(body) => {
-                            reply.extend(self.drain());
-                            let p = self.term.grid().cursor.point;
-                            let cmd = self.graphics.command(
-                                &body,
-                                (p.column.0 as u16, p.line.0 as u16),
-                                self.size,
-                                self.modes().alternate,
-                            );
-                            reply.extend(cmd.reply);
-                            if let Some((cols, rows)) = cmd.advance {
-                                let mut move_by =
-                                    vec![
-                                        b'\n';
-                                        usize::from(rows.min(self.size.rows).saturating_sub(1))
-                                    ];
-                                move_by.extend(format!("\x1b[{cols}C").into_bytes());
-                                self.advance(&move_by)
-                            }
+                if self.pending.as_ref().is_some_and(|p| p.live != live) {
+                    self.finish_frame();
+                }
+                let mut rest = &bytes[..];
+                while !rest.is_empty() {
+                    let mut marker = SyncBoundary::default();
+                    let n = self.sync_parser.advance_until_terminated(&mut marker, rest);
+                    let (chunk, tail) = rest.split_at(n);
+                    rest = tail;
+                    // Cancel the exact BSU in the inner parser. It may have
+                    // received part of the CSI in a previous network packet.
+                    let mut cancelled;
+                    let chunk = if marker.0 == Some(true) {
+                        cancelled = chunk.to_vec();
+                        cancelled[n - 1] = 0x18;
+                        &cancelled[..]
+                    } else {
+                        chunk
+                    };
+                    if let Some(p) = &mut self.pending {
+                        p.data.extend_from_slice(chunk);
+                        if marker.0 == Some(false) || p.data.len() >= 2 * 1024 * 1024 {
+                            reply.extend(self.finish_frame());
                         }
+                    } else {
+                        self.process_frame(chunk, &mut reply);
+                    }
+                    if marker.0 == Some(true) {
+                        let deadline = Instant::now() + std::time::Duration::from_millis(150);
+                        self.pending
+                            .get_or_insert_with(|| PendingFrame {
+                                deadline,
+                                data: vec![],
+                                live,
+                            })
+                            .deadline = deadline;
                     }
                 }
             }
         }
         reply.extend(self.drain());
         if live { reply } else { vec![] }
+    }
+    fn finish_frame(&mut self) -> Vec<u8> {
+        let mut reply = vec![];
+        if let Some(p) = self.pending.take() {
+            self.process_frame(&p.data, &mut reply);
+            reply.extend(self.drain());
+            if !p.live {
+                reply.clear();
+            }
+        }
+        reply
+    }
+    fn process_frame(&mut self, bytes: &[u8], reply: &mut Vec<u8>) {
+        for part in self.apc.push(bytes) {
+            match part {
+                Part::Text(text) => self.advance(&text),
+                Part::Graphics(body) => {
+                    reply.extend(self.drain());
+                    let p = self.term.grid().cursor.point;
+                    let cmd = self.graphics.command(
+                        &body,
+                        (p.column.0 as u16, p.line.0 as u16),
+                        self.size,
+                        self.modes().alternate,
+                    );
+                    reply.extend(cmd.reply);
+                    if let Some((cols, rows)) = cmd.advance {
+                        // Kitty and Rex wrap once when a placement reaches
+                        // (or crosses) the last column. A subsequent LF is
+                        // independent of this implicit wrap.
+                        let wrap = p.column.0 + usize::from(cols) >= self.size.columns();
+                        let mut move_by = vec![b'\n'; usize::from(rows) - 1 + usize::from(wrap)];
+                        if wrap {
+                            move_by.push(b'\r');
+                        } else {
+                            move_by.extend(format!("\x1b[{cols}C").into_bytes());
+                        }
+                        self.advance(&move_by)
+                    }
+                }
+            }
+        }
     }
     fn patch(&mut self, grid: Grid) {
         let size = bounded(grid.size);
@@ -407,6 +640,24 @@ impl Screen {
                 *dest = cell;
             }
         }
+    }
+    pub fn underline(&self, x: u16, y: u16) -> u8 {
+        if self.snapshot.is_some() || x >= self.size.cols || y >= self.size.rows {
+            return 0;
+        }
+        let flags =
+            self.term.grid()[Line(i32::from(y) - self.offset() as i32)][Column(x as usize)].flags;
+        for (flag, n) in [
+            (Flags::DOUBLE_UNDERLINE, 2),
+            (Flags::UNDERCURL, 3),
+            (Flags::DOTTED_UNDERLINE, 4),
+            (Flags::DASHED_UNDERLINE, 5),
+        ] {
+            if flags.contains(flag) {
+                return n;
+            }
+        }
+        0
     }
     pub fn cell(&self, x: u16, y: u16, kitty: bool) -> Cell {
         if let Some(s) = &self.snapshot {

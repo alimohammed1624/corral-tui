@@ -197,7 +197,7 @@ impl Snapshot {
                 } else {
                     1049
                 };
-                let _ = write!(vt, "\x1b[?{mode}h\x1b[0m\x1b[H\x1b[2J");
+                let _ = write!(vt, "\x1b[?{mode}h\x0f\x1b(B\x1b[0m\x1b[H\x1b[2J");
             }
             let mut s = Read(screen.header);
             s.take(4)?;
@@ -230,6 +230,7 @@ impl Snapshot {
             screen
                 .images
                 .render(&mut vt, &starts, history, columns, rows)?;
+            restore_screen(&mut vt, s, columns, rows)?;
             if i == active {
                 if top != 0 || bottom != rows - 1 {
                     let _ = write!(vt, "\x1b[{};{}r", top + 1, bottom + 1);
@@ -251,6 +252,7 @@ impl Snapshot {
                 let _ = write!(vt, "\x1b[{};{}H", row + 1, x + 1);
             }
             sgr(&mut vt, pen);
+            charset(&mut vt, screen.header[38], screen.header[39]);
         }
         if vt.len() + continuation.len() > MAX {
             return Err(Error::TooLarge);
@@ -278,13 +280,61 @@ fn palette(out: &mut String, header: &[u8], columns: u16) -> Result<()> {
             let _ = write!(out, "\x1b]{index};#{r:02x}{g:02x}{b:02x}\x1b\\");
         }
     }
-    t.take(16 + usize::from(columns).div_ceil(8) + 768)?;
+    t.take(16)?;
+    let stops = t.take(usize::from(columns).div_ceil(8))?;
+    let at = |col: usize| stops[col / 8] & (1 << (col % 8)) != 0;
+    if (0..usize::from(columns)).any(|col| at(col) != (col > 0 && col % 8 == 0)) {
+        out.push_str("\x1b[3g");
+        for col in (0..usize::from(columns)).filter(|&col| at(col)) {
+            let _ = write!(out, "\x1b[{}G\x1bH", col + 1);
+        }
+        out.push_str("\x1b[H");
+    }
+    t.take(768)?;
     let mask = t.take(32)?;
     for i in 0..256 {
         if mask[i / 8] & (1 << (i % 8)) != 0 {
             let [r, g, b] = t.array()?;
             let _ = write!(out, "\x1b]4;{i};#{r:02x}{g:02x}{b:02x}\x1b\\");
         }
+    }
+    Ok(())
+}
+
+// Four two-bit designations, followed by the GL/GR selectors.
+fn charset(out: &mut String, sets: u8, selectors: u8) {
+    for (i, slot) in ['(', ')', '*', '+'].into_iter().enumerate() {
+        let kind = if (sets >> (2 * i)) & 3 == 3 { '0' } else { 'B' };
+        let _ = write!(out, "\x1b{slot}{kind}");
+    }
+    out.push_str(["\x0f", "\x0e", "\x1bn", "\x1bo"][usize::from(selectors & 3)]);
+}
+
+fn restore_screen(out: &mut String, mut screen: Read<'_>, cols: u16, rows: u16) -> Result<()> {
+    screen.take(7)?;
+    // Ghostty stores an eight-slot circular keyboard stack per screen.
+    // Replay from the oldest nonempty entry, retaining nested zero modes.
+    let top = usize::from(screen.byte()?);
+    let flags = screen.take(8)?;
+    if top >= flags.len() {
+        return Err(BAD);
+    }
+    for &flag in flags[top + 1..]
+        .iter()
+        .chain(&flags[..=top])
+        .skip_while(|&&b| b == 0)
+    {
+        let _ = write!(out, "\x1b[>{}u", flag & 31);
+    }
+    screen.take(2)?;
+    if screen.byte()? != 0 {
+        let x = screen.u16()?;
+        let y = screen.u16()?;
+        let _ = write!(out, "\x1b[{};{}H", y.min(rows - 1) + 1, x.min(cols - 1) + 1);
+        sgr(out, screen.array()?);
+        screen.byte()?;
+        charset(out, screen.byte()?, screen.byte()?);
+        out.push_str("\x1b7\x0f\x1b(B");
     }
     Ok(())
 }
@@ -429,7 +479,14 @@ fn render_page(
         if out.len() > MAX {
             return Err(Error::TooLarge);
         }
-        if *lines > 0 && !wrap.soft {
+        let continued = wrap.soft;
+        if *lines > 0 && !continued {
+            // Scrolling at the bottom uses the current background to
+            // erase the next row. Its omitted cells have the default color.
+            if last != [0; 16] {
+                out.push_str("\x1b[0m");
+                last = [0; 16];
+            }
             out.push_str("\r\n")
         }
         *lines += 1;
@@ -481,6 +538,11 @@ fn render_page(
             if wrap.pending_line == Some(*lines - 1) && columns - x == cell_width {
                 wrap.margin = Some((x, style, out[start..].into()));
             }
+        }
+        if continued && !wrap.soft && count > 0 && count < columns {
+            // A soft wrap can also have scrolled in a colored blank row.
+            out.push_str("\x1b[0m\x1b[K");
+            last = [0; 16];
         }
         if wrap.soft && count < columns {
             if last != [0; 16] {

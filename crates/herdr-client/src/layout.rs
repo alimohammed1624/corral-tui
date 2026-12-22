@@ -35,6 +35,8 @@ pub struct Node {
     pub id: String,
     pub title: Option<String>,
     pub size: Option<NodeSize>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -60,14 +62,63 @@ pub enum Kind {
     Block {
         content: Value,
     },
+    #[serde(other)]
+    Unknown,
 }
+/// Allocate desktop spans in pixels, reserving fixed children before
+/// distributing free space. Missing sizes grow with weight one.
+pub fn spans(children: &[&Node], available: f64) -> Vec<f64> {
+    let mut out = vec![0.; children.len()];
+    let mut free = available;
+    let mut flex = Vec::new();
+    let limit = |n: &Node, x: f64| {
+        x.max(n.min.unwrap_or(0.))
+            .min(n.max.unwrap_or(f64::INFINITY))
+            .max(0.)
+    };
+    for (i, n) in children.iter().enumerate() {
+        if let Some(px) = n.size.as_ref().and_then(|s| s.px) {
+            out[i] = limit(n, px);
+            free -= out[i];
+        } else {
+            flex.push((
+                i,
+                n.size.as_ref().and_then(|s| s.weight).unwrap_or(1.).max(0.),
+            ));
+        }
+    }
+    let sum = |items: &[(usize, f64)]| items.iter().map(|(_, w)| w).sum::<f64>().max(f64::EPSILON);
+    let initial = free.max(0.) / sum(&flex);
+    while !flex.is_empty() {
+        let unit = initial.min(free.max(0.) / sum(&flex));
+        let mut violation = 0.;
+        for &(i, w) in &flex {
+            out[i] = limit(children[i], unit * w);
+            violation += out[i] - unit * w;
+        }
+        if violation == 0. {
+            break;
+        }
+        flex.retain(|&(i, w)| {
+            let diff = out[i] - unit * w;
+            if (diff > 0. && violation > 0.) || (diff < 0. && violation < 0.) {
+                free -= out[i];
+                false
+            } else {
+                true
+            }
+        });
+    }
+    out
+}
+
 impl Node {
     pub fn children(&self) -> &[Node] {
         match &self.kind {
             Kind::Row { children } | Kind::Column { children } | Kind::Stack { children, .. } => {
                 children
             }
-            Kind::Block { .. } => &[],
+            Kind::Block { .. } | Kind::Unknown => &[],
         }
     }
     pub fn terminal(&self) -> Option<&str> {
@@ -77,7 +128,7 @@ impl Node {
             None
         }
     }
-    fn validate(&self, ids: &mut HashSet<String>) -> Result<()> {
+    fn validate(&self, ids: &mut HashSet<String>, strict: bool) -> Result<()> {
         unique(ids, &self.id)?;
         if let Kind::Block { content } = &self.kind {
             let mut found = false;
@@ -89,7 +140,7 @@ impl Node {
                     found = true;
                 }
             }
-            if !found {
+            if strict && !found {
                 return Err(invalid("unknown block content"));
             }
         }
@@ -99,7 +150,7 @@ impl Node {
             return Err(invalid("unknown node size"));
         }
         for node in self.children() {
-            node.validate(ids)?;
+            node.validate(ids, strict)?;
         }
         Ok(())
     }
@@ -130,7 +181,7 @@ fn unique(ids: &mut HashSet<String>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_shape(v: &Value, depth: usize) -> Result<()> {
+fn check_shape(v: &Value, depth: usize, strict: bool) -> Result<()> {
     if depth > 48 {
         return Err(invalid("tree too deep"));
     }
@@ -146,8 +197,15 @@ fn check_shape(v: &Value, depth: usize) -> Result<()> {
                 .as_array()
                 .ok_or_else(|| invalid("expected children array"))?
             {
-                check_shape(child, depth + 1)?;
+                check_shape(child, depth + 1, strict)?;
             }
+            Ok(())
+        }
+        Some(name)
+            if !strict
+                && !matches!(name, "block" | "row" | "column" | "stack")
+                && v.get("children").is_none() =>
+        {
             Ok(())
         }
         _ => Err(invalid("unexpected node shape")),
@@ -157,6 +215,13 @@ fn check_shape(v: &Value, depth: usize) -> Result<()> {
 impl Layout {
     /// Null is the core's explicit marker for an unwritten or deleted doc.
     pub fn parse(value: &Value) -> Result<Self> {
+        Self::read(value, true)
+    }
+    /// Unknown desktop block content is opaque and never editable.
+    pub fn project(value: &Value) -> Result<Self> {
+        Self::read(value, false)
+    }
+    fn read(value: &Value, strict: bool) -> Result<Self> {
         if value.is_null() {
             return Ok(Self::default());
         }
@@ -170,7 +235,7 @@ impl Layout {
                 .as_array()
                 .ok_or_else(|| invalid("expected tabs array"))?
             {
-                check_shape(&tab["root"], 0)?;
+                check_shape(&tab["root"], 0, strict)?;
             }
         }
         let layout: Self =
@@ -181,7 +246,7 @@ impl Layout {
             for tab in &space.tabs {
                 unique(&mut tabs, &tab.id)?;
                 // The desktop normally gives a tab and its root the same id.
-                tab.root.validate(&mut nodes)?;
+                tab.root.validate(&mut nodes, strict)?;
             }
         }
         Ok(layout)
@@ -283,6 +348,7 @@ impl Editor {
                 doc = json!({"spaces":[]});
             }
             edit(&mut doc, &layout)?;
+            Layout::parse(&doc)?;
             match self.client.doc_set(LAYOUT, &doc, self.base.version).await {
                 Err(e) if e.is_conflict() && attempt < 7 => {
                     self.base = self.client.doc_get(LAYOUT).await?
@@ -347,7 +413,7 @@ impl Editor {
         .await
     }
 
-    pub async fn split(self, pane: &str, axis: Axis, run: Run) -> Result<Created> {
+    pub async fn split(mut self, pane: &str, axis: Axis, run: Run) -> Result<Created> {
         let layout = Layout::parse(&self.base.value)?;
         let (space, tab) = layout
             .spaces
@@ -369,12 +435,15 @@ impl Editor {
             return Err(invalid("expected block"));
         }
         let address = original["terminal"].clone();
-        let id = fresh();
+        // Refresh held editors before starting a process. A concurrent edit
+        // *after* this check still has to pass the CAS retry below.
+        self.base = self.client.doc_get(LAYOUT).await?;
+        let id = format!("corral-split-{}", fresh());
         let kind = match axis {
             Axis::Row => "row",
             Axis::Column => "column",
         };
-        self.place(space, tab, run, |doc, layout, block| {
+        self.place(space, tab, run, |doc, layout, mut block| {
             let path = layout.path(Target::Pane(pane))?;
             let node = doc
                 .pointer_mut(&path)
@@ -382,10 +451,30 @@ impl Editor {
             if node["type"] != "block" || node["content"]["terminal"] != address {
                 return Err(invalid("pane replaced"));
             }
-            let old = node.take();
-            let mut parent = json!({"id":id,"type":kind,"children":[]});
-            if let Some(size) = old.get("size") {
-                parent["size"] = size.clone();
+            if let Some((parent, index)) = path.rsplit_once("/children/")
+                && let Some(parent) = doc.pointer_mut(parent)
+                && parent["type"] == kind
+            {
+                let i = index
+                    .parse::<usize>()
+                    .map_err(|_| invalid("invalid index"))?;
+                let children = array(&mut parent["children"])?;
+                let size = &mut children[i]["size"];
+                let half = size["weight"].as_f64().unwrap_or(1.) / 2.;
+                if size["px"].is_null() {
+                    size["weight"] = half.into();
+                }
+                block["size"] = json!({"weight":half});
+                children.insert(i + 1, block);
+                return Ok(());
+            }
+            let node = doc
+                .pointer_mut(&path)
+                .ok_or_else(|| invalid("pane missing"))?;
+            let mut old = node.take();
+            let mut parent = json!({"id":id,"type":kind});
+            if let Some(size) = old.as_object_mut().and_then(|v| v.remove("size")) {
+                parent["size"] = size;
             }
             parent["children"] = Value::Array(vec![old, block]);
             *node = parent;
@@ -405,8 +494,19 @@ impl Editor {
         run.labels
             .entry("herdr.seen".into())
             .or_insert_with(|| "0".into());
-        let terminal = self.client.run(&run).await?.address;
         let pane = fresh();
+        let mut trial = self.base.value.clone();
+        let layout = Layout::parse(&trial)?;
+        if trial.is_null() {
+            trial = json!({"spaces":[]});
+        }
+        insert(
+            &mut trial,
+            &layout,
+            json!({"id":pane,"type":"block","content":{"terminal":"pending"}}),
+        )?;
+        Layout::parse(&trial)?;
+        let terminal = self.client.run(&run).await?.address;
         let version = self
             .apply(|doc, layout| {
                 insert(
@@ -437,12 +537,7 @@ impl Editor {
             return Err(invalid("expected tab or space"));
         }
         let layout = Layout::parse(&self.base.value)?;
-        let selected = self
-            .base
-            .value
-            .pointer(&layout.path(target)?)
-            .ok_or_else(|| invalid("group disappeared"))?
-            .clone();
+        let selected = selection(&self.base.value, &layout, target)?;
         let mut addresses = HashSet::new();
         for space in &layout.spaces {
             for tab in &space.tabs {
@@ -459,8 +554,8 @@ impl Editor {
         let version = self
             .apply(|doc, layout| {
                 let path = layout.path(target)?;
-                if doc.pointer(&path) != Some(&selected) {
-                    return Err(invalid("group changed, check before closing"));
+                if selection(doc, layout, target)? != selected {
+                    return Err(invalid("group changed, review and try again"));
                 }
                 let (parent, index) = path
                     .rsplit_once('/')
@@ -477,19 +572,19 @@ impl Editor {
                 Ok(())
             })
             .await?;
-        let mut failure = None;
-        for record in client.list(false).await?.terminals {
-            if record.state == "live" && addresses.contains(&record.address) {
-                let mut shared = false;
-                Layout::parse(&client.doc_get(LAYOUT).await?.value)?.visit(|n| {
-                    shared |= n.terminal() == Some(&record.address);
-                });
-                if !shared && let Err(err) = client.kill(&record.address).await {
-                    failure = Some(err);
-                }
-            }
+        kill_unplaced(&client, addresses).await?;
+        Ok(version)
+    }
+
+    /// Match the selection shown when a prompt opened, including opaque
+    /// desktop fields. The CAS retries repeat this check on fresh JSON.
+    pub fn verify(&self, shown: &Document, target: Target<'_>) -> Result<()> {
+        if selection(&shown.value, &Layout::parse(&shown.value)?, target)?
+            != selection(&self.base.value, &Layout::parse(&self.base.value)?, target)?
+        {
+            return Err(invalid("selection changed, review and try again"));
         }
-        failure.map_or(Ok(version), Err)
+        Ok(())
     }
 
     /// Move a divider in a projection of a row or column. Each side can
@@ -501,44 +596,62 @@ impl Editor {
         right: &[String],
         ratio: u16,
     ) -> Result<u64> {
+        self.resize_pixels(parent, left, right, ratio, 1000.).await
+    }
+
+    pub async fn resize_pixels(
+        self,
+        parent: &str,
+        left: &[String],
+        right: &[String],
+        ratio: u16,
+        available: f64,
+    ) -> Result<u64> {
         self.apply(|doc, layout| {
             let node = target_mut(doc, layout, Target::Pane(parent))?;
             if !matches!(node["type"].as_str(), Some("row" | "column")) {
                 return Err(invalid("expected row or column"));
             }
             let children = array(&mut node["children"])?;
-            let weights = |group: &[String]| -> Result<Vec<(usize, f64)>> {
-                group
+            let mut indices = vec![];
+            let mut nodes = vec![];
+            for id in left.iter().chain(right) {
+                let i = children
                     .iter()
-                    .map(|id| {
-                        let i = children
-                            .iter()
-                            .position(|v| v["id"] == *id)
-                            .ok_or_else(|| invalid("split changed"))?;
-                        let size = &children[i]["size"];
-                        Ok((
-                            i,
-                            size["weight"]
-                                .as_f64()
-                                .or_else(|| size["px"].as_f64())
-                                .filter(|w| *w > 0.)
-                                .unwrap_or(1.),
-                        ))
-                    })
-                    .collect()
-            };
-            let (a, b) = (weights(left)?, weights(right)?);
-            let sum = |v: &[(usize, f64)]| v.iter().map(|(_, w)| *w).sum::<f64>();
-            let total = sum(&a) + sum(&b);
-            let share = f64::from(ratio.clamp(50, 950)) / 1000.;
-            for (side, part) in [(&a, share), (&b, 1. - share)] {
-                let scale = total * part / sum(side);
-                for &(i, w) in side {
-                    let size = &mut children[i]["size"];
-                    if let Some(obj) = size.as_object_mut() {
-                        obj.remove("px");
+                    .position(|v| v["id"] == *id)
+                    .ok_or_else(|| invalid("split changed"))?;
+                indices.push(i);
+                nodes.push(serde_json::from_value::<Node>(children[i].clone())?);
+            }
+            let spans = spans(&nodes.iter().collect::<Vec<_>>(), available);
+            let fraction = f64::from(ratio.clamp(50, 950)) / 1000.;
+            let mut flexible = vec![];
+            let mut total_weight = 0.;
+            let mut total_px = 0.;
+            for (range, part) in [
+                (0..left.len(), fraction),
+                (left.len()..nodes.len(), 1. - fraction),
+            ] {
+                let sum = spans[range.clone()].iter().sum::<f64>();
+                let count = range.len() as f64;
+                for i in range {
+                    let share = if sum > 0. { spans[i] / sum } else { 1. / count };
+                    let pixels = (share * part * available).max(0.001);
+                    let size = &mut children[indices[i]]["size"];
+                    if size["px"].is_number() {
+                        size["px"] = pixels.into();
+                    } else {
+                        total_weight += size["weight"].as_f64().unwrap_or(1.);
+                        total_px += pixels;
+                        flexible.push((indices[i], pixels));
                     }
-                    size["weight"] = (w * scale).into();
+                }
+            }
+            // With just one flexible child, changing fixed spans alone
+            // delivers the requested ratio. Preserve its implicit size.
+            if flexible.len() > 1 {
+                for (i, pixels) in flexible {
+                    children[i]["size"]["weight"] = (total_weight * pixels / total_px).into();
                 }
             }
             Ok(())
@@ -546,92 +659,174 @@ impl Editor {
         .await
     }
 
-    /// Kill the named pane's terminal once and remove just that block.
-    /// Keep containers, tabs and spaces (even empty) with all their metadata.
-    pub async fn close(mut self, pane: &str) -> Result<u64> {
+    /// Remove a block by CAS first. No RPC failure can leave a dangling
+    /// reference to a terminal we killed before its removal was committed.
+    pub async fn close(self, pane: &str) -> Result<u64> {
+        let target = Target::Pane(pane);
         let layout = Layout::parse(&self.base.value)?;
-        let path = layout.path(Target::Pane(pane))?;
-        let address = self
-            .base
-            .value
-            .pointer(&path)
-            .and_then(|v| v["content"]["terminal"].as_str())
+        let selected = selection(&self.base.value, &layout, target)?;
+        let address = selected["content"]["terminal"]
+            .as_str()
             .ok_or_else(|| invalid("expected terminal block"))?
             .to_owned();
-        // Editors can be held while a confirmation dialog is open. Check
-        // the latest binding before doing anything irreversible.
-        self.base = self.client.doc_get(LAYOUT).await?;
-        let layout = Layout::parse(&self.base.value)?;
-        let current = self.base.value.pointer(&layout.path(Target::Pane(pane))?);
-        if current.is_none_or(|v| v["content"]["terminal"] != address) {
-            return Err(invalid("pane replaced"));
-        }
-        let mut references = 0;
-        layout.visit(|n| {
-            if n.terminal() == Some(&address) {
-                references += 1;
-            }
-        });
-        if references != 1 {
-            return Err(invalid("terminal is shared by multiple blocks"));
-        }
-        // A document is untrusted. Never interpret a name or an empty selector
-        // as an instruction to kill a different terminal.
-        let record = self
-            .client
-            .list(true)
-            .await?
-            .terminals
-            .into_iter()
-            .find(|t| t.address == address);
-        let killed = record.is_some_and(|t| t.state == "live");
-        if killed {
-            self.client.kill(&address).await?;
-        }
-        let result = self
+        let client = self.client.clone();
+        let version = self
             .apply(|doc, layout| {
-                let path = layout.path(Target::Pane(pane))?;
-                let node = doc
-                    .pointer_mut(&path)
-                    .ok_or_else(|| invalid("pane missing"))?;
-                if node["content"]["terminal"] != address {
-                    return Err(invalid("pane replaced"));
+                let path = layout.path(target)?;
+                if selection(doc, layout, target)? != selected {
+                    return Err(invalid("pane changed, review and try again"));
                 }
-                if path.ends_with("/root") {
-                    let fields = node
+                if let Some((parent, index)) = path.rsplit_once("/children/") {
+                    let node = doc
+                        .pointer_mut(parent)
+                        .ok_or_else(|| invalid("missing parent"))?;
+                    let i = index
+                        .parse::<usize>()
+                        .map_err(|_| invalid("invalid index"))?;
+                    let stack = node["type"] == "stack";
+                    let children = array(&mut node["children"])?;
+                    let removed = children.remove(i);
+                    if !stack
+                        && let Some(next) = children.get_mut(i.saturating_sub(1))
+                        && removed["size"]["px"].is_null()
+                        && next["size"]["px"].is_null()
+                    {
+                        let weight = |n: &Value| n["size"]["weight"].as_f64().unwrap_or(1.);
+                        next["size"]["weight"] = (weight(next) + weight(&removed)).into();
+                    }
+                    update_active(doc, &path, pane, None);
+                    collapse(doc, parent)?;
+                } else {
+                    let fields = target_mut(doc, layout, target)?
                         .as_object_mut()
                         .ok_or_else(|| invalid("expected root block"))?;
                     fields.remove("content");
                     fields.insert("type".into(), "row".into());
                     fields.insert("children".into(), json!([]));
-                } else {
-                    let (parent, index) =
-                        path.rsplit_once('/').ok_or_else(|| invalid("no parent"))?;
-                    let i = index
-                        .parse::<usize>()
-                        .map_err(|_| invalid("invalid child index"))?;
-                    let children = array(
-                        doc.pointer_mut(parent)
-                            .ok_or_else(|| invalid("missing children"))?,
-                    )?;
-                    if i >= children.len() {
-                        return Err(invalid("missing child"));
-                    }
-                    children.remove(i);
-                    update_active(doc, &path, pane, None);
                 }
                 Ok(())
             })
-            .await;
-        if killed {
-            result.map_err(|source| Error::CloseFailed {
-                address,
-                source: Box::new(source),
-            })
-        } else {
-            result
+            .await?;
+        kill_unplaced(&client, HashSet::from([address])).await?;
+        Ok(version)
+    }
+}
+
+fn collapse(doc: &mut Value, path: &str) -> Result<()> {
+    let node = doc
+        .pointer_mut(path)
+        .ok_or_else(|| invalid("missing wrapper"))?;
+    let Some(id) = node["id"]
+        .as_str()
+        .filter(|s| {
+            s.strip_prefix("corral-split-")
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        })
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    if !matches!(node["type"].as_str(), Some("row" | "column"))
+        || node.as_object().is_none_or(|o| {
+            o.keys()
+                .any(|k| !matches!(k.as_str(), "id" | "type" | "children" | "size"))
+        })
+        || node["children"].as_array().is_none_or(|v| v.len() != 1)
+        || node["children"][0]["size"]
+            .as_object()
+            .is_some_and(|o| o.keys().any(|k| k != "weight" && k != "px"))
+    {
+        return Ok(());
+    }
+    let mut only = node["children"][0].take();
+    let child_id = only["id"]
+        .as_str()
+        .ok_or_else(|| invalid("missing child id"))?
+        .to_owned();
+    if let Some(fields) = only.as_object_mut() {
+        fields.remove("size");
+        if let Some(size) = node.get("size") {
+            fields.insert("size".into(), size.clone());
         }
     }
+    *node = only;
+    update_active(doc, path, &id, Some(&child_id));
+    Ok(())
+}
+
+// Strip only known presentation fields at schema-defined locations. Never
+// descend into a block's opaque content or arbitrary extension objects.
+fn selection(doc: &Value, layout: &Layout, target: Target<'_>) -> Result<Value> {
+    fn strip(v: &mut Value, kind: &str) {
+        let Some(obj) = v.as_object_mut() else { return };
+        if kind == "node" {
+            obj.remove("title");
+            if let Some(size) = obj.get_mut("size").and_then(Value::as_object_mut) {
+                size.remove("px");
+                size.remove("weight");
+                if size.is_empty() {
+                    obj.remove("size");
+                }
+            }
+            if obj.get("type").and_then(Value::as_str) == Some("stack") {
+                obj.remove("active");
+            }
+            if let Some(children) = obj.get_mut("children").and_then(Value::as_array_mut) {
+                for child in children {
+                    strip(child, "node");
+                }
+            }
+        } else {
+            obj.remove("name");
+            if kind == "space" {
+                obj.remove("active");
+                if let Some(tabs) = obj.get_mut("tabs").and_then(Value::as_array_mut) {
+                    for t in tabs {
+                        strip(t, "tab");
+                    }
+                }
+            } else {
+                for key in ["focused", "before", "zoomed"] {
+                    obj.remove(key);
+                }
+                if let Some(root) = obj.get_mut("root") {
+                    strip(root, "node");
+                }
+            }
+        }
+    }
+    let mut selected = doc
+        .pointer(&layout.path(target)?)
+        .ok_or_else(|| invalid("target missing"))?
+        .clone();
+    strip(
+        &mut selected,
+        match target {
+            Target::Space(_) => "space",
+            Target::Tab(_) => "tab",
+            Target::Pane(_) => "node",
+        },
+    );
+    Ok(selected)
+}
+
+async fn kill_unplaced(client: &Client, addresses: HashSet<String>) -> Result<()> {
+    let mut failure = None;
+    // Document strings are untrusted selectors. Kill only exact, live addresses.
+    for record in client.list(false).await?.terminals {
+        if record.state == "live" && addresses.contains(&record.address) {
+            let mut shared = false;
+            Layout::parse(&client.doc_get(LAYOUT).await?.value)?
+                .visit(|n| shared |= n.terminal() == Some(&record.address));
+            if !shared && let Err(source) = client.kill(&record.address).await {
+                failure = Some(Error::CloseFailed {
+                    address: record.address,
+                    source: Box::new(source),
+                });
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn update_active(doc: &mut Value, path: &str, pane: &str, replacement: Option<&str>) {
@@ -672,6 +867,41 @@ mod tests {
             root = json!({"type":"row","id":i.to_string(),"children":[root]});
         }
         assert!(Layout::parse(&tab(root)).is_err());
+    }
+
+    #[test]
+    fn projects_unknown_leaves_but_edits_fail_closed() {
+        for leaf in [
+            json!({"id":"u","type":"block","content":{"future":{"one":true}}}),
+            json!({"id":"u","type":"future"}),
+        ] {
+            let doc = tab(
+                json!({"id":"row","type":"row","children":[leaf,{"id":"term","type":"block","content":{"terminal":"t1"}}]}),
+            );
+            let view = Layout::project(&doc).unwrap();
+            assert_eq!(
+                view.spaces[0].tabs[0].root.children()[1].terminal(),
+                Some("t1")
+            );
+            assert!(Layout::parse(&doc).is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_then_weighted_spans_respect_missing_and_min_sizes() {
+        let doc = tab(json!({"id":"row","type":"row","children":[
+            {"id":"a","type":"block","content":{"terminal":"t1"},"size":{"px":400}},
+            {"id":"b","type":"block","content":{"terminal":"t2"},"size":{"weight":2}},
+            {"id":"c","type":"block","content":{"terminal":"t3"},"min":120}
+        ]}));
+        let view = Layout::parse(&doc).unwrap();
+        let nodes = view.spaces[0].tabs[0]
+            .root
+            .children()
+            .iter()
+            .collect::<Vec<_>>();
+        assert_eq!(spans(&nodes, 1000.), [400., 400., 200.]);
+        assert_eq!(spans(&nodes, 700.), [400., 180., 120.]);
     }
 
     #[test]

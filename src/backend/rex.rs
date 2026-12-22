@@ -1,9 +1,9 @@
-//! One control connection, with a data stream only for each visible block.
+//! One control connection, with a data stream for visible and recently hidden blocks.
 use super::{
     server::{self, Driver, Live, title},
     *,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use corral_rex as api;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::watch;
@@ -58,6 +58,7 @@ struct Stream {
     sid: String,
     desired: Size,
     claimed: bool,
+    visible: bool,
 }
 struct Divider {
     sid: String,
@@ -106,6 +107,58 @@ fn placeholder(prefix: &str, label: &str) -> bool {
         .strip_prefix(prefix)
         .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
+// X10/normal mode reports use arbitrary bytes for cell coordinates.
+// Convert them to Rex events before the UTF-8 text path sees them.
+fn legacy_mouse(data: &[u8]) -> Option<api::Input<'static>> {
+    let &[27, b'[', b'M', button, x, y] = data else {
+        return None;
+    };
+    let (code, x, y) = (
+        button.checked_sub(32)?,
+        u16::from(x.checked_sub(33)?),
+        u16::from(y.checked_sub(33)?),
+    );
+    if code & 64 != 0 {
+        let (delta_x, delta_y) = [(0, -1), (0, 1), (-1, 0), (1, 0)][usize::from(code & 3)];
+        return Some(api::Input::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        });
+    }
+    let button = match code & 3 {
+        0 => Some(api::Button::Left),
+        1 => Some(api::Button::Middle),
+        2 => Some(api::Button::Right),
+        _ => None,
+    };
+    let action = if code & 32 != 0 {
+        api::MouseAction::Motion
+    } else if button.is_none() {
+        api::MouseAction::Release
+    } else {
+        api::MouseAction::Press
+    };
+    let mods = [
+        "",
+        "shift",
+        "alt",
+        "shift+alt",
+        "ctrl",
+        "shift+ctrl",
+        "alt+ctrl",
+        "shift+alt+ctrl",
+    ][usize::from((code >> 2) & 7)];
+    Some(api::Input::Mouse {
+        action,
+        button,
+        x,
+        y,
+        mods,
+    })
+}
+
 impl Control {
     fn project(&mut self, sid: &str, layer: &api::Layer, node: &api::Node) -> Option<Layout> {
         if let Some(split) = &node.split {
@@ -223,6 +276,9 @@ impl Control {
     }
     async fn claim(&mut self, id: &Id) -> Result<()> {
         let s = self.streams.get_mut(id).context("Block not attached")?;
+        if !s.visible || !server::usable(s.desired) {
+            return Ok(());
+        }
         let sid = &s.sid;
         let bid = &id.local;
         if !s.claimed {
@@ -261,8 +317,19 @@ impl Control {
                         sid,
                         desired,
                         claimed: false,
+                        visible: true,
                     },
                 );
+            }
+            Visibility(id, size) => {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.visible = size.is_some();
+                    if let Some(size) = size {
+                        s.desired = size;
+                    } else if std::mem::take(&mut s.claimed) {
+                        c.disown_block(&s.sid, &id.local).await?;
+                    }
+                }
             }
             Detach(id) => {
                 if let Some(s) = self.streams.remove(&id) {
@@ -279,7 +346,7 @@ impl Control {
             Resize(id, size) => {
                 if let Some(s) = self.streams.get_mut(&id) {
                     s.desired = size;
-                    if s.claimed {
+                    if s.visible && s.claimed && server::usable(size) {
                         c.resize(
                             &s.sid,
                             &id.local,
@@ -292,12 +359,15 @@ impl Control {
                 }
             }
             Focus(id) => {
+                if !self.streams.get(&id).is_some_and(|s| s.visible) {
+                    return Ok(());
+                }
                 let sid = self.session(&id)?;
                 c.focus_block(&sid, &id.local).await?;
                 self.claim(&id).await?;
             }
             FocusReport(id, gained) => {
-                if let Some(s) = self.streams.get(&id) {
+                if let Some(s) = self.streams.get(&id).filter(|s| s.visible) {
                     let action = if gained {
                         api::Focus::In
                     } else {
@@ -311,10 +381,13 @@ impl Control {
                 if typed {
                     self.claim(&id).await?;
                 }
-                let Some(stream) = self.streams.get(&id) else {
+                let Some(stream) = self.streams.get(&id).filter(|s| s.visible) else {
                     return Ok(());
                 };
                 let sid = &stream.sid;
+                if !typed && let Some(mouse) = legacy_mouse(&data) {
+                    return Ok(self.client.input(sid, &id.local, mouse).await?);
+                }
                 let mut text = std::str::from_utf8(&data).context("Rex requires UTF-8 input")?;
                 while !text.is_empty() {
                     let mut n = text.len().min(8192);
@@ -350,11 +423,27 @@ impl Control {
                 )
                 .await?;
             }
-            Close(target) => match target {
-                Target::Session(id) => c.destroy(&id.local).await?,
-                Target::Tab(id) => c.close_window(&self.session(&id)?, &id.local).await?,
-                Target::Pane(id) => c.close_block(&self.session(&id)?, &id.local).await?,
-            },
+            Close {
+                target, expected, ..
+            } => {
+                use api::CloseTarget as Close;
+                let (id, what) = match &target {
+                    Target::Session(id) => (id, Close::Session),
+                    Target::Tab(id) => (id, Close::Window(&id.local)),
+                    Target::Pane(id) => (id, Close::Block(&id.local)),
+                };
+                ensure!(
+                    id.backend == self.name && expected.iter().all(|p| p.backend == self.name),
+                    "Selection changed, review and try again"
+                );
+                let sid = if matches!(what, Close::Session) {
+                    id.local.clone()
+                } else {
+                    self.session(id)?
+                };
+                let blocks = expected.iter().map(|id| id.local.as_str()).collect();
+                c.close_checked(&sid, what, &blocks).await?;
+            }
             Rename(target, label) => match target {
                 Target::Session(id) => c.set_label(&id.local, &label).await?,
                 Target::Tab(id) => {
@@ -398,9 +487,10 @@ impl Live for Control {
         tx: &Sender<Event>,
     ) -> Result<()> {
         self.publish(tx).await?;
+        let mut requests = server::Requests::default();
         loop {
             tokio::select! {
-                r=rx.recv()=>{
+                r=requests.recv(rx)=>{
                     let Some(req)=r else{return Ok(())};
                     if matches!(req,Request::Reconnect){return Ok(())}
                     if let Err(err)=self.request(req,tx).await {tx.send(Event::Error(err.to_string())).await?;}

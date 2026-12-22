@@ -1,7 +1,7 @@
 use crate::backend::{Modes, Mouse};
 use crossterm::event::{
     KeyCode::{self, *},
-    KeyEvent, KeyEventKind, KeyModifiers as Mod, MouseButton, MouseEvent,
+    KeyEvent, KeyEventKind, KeyEventState as State, KeyModifiers as Mod, MouseButton, MouseEvent,
     MouseEventKind::{
         Down as Press, Drag, Moved, ScrollDown, ScrollLeft, ScrollRight, ScrollUp, Up as Release,
     },
@@ -30,11 +30,44 @@ pub fn key(event: KeyEvent, m: Modes) -> Vec<u8> {
         KeyEventKind::Repeat => "",
         KeyEventKind::Release => ":3",
     };
-    let param = format!("{n}{kind}");
+    let locks = 64 * u16::from(event.state.contains(State::CAPS_LOCK))
+        + 128 * u16::from(event.state.contains(State::NUM_LOCK));
+    let param = format!("{}{kind}", if flags == 0 { n } else { n + locks });
     let modified = n > 1 || !kind.is_empty();
     let all = flags & 8 != 0;
     let disambiguate = flags & 1 != 0;
-    let special = match event.code {
+    let keypad = if flags != 0 && event.state.contains(State::KEYPAD) {
+        match event.code {
+            Char(c @ '0'..='9') => Some(57399 + c as u32 - '0' as u32),
+            code => [
+                Char('.'),
+                Char('/'),
+                Char('*'),
+                Char('-'),
+                Char('+'),
+                Enter,
+                Char('='),
+                Char(','),
+                Left,
+                Right,
+                Up,
+                Down,
+                PageUp,
+                PageDown,
+                Home,
+                End,
+                Insert,
+                Delete,
+                KeypadBegin,
+            ]
+            .iter()
+            .position(|k| *k == code)
+            .map(|n| 57409 + n as u32),
+        }
+    } else {
+        None
+    };
+    let special = keypad.or(match event.code {
         Char(c) if all || (disambiguate && !(mods - Mod::SHIFT).is_empty()) => {
             Some(c.to_ascii_lowercase() as u32)
         }
@@ -50,7 +83,7 @@ pub fn key(event: KeyEvent, m: Modes) -> Vec<u8> {
         Pause if all => Some(57362),
         Menu if all => Some(57363),
         _ => None,
-    };
+    });
     if let Some(code) = special {
         let text = if let Char(c) = event.code
             && flags & 16 != 0
@@ -71,7 +104,7 @@ pub fn key(event: KeyEvent, m: Modes) -> Vec<u8> {
         } else {
             String::new()
         };
-        let extra = if modified || !text.is_empty() {
+        let extra = if modified || locks != 0 || !text.is_empty() {
             format!(";{param}{text}")
         } else {
             String::new()

@@ -153,6 +153,22 @@ impl Guard {
             Show,
             LeaveAlternateScreen
         );
+        // The shell must not consume a Kitty key release already in flight.
+        // Keep raw mode until the tty has been quiet for one frame. Bound the
+        // drain even if a device keeps sending motion or key-repeat events.
+        let stdin = io::stdin();
+        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+        let deadline = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < deadline
+            && matches!(poll(&mut fds, 20u16), Ok(1))
+            && fds[0]
+                .revents()
+                .is_some_and(|f| f.contains(PollFlags::POLLIN))
+        {
+            if !matches!(stdin.lock().read(&mut [0;4096]),Ok(n) if n > 0) {
+                break;
+            }
+        }
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -164,12 +180,14 @@ impl Drop for Guard {
 
 // Probe before crossterm owns stdin. DA terminates the reply on terminals
 // which ignore unknown APCs. Preserve ordinary early keystrokes.
-fn probe() -> Result<(bool, bool, Vec<u8>)> {
+fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
     let mut out = io::stdout();
     // tmux and screen use APC for the window title. A graphics query
     // would show up in the status bar and cannot reach the outer emulator.
     if env::var_os("TMUX").is_none() && env::var_os("STY").is_none() {
         write!(out, "\x1b_Ga=q,i=4288711,s=1,v=1,f=24;AAAA\x1b\\")?;
+        // Test explicit grapheme widths with a double-cell space and CPR.
+        write!(out, "\x1b[H\x1b]66;w=2; \x07\x1b[6n\x1b[H")?;
     }
     write!(out, "\x1b[?u\x1b[c")?;
     out.flush()?;
@@ -199,6 +217,7 @@ fn probe() -> Result<(bool, bool, Vec<u8>)> {
     }
     let mut kitty = false;
     let mut keyboard = false;
+    let mut widths = false;
     let mut early = vec![];
     let mut rest = &data[..];
     while !rest.is_empty() {
@@ -208,6 +227,9 @@ fn probe() -> Result<(bool, bool, Vec<u8>)> {
             };
             kitty = rest[..end].starts_with(b"\x1b_Gi=4288711;OK");
             rest = &rest[end + 2..];
+        } else if rest.starts_with(b"\x1b[1;") && rest.get(5) == Some(&b'R') {
+            widths = rest[4] == b'3';
+            rest = &rest[6..];
         } else if rest.starts_with(b"\x1b[?") {
             let Some(end) = rest.iter().skip(3).position(|b| b.is_ascii_alphabetic()) else {
                 break;
@@ -219,7 +241,7 @@ fn probe() -> Result<(bool, bool, Vec<u8>)> {
             rest = &rest[1..]
         }
     }
-    Ok((kitty, keyboard, early))
+    Ok((kitty, keyboard, widths, early))
 }
 
 fn cursor(c: Cursor) -> ShapeCmd {
@@ -310,6 +332,14 @@ fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
     Ok(adapters)
 }
 
+fn install_panic_hook() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        Guard::restore();
+        hook(panic)
+    }));
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -320,18 +350,19 @@ async fn main() -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("corral requires an interactive terminal")
     }
+    let mut sigquit = signal(SignalKind::quit())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sighup = signal(SignalKind::hangup())?;
     let mut sigint = signal(SignalKind::interrupt())?;
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        Guard::restore();
-        hook(panic)
-    }));
+    install_panic_hook();
     let _guard = Guard::enter()?;
-    let (kitty, keyboard, mut early) = probe()?;
+    let (kitty, keyboard, widths, mut early) = probe()?;
+    // Let the outer terminal perform layout, lock-state and compose handling
+    // for text. Ask for physical-key reports only when the pane requests it.
+    let text_keys = Keys::all() - Keys::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+    let mut all_keys = false;
     if keyboard {
-        execute!(io::stdout(), PushKeyboardEnhancementFlags(Keys::all()))?;
+        execute!(io::stdout(), PushKeyboardEnhancementFlags(text_keys))?;
         KEYBOARD.store(true, Ordering::SeqCst);
     }
     execute!(
@@ -383,6 +414,7 @@ async fn main() -> Result<()> {
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _=sigquit.recv()=>break,
             _=sigterm.recv()=>break,
             _=sighup.recv()=>break,
             _=sigint.recv()=>break,
@@ -412,6 +444,7 @@ async fn main() -> Result<()> {
                     if kitty {execute!(io::stdout(),terminal::BeginSynchronizedUpdate)?;}
                     terminal.try_draw(|f| -> io::Result<()> {
                         app.draw(f);
+                        app.encode_frame(f, widths);
                         // Install virtual placements before the corresponding
                         // placeholder glyphs reach Kitty, in the same frame.
                         if kitty {
@@ -423,6 +456,15 @@ async fn main() -> Result<()> {
                     if kitty{execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
                 }
             }
+        }
+        if keyboard && app.report_all_keys() != all_keys {
+            all_keys = !all_keys;
+            let flags = if all_keys { Keys::all() } else { text_keys };
+            execute!(
+                io::stdout(),
+                PopKeyboardEnhancementFlags,
+                PushKeyboardEnhancementFlags(flags)
+            )?;
         }
         if app.quit {
             break;
@@ -445,6 +487,7 @@ async fn main() -> Result<()> {
         }
     }
     painter.update(&mut io::stdout(), vec![])?;
+    drop(input);
     Guard::restore();
     app.detach_all();
     drop(bus);
@@ -463,6 +506,61 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod registration {
     use super::*;
+
+    #[test]
+    fn restore_guard_on_unwind_and_error() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        // Run the actual guard and panic hook in a separate process with an
+        // isolated controlling terminal. Never change the test runner's tty.
+        if env::var_os("CORRAL_GUARD_TEST_CHILD").is_some() {
+            let stty = || {
+                std::process::Command::new("stty")
+                    .arg("-g")
+                    .stdin(std::process::Stdio::inherit())
+                    .output()
+                    .unwrap()
+                    .stdout
+            };
+            let before = stty();
+            assert!(!before.is_empty());
+            let fail = || -> Result<()> {
+                let _guard = Guard::enter()?;
+                bail!("simulated setup error")
+            };
+            assert!(fail().is_err());
+            assert_eq!(before, stty());
+            install_panic_hook();
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let _guard = Guard::enter().unwrap();
+                    panic!("simulated panic")
+                })
+                .is_err()
+            );
+            assert_eq!(before, stty());
+            assert!(!ACTIVE.load(Ordering::SeqCst));
+            return;
+        }
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut cmd = CommandBuilder::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "registration::restore_guard_on_unwind_and_error",
+            "--nocapture",
+        ]);
+        cmd.env("CORRAL_GUARD_TEST_CHILD", "1");
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut output = String::new();
+        pair.master
+            .try_clone_reader()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "{output}");
+        let before_panic = output.split_once("simulated panic").unwrap().0;
+        assert_eq!(before_panic.matches("\x1b[?1049l").count(), 2);
+    }
 
     #[test]
     fn defaults_aliases_and_invalid_destinations() {

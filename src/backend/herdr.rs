@@ -5,7 +5,11 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use corral_herdr as hc;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::{Instant, sleep_until};
 
 pub struct Herdr {
@@ -41,8 +45,13 @@ impl Driver for Herdr {
                 hc::Endpoint::Unix(path)
             }
         };
-        let client = endpoint.connect().await?;
-        let (model, changes) = client.model().await?;
+        let (client, model, changes) = tokio::time::timeout(Duration::from_secs(12), async {
+            let client = endpoint.connect().await?;
+            let (model, changes) = client.model().await?;
+            Ok::<_, hc::Error>((client, model, changes))
+        })
+        .await
+        .context("Core stopped responding")??;
         Ok(Box::new(Core {
             name: self.name.clone(),
             client,
@@ -51,6 +60,8 @@ impl Driver for Herdr {
             streams: HashMap::new(),
             desired: HashMap::new(),
             focus: HashMap::new(),
+            hidden: HashSet::new(),
+            documents: VecDeque::new(),
             projection: Projection::default(),
             _tunnel: tunnel,
         }))
@@ -66,6 +77,8 @@ struct Core {
     // A kept terminal can lose its stream before the restart event arrives.
     desired: HashMap<Id, Size>,
     focus: HashMap<String, Id>,
+    hidden: HashSet<Id>,
+    documents: VecDeque<Arc<hc::Document>>,
     projection: Projection,
     _tunnel: Option<corral_rex::Transport>,
 }
@@ -73,6 +86,7 @@ struct Divider {
     parent: String,
     left: Vec<String>,
     right: Vec<String>,
+    pixels: f64,
 }
 
 #[derive(Default)]
@@ -110,6 +124,37 @@ fn pane(id: Id, label: &str, t: &hc::Terminal) -> Pane {
     }
 }
 
+fn pane_id(name: &str, node: &hc::Node, addr: &str) -> Id {
+    Id::new(name, format!("{}:{}{}", node.id.len(), node.id, addr))
+}
+
+fn extent(layout: &Layout, desired: &HashMap<Id, Size>, row: bool) -> Option<f64> {
+    match layout {
+        Layout::Leaf(p) => {
+            let s = desired.get(&p.id)?;
+            let (cells, cell) = if row {
+                (s.cols, s.cell_width)
+            } else {
+                (s.rows, s.cell_height)
+            };
+            Some((f64::from(cells) + 2.) * f64::from(cell.max(1)))
+        }
+        Layout::Split {
+            axis,
+            first,
+            second,
+            ..
+        } => {
+            let (a, b) = (extent(first, desired, row)?, extent(second, desired, row)?);
+            Some(if row == (*axis == Axis::Columns) {
+                a + b
+            } else {
+                a.max(b)
+            })
+        }
+    }
+}
+
 type Child = (String, f64, Layout);
 impl Projection {
     // Balanced grouping avoids a deep right spine on very wide desktop rows.
@@ -132,6 +177,7 @@ impl Projection {
                     parent: parent.id.clone(),
                     left: ids(&children),
                     right: ids(&rest),
+                    pixels: sum(&children) + sum(&rest),
                 },
             );
         }
@@ -150,32 +196,45 @@ impl Projection {
     }
     fn node(&mut self, core: &Core, tab: &str, node: &hc::Node) -> Option<Layout> {
         if let Some(addr) = node.terminal() {
-            let t = core
-                .model
-                .terminals
-                .get(addr)
-                .filter(|t| t.state == "live")?;
-            let id = Id::new(&core.name, format!("{}:{}{}", node.id.len(), node.id, addr));
+            let id = pane_id(&core.name, node, addr);
             self.panes
                 .insert(id.clone(), (addr.into(), Some(node.id.clone()), tab.into()));
-            return Some(Layout::Leaf(pane(
+            let label = node.title.as_deref().unwrap_or_default();
+            if let Some(t) = core.model.terminals.get(addr).filter(|t| t.state == "live") {
+                return Some(Layout::Leaf(pane(id, label, t)));
+            }
+            use Capabilities as C;
+            self.limits
+                .insert(id.clone(), C::all() - (C::INPUT | C::RESIZE | C::FOCUS));
+            return Some(Layout::Leaf(Pane {
                 id,
-                node.title.as_deref().unwrap_or_default(),
-                t,
-            )));
+                title: format!("{} (exited)", title(&[label, addr])),
+                cwd: None,
+                status: Agent::Unknown,
+                attention: false,
+            }));
         }
-        let mut children: Vec<_> = node
+        let projected: Vec<_> = node
             .children()
             .iter()
-            .filter_map(|c| {
-                let weight = c
-                    .size
-                    .as_ref()
-                    .and_then(|s| s.weight.or(s.px))
-                    .filter(|w| *w > 0.)
-                    .unwrap_or(1.);
-                self.node(core, tab, c).map(|l| (c.id.clone(), weight, l))
-            })
+            .filter_map(|n| self.node(core, tab, n).map(|l| (n, l)))
+            .collect();
+        let row = !matches!(node.kind, hc::Kind::Column { .. });
+        // Once the UI has sent actual viewports, their outer rectangles
+        // reconstruct the available pixel span including the pane borders.
+        let available = projected
+            .iter()
+            .map(|(_, l)| extent(l, &core.desired, row))
+            .sum::<Option<f64>>()
+            .unwrap_or(if row { 960. } else { 576. });
+        let spans = hc::spans(
+            &projected.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            available,
+        );
+        let mut children: Vec<_> = projected
+            .into_iter()
+            .zip(spans)
+            .map(|((n, l), px)| (n.id.clone(), px.max(1.), l))
             .collect();
         // Show stack siblings side by side so all are reachable, active first.
         if let hc::Kind::Stack {
@@ -205,7 +264,9 @@ impl Core {
                         for p in root.panes() {
                             projection
                                 .limits
-                                .insert(p.id.clone(), Capabilities::all() - Capabilities::DIVIDER);
+                                .entry(p.id.clone())
+                                .or_insert(Capabilities::all())
+                                .remove(Capabilities::DIVIDER);
                         }
                     }
                     tabs.push(Tab {
@@ -261,6 +322,22 @@ impl Core {
         tx.send(Event::Limits(std::mem::take(&mut projection.limits)))
             .await?;
         self.projection = projection;
+        self.hidden.retain(|key| self.desired.contains_key(key));
+        tx.send(Event::TreeProblem(self.model.layout_error.clone()))
+            .await?;
+        if let Some(doc) = &self.model.document {
+            if self
+                .documents
+                .back()
+                .is_none_or(|d| d.version != doc.version)
+            {
+                if self.documents.len() == 12 {
+                    self.documents.pop_front();
+                }
+                self.documents.push_back(doc.clone());
+            }
+            tx.send(Event::TreeVersion(doc.version)).await?;
+        }
         tx.send(Event::Tree(sessions)).await?;
         Ok(())
     }
@@ -268,7 +345,26 @@ impl Core {
         let Some((addr, _, _)) = self.projection.panes.get(&id) else {
             return Ok(());
         };
-        let mut params = hc::Attach::new(addr, size.cols, size.rows);
+        self.desired.insert(id.clone(), size);
+        if self.hidden.contains(&id) {
+            return Ok(());
+        }
+        let Some(record) = self.model.terminals.get(addr).filter(|t| t.state == "live") else {
+            tx.send(Event::Terminal(id.clone(), Output::Reset(size)))
+                .await?;
+            tx.send(Event::Terminal(
+                id,
+                Output::Replay(b"Terminal exited".to_vec()),
+            ))
+            .await?;
+            return Ok(());
+        };
+        let (cols, rows) = if server::usable(size) {
+            (size.cols, size.rows)
+        } else {
+            (record.cols, record.rows)
+        };
+        let mut params = hc::Attach::new(addr, cols, rows);
         params.history = 5000;
         params.resumed = true;
         params.display.cell = Some([size.cell_width.into(), size.cell_height.into()]);
@@ -280,15 +376,69 @@ impl Core {
         };
         tx.send(Event::Terminal(id.clone(), Output::Reset(actual)))
             .await?;
-        self.desired.insert(id.clone(), size);
         self.streams.insert(id, attachment);
         Ok(())
     }
     fn binding(&self, key: &Id) -> Result<&(String, Option<String>, String)> {
         self.projection.panes.get(key).context("Pane disappeared")
     }
-    async fn close(&self, target: Target) -> Result<()> {
+    async fn close(
+        &self,
+        target: Target,
+        expected: HashSet<Id>,
+        version: Option<u64>,
+    ) -> Result<()> {
+        const REVIEW: &str = "Selection changed, review and try again";
+        let (Target::Session(id) | Target::Tab(id) | Target::Pane(id)) = &target;
+        ensure!(id.backend == self.name, REVIEW);
+        let shown = self
+            .documents
+            .iter()
+            .find(|d| Some(d.version) == version)
+            .context(REVIEW)?;
         let edit = self.client.edit().await?;
+        let layout = hc::Layout::parse(&edit.base().value)?;
+        let mut actual = HashSet::new();
+        match &target {
+            Target::Session(_) | Target::Tab(_) => {
+                let group = match &target {
+                    Target::Session(id) => hc::Target::Space(&id.local),
+                    Target::Tab(id) => hc::Target::Tab(&id.local),
+                    _ => unreachable!(),
+                };
+                edit.verify(shown, group).context(REVIEW)?;
+                for space in &layout.spaces {
+                    for tab in &space.tabs {
+                        if group == hc::Target::Space(&space.id)
+                            || group == hc::Target::Tab(&tab.id)
+                        {
+                            tab.root.visit(&mut |n| {
+                                if let Some(addr) = n.terminal() {
+                                    actual.insert(pane_id(&self.name, n, addr));
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            Target::Pane(id) => {
+                let (_, block, _) = self.binding(id).context(REVIEW)?;
+                if let Some(block) = block {
+                    edit.verify(shown, hc::Target::Pane(block))
+                        .context(REVIEW)?;
+                    layout.visit(|n| {
+                        if &n.id == block
+                            && let Some(addr) = n.terminal()
+                        {
+                            actual.insert(pane_id(&self.name, n, addr));
+                        }
+                    });
+                } else {
+                    actual.insert(id.clone());
+                }
+            }
+        }
+        ensure!(actual == expected, REVIEW);
         match target {
             Target::Session(id) => {
                 edit.close_group(hc::Target::Space(&id.local)).await?;
@@ -298,7 +448,7 @@ impl Core {
             }
             Target::Pane(id) => {
                 let (address, block, tab) = self.binding(&id)?;
-                let layout = hc::Layout::parse(&edit.base().value)?;
+
                 if let Some(block) = block {
                     let t = layout
                         .spaces
@@ -315,6 +465,7 @@ impl Core {
                     });
                     ensure!(found, "Pane replaced");
                     if count == 1 {
+                        edit.verify(shown, hc::Target::Tab(tab)).context(REVIEW)?;
                         edit.close_group(hc::Target::Tab(tab)).await?;
                     } else {
                         edit.close(block).await?;
@@ -323,6 +474,15 @@ impl Core {
                     let mut placed = false;
                     layout.visit(|n| placed |= n.terminal() == Some(address));
                     ensure!(!placed, "Terminal is now in the layout");
+                    ensure!(
+                        self.client
+                            .list(false)
+                            .await?
+                            .terminals
+                            .iter()
+                            .any(|t| &t.address == address && t.state == "live"),
+                        REVIEW
+                    );
                     self.client.kill(address).await?;
                 }
             }
@@ -376,11 +536,37 @@ impl Core {
             List | Subscribe => self.publish(tx).await?,
             Reconnect => {}
             Attach(id, size) => self.attach(id, size, tx).await?,
+            Visibility(id, size) => {
+                if let Some(size) = size {
+                    self.hidden.remove(&id);
+                    self.desired.insert(id.clone(), size);
+                    if let Some(s) = self.streams.get(&id) {
+                        if s.size_control() && server::usable(size) {
+                            s.prefer_size(hc::Size {
+                                cols: size.cols,
+                                rows: size.rows,
+                            })
+                            .await?;
+                        }
+                    } else {
+                        self.attach(id, size, tx).await?;
+                    }
+                } else {
+                    self.hidden.insert(id.clone());
+                    if let Some(s) = self.streams.get(&id) {
+                        s.focus(false).await?;
+                    }
+                }
+            }
             Detach(id) => {
+                self.hidden.remove(&id);
                 self.desired.remove(&id);
                 self.streams.remove(&id);
             }
             Focus(id) => {
+                if self.hidden.contains(&id) {
+                    return Ok(());
+                }
                 let tab = self.binding(&id)?.2.clone();
                 self.focus.insert(tab, id.clone());
                 if let Some(s) = self.streams.get(&id) {
@@ -388,11 +574,17 @@ impl Core {
                 }
             }
             FocusReport(id, on) => {
+                if self.hidden.contains(&id) {
+                    return Ok(());
+                }
                 if let Some(s) = self.streams.get(&id) {
                     s.focus(on).await?;
                 }
             }
             Input(id, data) | Pointer(id, data) => {
+                if self.hidden.contains(&id) {
+                    return Ok(());
+                }
                 if let Some(s) = self.streams.get(&id) {
                     for part in data.chunks(65536) {
                         s.input(part).await?;
@@ -407,11 +599,24 @@ impl Core {
                 }
             }
             Resize(id, size) => {
+                if self.hidden.contains(&id) {
+                    return Ok(());
+                }
                 if let Some(desired) = self.desired.get_mut(&id) {
                     *desired = size;
                 }
-                if let Some(s) = self.streams.get(&id) {
-                    s.resize(size.cols, size.rows).await?;
+                if server::usable(size)
+                    && let Some(s) = self.streams.get(&id)
+                {
+                    if s.size_control() {
+                        s.prefer_size(hc::Size {
+                            cols: size.cols,
+                            rows: size.rows,
+                        })
+                        .await?;
+                    } else {
+                        s.resize(size.cols, size.rows).await?;
+                    }
                 }
             }
             CreateSession => {
@@ -475,7 +680,11 @@ impl Core {
                 };
                 self.client.edit().await?.rename(target, &label).await?;
             }
-            Close(target) => self.close(target).await?,
+            Close {
+                target,
+                expected,
+                version,
+            } => self.close(target, expected, version).await?,
             Divider(id, ratio) => {
                 let d = self
                     .projection
@@ -485,7 +694,7 @@ impl Core {
                 self.client
                     .edit()
                     .await?
-                    .resize(&d.parent, &d.left, &d.right, ratio)
+                    .resize_pixels(&d.parent, &d.left, &d.right, ratio, d.pixels)
                     .await?;
             }
         }
@@ -509,26 +718,43 @@ impl Live for Core {
         rx: &mut Receiver<Request>,
         tx: &Sender<Event>,
     ) -> Result<()> {
-        self.publish(tx).await?;
-        if let Some(msg) = &self.model.layout_error {
-            tx.send(Event::Error(msg.clone())).await?;
+        let client = self.client.clone();
+        // Probe in parallel with the whole actor, including blocked RPCs.
+        // A healthy idle core otherwise has a 15-second heartbeat interval.
+        let watchdog = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::time::timeout(Duration::from_secs(7), client.machines())
+                    .await
+                    .context("Core stopped responding")??;
+            }
+        };
+        tokio::select! {
+            result=watchdog=>result,
+            result=self.process(rx,tx)=>result,
         }
+    }
+}
+impl Core {
+    async fn process(&mut self, rx: &mut Receiver<Request>, tx: &Sender<Event>) -> Result<()> {
+        self.publish(tx).await?;
         let mut publish = None;
-        let mut heartbeat = Instant::now() + Duration::from_secs(50);
+        let mut requests = server::Requests::default();
         loop {
             tokio::select! {
-                r=rx.recv()=>{
+                r=requests.recv(rx)=>{
                     let Some(req)=r else{return Ok(())};
                     if matches!(req,Request::Reconnect){return Ok(())}
+                    if matches!(req,Request::Attach(..)|Request::Resize(..)|Request::Visibility(_,Some(_))){
+                        publish.get_or_insert(Instant::now()+Duration::from_millis(30));
+                    }
                     if let Err(e)=self.request(req,tx).await {tx.send(Event::Error(e.to_string())).await?;}
                 }
-                _=sleep_until(publish.unwrap_or(heartbeat)), if publish.is_some()=>{
+                _=sleep_until(publish.unwrap_or_else(Instant::now)), if publish.is_some()=>{
                     self.publish(tx).await?;
                     publish=None;
                 }
-                _=sleep_until(heartbeat)=>anyhow::bail!("Core stopped responding"),
                 event = self.changes.recv() => {
-                    heartbeat = Instant::now() + Duration::from_secs(50);
                     if self.update(event?,tx).await? {
                         // Coalesce terminal.run and the following document CAS.
                         publish.get_or_insert(Instant::now()+Duration::from_millis(30));

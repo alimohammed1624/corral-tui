@@ -366,7 +366,15 @@ async fn input_resume_output_exit() {
     a.write(&s, &b, "d\\n'\r").await.unwrap();
     until(&mut t, "abcd").await;
     t.reconnect().await.unwrap();
-    assert!(matches!(next(&mut t).await, TerminalEvent::Reconnecting));
+    // The shell prompt can arrive in its own frame after "abcd". It
+    // belongs to the old stream and must precede the reconnect boundary.
+    loop {
+        match next(&mut t).await {
+            TerminalEvent::Output(_) => continue,
+            TerminalEvent::Reconnecting => break,
+            other => panic!("expected reconnect, got {other:?}"),
+        }
+    }
     a.write(
         &s,
         &b,
@@ -547,4 +555,98 @@ async fn attach_during_output() {
         })
         .collect();
     assert_eq!(rows, (1..=500).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn snapshot_keyboard_cursor_tabs_and_background_erase() {
+    let Some(server) = Server::start().await else {
+        return;
+    };
+    let c = server.client().await;
+    let (s, b) = shell(&c).await;
+    c.resize(&s, &b, 80, 12, None).await.unwrap();
+    let mut live = c.terminal(&s, &b).await.unwrap();
+    picture(&mut live).await;
+    c.write(
+        &s,
+        &b,
+        concat!(
+            "stty -echo; seq 1 50; printf '",
+            r"\033[2J\033[H\033[48;5;231mWHITE\033[0m\r\n",
+            r"\033[48;5;123mINDEX\033[K\033[0m\r\n",
+            r"\033[48;2;30;40;50mRGB\033[K\033[0m\r\n",
+            r"\033[3g\033[6G\033H\033[7;9H\0337\033[4;1H",
+            r"\033[?1003h\033[?1006h\033[?1004h\033[?2004h\033[?1h",
+            r"\033[>1u\033[>13uREAD%s' Y; read x",
+            "\r"
+        ),
+    )
+    .await
+    .unwrap();
+    until(&mut live, "READY").await;
+    let other = server.client().await;
+    let mut stream = other.terminal(&s, &b).await.unwrap();
+    let shot = picture(&mut stream).await;
+    let vt = String::from_utf8_lossy(&shot.vt);
+    for code in [
+        "\x1b[>1u\x1b[>13u",
+        "\x1b[7;9H",
+        "\x1b7",
+        "\x1b[3g\x1b[6G\x1bH",
+        "\x1b[?1003h",
+        "\x1b[?1006h",
+        "\x1b[?1004h",
+        "\x1b[?2004h",
+        "\x1b[?1h",
+    ] {
+        assert!(vt.contains(code), "missing {code:?} in {vt:?}");
+    }
+    let mut parser = vt100::Parser::new(12.try_into().unwrap(), 80.try_into().unwrap(), 100);
+    parser.process(&shot.vt);
+    let bg = |row, col| parser.screen().cell(row, col).unwrap().bgcolor();
+    assert_eq!(bg(0, 4), vt100::Color::Idx(231));
+    assert_eq!(bg(0, 5), vt100::Color::Default);
+    assert_eq!(bg(1, 79), vt100::Color::Idx(123));
+    assert_eq!(bg(2, 79), vt100::Color::Rgb(30, 40, 50));
+    assert_eq!(bg(3, 79), vt100::Color::Default);
+    c.write(&s, &b, "\r").await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_close_refuses_concurrent_split_and_missing_block() {
+    let Some(server) = Server::start().await else {
+        return;
+    };
+    let c = server.client().await;
+    let (s, b) = shell(&c).await;
+    let view = c.view(&s).await.unwrap();
+    let window = &view.windows[0].window_id;
+    let shown = std::collections::HashSet::from([b.as_str()]);
+    let other = server.client().await;
+    let split = other
+        .new_split(&s, &b, Direction::Vertical, Side::After, true)
+        .await
+        .unwrap();
+    for target in [
+        CloseTarget::Session,
+        CloseTarget::Window(window),
+        CloseTarget::Block(&split.block_ids[0]),
+    ] {
+        assert!(matches!(
+            c.close_checked(&s, target, &shown).await,
+            Err(Error::SelectionChanged)
+        ));
+        assert_eq!(other.view(&s).await.unwrap().blocks().count(), 2);
+    }
+    c.close_checked(&s, CloseTarget::Block(&b), &shown)
+        .await
+        .unwrap();
+    assert!(matches!(
+        c.close_checked(&s, CloseTarget::Block(&b), &shown).await,
+        Err(Error::SelectionChanged)
+    ));
+    let expected = std::collections::HashSet::from([split.block_ids[0].as_str()]);
+    c.close_checked(&s, CloseTarget::Session, &expected)
+        .await
+        .unwrap();
 }

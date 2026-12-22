@@ -70,18 +70,33 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
 
 ## Behavior and limits
 
-- Only visible terminals stream. Rex keeps its server grid until you focus or
-  type in a pane. A smaller view follows the cursor. Rex receives UTF-8 input.
-- herdr-core edits update the shared desktop document. Focus stays local.
-  Closing the last block removes its tab and keeps the space. Unplaced
-  terminals are accessible separately. Nonterminal blocks are omitted and
-  stacks appear side by side with divider editing disabled. Closing a whole
-  tab or space also removes its desktop-only content.
-- Kitty supports live inline PNG and RGB(A) images and Unicode placeholders.
-  Image replay depends on the server. Rex snapshots omit virtual placements
-  and animation. Scrollback is limited to 5,000 lines.
+- Corral streams visible panes and caches up to eight recently hidden ones.
+  Hidden panes keep receiving output without resize requests. A smaller view
+  follows the cursor. Rex keeps its grid until you focus a pane or type in it.
+- herdr-core shares the desktop layout. Focus stays local. Closing the last
+  block removes its tab and keeps the space. Exited tabs remain closable.
+  Unplaced terminals are listed separately. Stacks appear side by side.
+  Desktop-only blocks are hidden, but closing a whole tab or space removes
+  them too. An unreadable layout leaves the last good view with a warning.
+- Close checks the selection again. herdr-core uses a versioned document
+  write before stopping terminals. A failed stop can leave an unplaced
+  shell. Rex has no conditional close, so another client can still change
+  a window between the final check and the close request.
+- Kitty displays live inline PNG, RGB(A) and Unicode placeholder graphics.
+  Images survive tab switches while cached. **herdr-core never replays
+  images** after eviction or reconnect. Rex restores visible pinned RGB(A)
+  images, omitting virtual placements and animation. Scrollback is limited
+  to 5,000 lines.
+- `kitten icat FILE` works as usual on Rex. herdr-core reports no pixel size
+  to programs, so give icat the pane's columns, rows, width and height, e.g.
+  `kitten icat --transfer-mode=stream --use-window-size=84,28,840,532 FILE`.
+- Kitty draws joined emoji and flags as they are. Terminals without its
+  explicit-width support, such as tmux, show a replacement for joined emoji.
 
 Run `cargo test --workspace` for Rust tests. After a debug build,
 `python3 tests/e2e/corral_servers.py` exercises both private servers in
 real kitty. See [harness requirements](tests/e2e/README.md).
 Add `--ssh` to include a throwaway loopback SSH server as an ordinary user.
+Run the same script with `--regressions` for close conflicts, sizing,
+Rex input and a simulated frozen connection. `corral_graphics.py` and
+`corral_fidelity.py` in the same folder cover images, input and exit.

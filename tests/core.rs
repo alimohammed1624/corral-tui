@@ -418,3 +418,445 @@ fn image_clipping_uses_the_panned_viewport_and_cell_offsets() {
     g.command(b"a=d,d=q,x=3,y=4,z=-4", (0, 0), size, false);
     assert!(g.visible(rect, 0, false).is_empty());
 }
+
+#[test]
+fn padded_and_raw_graphics_and_size_queries() {
+    let mut screen = Screen::new(size());
+    for payload in ["AAECAw==", "AAECAw"] {
+        let query = format!("\x1b_Ga=q,i=7,s=1,v=1;{payload}\x1b\\");
+        assert_eq!(live(&mut screen, &query), b"\x1b_Gi=7;OK\x1b\\");
+    }
+    assert_eq!(
+        live(&mut screen, "\x1b[14t\x1b[16t\x1b[18t\x1b[c"),
+        b"\x1b[4;96;240t\x1b[6;16;8t\x1b[8;6;30t\x1b[?62;22c"
+    );
+    assert_eq!(
+        live(
+            &mut screen,
+            "\x1b_Ga=T,f=32,i=1,s=1,v=1,c=3,r=2,m=1;AAE\x1b\\\x1b_Gm=0;AgM=\x1b\\\x1b[6n"
+        ),
+        b"\x1b_Gi=1;OK\x1b\\\x1b[2;4R"
+    );
+    let payload = STANDARD.encode(vec![0; 98304]);
+    assert_eq!(payload.len(), 131072);
+    assert_eq!(
+        live(
+            &mut screen,
+            &format!("\x1b_Ga=t,f=24,i=2,s=256,v=128;{payload}\x1b\\")
+        ),
+        b"\x1b_Gi=2;OK\x1b\\"
+    );
+}
+#[test]
+fn grapheme_clusters_and_sgr_across_chunk_boundaries() {
+    use ratatui::style::Modifier;
+    for cluster in ["👩‍💻", "👨‍👩‍👧‍👦", "🇩🇪", "❤️", "👋🏿", "1️⃣"]
+    {
+        let mut screen = Screen::new(size());
+        for b in format!("A{cluster}B").bytes() {
+            screen.apply(Output::Live(vec![b]));
+        }
+        assert_eq!(screen.cell(1, 0, false).text, cluster);
+        assert_eq!(screen.cell(3, 0, false).text, "B");
+        assert_eq!(screen.cursor().unwrap().x, 4);
+        assert_eq!(screen.line(0), format!("A{cluster}B"));
+        live(&mut screen, "\x1b[2J\x1b[H");
+        assert_eq!(screen.line(0), "");
+    }
+    let mut s = Screen::new(size());
+    live(
+        &mut s,
+        "\x1b[1;2;38;2;221;222;1mA\x1b[221mB\x1b[1;222mC\x1b[22mD",
+    );
+    for (x, m) in [
+        Modifier::BOLD | Modifier::DIM,
+        Modifier::DIM,
+        Modifier::BOLD,
+        Modifier::empty(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(s.cell(x as u16, 0, false).style.add_modifier, m);
+    }
+    live(
+        &mut s,
+        "\r\x1b[58:2::10:20:30;4:2mA\x1b[4:3mB\x1b[4:4mC\x1b[4:5mD",
+    );
+    for x in 0..4 {
+        assert_eq!(s.underline(x, 0), x as u8 + 2);
+        assert_eq!(
+            s.cell(x, 0, false).style.underline_color,
+            Some(Color::Rgb(10, 20, 30))
+        );
+    }
+}
+
+fn sessions(n: u8) -> Vec<Session> {
+    vec![Session {
+        id: Id::new("demo", "session"),
+        title: "work".into(),
+        tabs: (1..=n)
+            .map(|i| Tab {
+                id: Id::new("demo", format!("tab{i}")),
+                title: format!("shell{i}"),
+                root: pane(i),
+                focused: None,
+            })
+            .collect(),
+    }]
+}
+fn key(app: &mut App, c: char) {
+    app.input(Input::Key(KeyEvent::new(KeyCode::Char(c), Mod::NONE)))
+}
+fn prefix(app: &mut App) {
+    app.input(Input::Key(KeyEvent::new(KeyCode::Char('b'), Mod::CONTROL)))
+}
+fn tree_app(n: u8) -> App {
+    let mut app = App::new(
+        vec![Host {
+            id: "demo".into(),
+            title: "Demo".into(),
+            capabilities: Capabilities::all(),
+        }],
+        'b',
+        24,
+    );
+    app.event(0, Event::Connection(Connection::Connected));
+    app.event(0, Event::TreeVersion(5));
+    app.event(0, Event::Tree(sessions(n)));
+    render(&mut app);
+    app
+}
+fn render(app: &mut App) -> String {
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    term.backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect()
+}
+#[test]
+fn prompt_tracks_contents_and_original_version() {
+    for hotkey in ['&', 'X', 'x', ',', 'r', '$'] {
+        let mut app = tree_app(1);
+        prefix(&mut app);
+        key(&mut app, hotkey);
+        let mut changed = sessions(1);
+        changed[0].tabs[0].root = if matches!(hotkey, 'x' | 'r') {
+            pane(2)
+        } else {
+            split()
+        };
+        if hotkey == ',' {
+            changed[0].tabs[0].id = Id::new("demo", "different-tab");
+        }
+        if hotkey == '$' {
+            changed[0].id = Id::new("demo", "different-session");
+        }
+        app.event(0, Event::Tree(changed));
+        assert!(render(&mut app).contains("Cancelled"));
+        key(&mut app, 'y');
+        app.input(Input::Key(KeyEvent::new(KeyCode::Enter, Mod::NONE)));
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Close { .. } | Request::Rename(..)))
+        );
+    }
+    let mut app = tree_app(1);
+    prefix(&mut app);
+    key(&mut app, '&');
+    app.event(0, Event::TreeVersion(6));
+    app.event(0, Event::Tree(sessions(2)));
+    key(&mut app, 'y');
+    assert!(
+        matches!(app.outbox.last(),Some((0,Request::Close{version:Some(5),expected,..})) if expected.len()==1 && expected.contains(&Id::new("demo",1)))
+    );
+    prefix(&mut app);
+    key(&mut app, 'X');
+    app.event(
+        0,
+        Event::Connection(Connection::Disconnected("gone".into())),
+    );
+    key(&mut app, 'y');
+    assert_eq!(
+        app.outbox
+            .iter()
+            .filter(|(_, r)| matches!(r, Request::Close { .. }))
+            .count(),
+        1
+    );
+}
+#[test]
+fn hidden_streams_are_bounded_and_never_claimed_implicitly() {
+    let mut app = tree_app(12);
+    assert!(matches!(&app.outbox[..],[(0,Request::Attach(id,_))] if id.local=="1"));
+    app.outbox.clear();
+    prefix(&mut app);
+    key(&mut app, 'n');
+    render(&mut app);
+    assert!(
+        matches!(&app.outbox[..],[(0,Request::Visibility(id,None)),(0,Request::Attach(..)),(0,Request::Focus(_))] if id.local=="1")
+    );
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(b"still alive".to_vec())),
+    );
+    app.outbox.clear();
+    prefix(&mut app);
+    key(&mut app, 'p');
+    assert!(render(&mut app).contains("still alive"));
+    assert!(
+        matches!(&app.outbox[..],[(0,Request::Visibility(_,None)),(0,Request::Visibility(id,Some(_))),(0,Request::Focus(_))] if id.local=="1")
+    );
+    app.outbox.clear();
+    for _ in 0..9 {
+        prefix(&mut app);
+        key(&mut app, 'n');
+        render(&mut app);
+    }
+    assert_eq!(
+        app.outbox
+            .iter()
+            .filter(|(_, r)| matches!(r, Request::Detach(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !app.outbox
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Resize(..)))
+    );
+}
+#[test]
+fn empty_session_quit_tree_problem_and_prefix_encoding() {
+    let mut app = tree_app(0);
+    app.event(0, Event::TreeProblem(Some("layout invalid\x1b\n".into())));
+    assert!(render(&mut app).contains("layout invalid"));
+    app.event(0, Event::TreeProblem(None));
+    assert!(!render(&mut app).contains("layout invalid"));
+    key(&mut app, 'q');
+    assert!(app.quit);
+    let mut app = tree_app(1);
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(b"\x1b[>3u".to_vec())),
+    );
+    prefix(&mut app);
+    prefix(&mut app);
+    assert!(matches!(app.outbox.last(),Some((0,Request::Input(_, data))) if data==b"\x1b[98;5u"));
+    use crossterm::event::KeyEventState;
+    let kp = KeyEvent::new_with_kind_and_state(
+        KeyCode::Char('5'),
+        Mod::NONE,
+        KeyEventKind::Press,
+        KeyEventState::KEYPAD | KeyEventState::NUM_LOCK,
+    );
+    assert_eq!(input::key(kp, Modes::default()), b"5");
+    assert_eq!(
+        input::key(
+            kp,
+            Modes {
+                keyboard: 9,
+                ..Default::default()
+            }
+        ),
+        b"\x1b[57404;129u"
+    );
+}
+#[test]
+fn alternate_scroll_and_pointer_capture() {
+    use MouseButton::Left;
+    use MouseEventKind::*;
+    let mut app = tree_app(2);
+    let send = |app: &mut App, bytes: &[u8]| {
+        app.event(
+            0,
+            Event::Terminal(Id::new("demo", 1), Output::Live(bytes.to_vec())),
+        )
+    };
+    let mouse = |app: &mut App, column, row, kind| {
+        app.input(Input::Mouse(MouseEvent {
+            column,
+            row,
+            kind,
+            modifiers: Mod::NONE,
+        }))
+    };
+    send(&mut app, b"\x1b[?1049h\x1b[?1h");
+    app.outbox.clear();
+    mouse(&mut app, 30, 5, ScrollDown);
+    assert!(
+        matches!(app.outbox.last(),Some((0,Request::Input(_, data))) if data==b"\x1bOB\x1bOB\x1bOB")
+    );
+    send(&mut app, b"\x1b[?1007l");
+    mouse(&mut app, 30, 5, ScrollUp);
+    assert_eq!(app.outbox.len(), 1);
+    send(&mut app, b"\x1b[?1002h\x1b[?1006h");
+    mouse(&mut app, 30, 5, Down(Left));
+    mouse(&mut app, 2, 0, Drag(Left));
+    assert!(
+        matches!(app.outbox.last(),Some((0,Request::Pointer(_,data))) if data==b"\x1b[<32;1;1M")
+    );
+    prefix(&mut app);
+    key(&mut app, '?');
+    mouse(&mut app, 1, 19, Up(Left));
+    assert!(
+        matches!(app.outbox.last(),Some((0,Request::Pointer(id,data))) if id.local=="1" && data==b"\x1b[<0;1;16m")
+    );
+    key(&mut app, 'q');
+    mouse(&mut app, 30, 5, Down(Left));
+    prefix(&mut app);
+    key(&mut app, 'n');
+    assert!(
+        matches!(app.outbox.last(),Some((0,Request::Pointer(id,data))) if id.local=="1" && data.ends_with(b"m"))
+    );
+}
+
+#[test]
+fn prompt_ignores_automatic_titles_focus_order_and_rename_edits() {
+    for hotkey in ['r', ',', '$', 'x', '&', 'X'] {
+        let rename = matches!(hotkey, 'r' | ',' | '$');
+        let mut app = tree_app(2);
+        prefix(&mut app);
+        key(&mut app, hotkey);
+        let mut tree = sessions(2);
+        for (n, c) in "continuous".chars().enumerate() {
+            if rename {
+                key(&mut app, c);
+            }
+            if n == 3 {
+                tree[0].title = "renamed session".into();
+                let tab = &mut tree[0].tabs[0];
+                tab.title = "renamed".into();
+                if let Layout::Leaf(p) = &mut tab.root {
+                    p.cwd = Some("/tmp".into());
+                    p.status = Agent::Working;
+                    p.title = "sh".into();
+                }
+                tab.focused = Some(Id::new("demo", 1));
+                if rename {
+                    tab.root = split();
+                }
+                tree[0].tabs.reverse();
+                app.event(0, Event::TreeVersion(99));
+                app.event(0, Event::Tree(tree.clone()));
+            }
+        }
+        assert!(!render(&mut app).contains("Cancelled"));
+        if rename {
+            app.input(Input::Key(KeyEvent::new(KeyCode::Enter, Mod::NONE)));
+            assert!(
+                matches!(app.outbox.last(),Some((0,Request::Rename(_,text))) if text=="continuous")
+            );
+        } else {
+            key(&mut app, 'y');
+            assert!(matches!(
+                app.outbox.last(),
+                Some((
+                    0,
+                    Request::Close {
+                        version: Some(5),
+                        ..
+                    }
+                ))
+            ));
+        }
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Input(..)))
+        );
+    }
+}
+
+#[test]
+fn cancellation_is_modal_until_explicitly_dismissed() {
+    for disconnect in [false, true] {
+        for hotkey in ['r', ',', '$', 'x', '&', 'X', 'w', '?', '['] {
+            let mut app = tree_app(1);
+            prefix(&mut app);
+            key(&mut app, hotkey);
+            if hotkey == 'r' {
+                key(&mut app, 'a');
+            }
+            if disconnect {
+                app.event(
+                    0,
+                    Event::Connection(Connection::Disconnected("offline".into())),
+                );
+                app.event(0, Event::Connection(Connection::Connected));
+                app.event(0, Event::Tree(sessions(1)));
+            } else {
+                let mut changed = sessions(2);
+                changed[0].id = Id::new("demo", "replacement");
+                changed[0].tabs.remove(0);
+                app.event(0, Event::Tree(changed));
+            }
+            assert!(
+                render(&mut app).contains("Esc or Enter to dismiss"),
+                "{hotkey}"
+            );
+            app.outbox.clear();
+            for c in "ycontinues".chars() {
+                key(&mut app, c);
+            }
+            app.input(Input::Paste("leak".into()));
+            app.input(Input::Mouse(MouseEvent {
+                column: 40,
+                row: 7,
+                kind: MouseEventKind::Down(MouseButton::Left),
+                modifiers: Mod::NONE,
+            }));
+            prefix(&mut app);
+            key(&mut app, 'd');
+            assert!(!app.quit);
+            assert!(app.outbox.is_empty(), "{hotkey}: {:?}", app.outbox);
+            assert!(render(&mut app).contains("Cancelled"));
+            app.input(Input::Key(KeyEvent::new(
+                if disconnect {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Esc
+                },
+                Mod::NONE,
+            )));
+            key(&mut app, 'q');
+            assert!(matches!(&app.outbox[..],[(0,Request::Input(_,data))] if data==b"q"));
+        }
+    }
+}
+
+#[test]
+fn synchronized_clusters_and_images_share_the_pending_cursor() {
+    let mut s = Screen::new(size());
+    live(&mut s, "abc\x1b[?20");
+    live(
+        &mut s,
+        "26h👩‍💻x\x1b_Ga=T,q=2,f=24,s=1,v=1,c=4,r=2;/wAA\x1b\\\x1b[6n",
+    );
+    assert_eq!(s.line(0), "abc");
+    assert_eq!(live(&mut s, "\x1b[?2026l"), b"\x1b[2;11R");
+    assert_eq!(s.line(0), "abc👩‍💻x");
+    let draws = s
+        .graphics
+        .viewport(Rect::new(0, 0, 30, 6), 0, false, (0, 0), None);
+    assert_eq!(draws[0].area, Rect::new(6, 0, 4, 2));
+}
+
+#[test]
+fn disconnected_tree_does_not_cover_the_connection_state() {
+    let mut app = tree_app(1);
+    app.event(
+        0,
+        Event::Connection(Connection::Disconnected("offline".into())),
+    );
+    assert!(render(&mut app).contains("Disconnected · offline"));
+    app.event(0, Event::Connection(Connection::Connected));
+    assert!(render(&mut app).contains("Loading sessions"));
+    app.event(0, Event::Tree(sessions(1)));
+    assert!(!render(&mut app).contains("Loading sessions"));
+}

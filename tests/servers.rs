@@ -72,6 +72,6 @@ fn only_visible_panes_attach_and_queries_are_never_keystrokes() {
     term.draw(|f| app.draw(f)).unwrap();
     let second = Id::new("a", 1);
     assert!(matches!(&app.outbox[..],
-        [(0,Request::Detach(old)),(0,Request::Attach(new,_)),(0,Request::Focus(id))]
+        [(0,Request::Visibility(old,None)),(0,Request::Attach(new,_)),(0,Request::Focus(id))]
         if old==&first && new==&second && id==&second));
 }

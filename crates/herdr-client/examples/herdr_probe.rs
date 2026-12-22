@@ -27,6 +27,7 @@ fn describe(m: &Model, id: &str) -> String {
 }
 fn tree(m: &Model, node: &Node, depth: usize) {
     let label = match &node.kind {
+        Kind::Unknown => "unknown".into(),
         Kind::Row { .. } => "row".into(),
         Kind::Column { .. } => "column".into(),
         Kind::Stack { .. } => "stack".into(),

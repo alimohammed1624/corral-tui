@@ -477,6 +477,15 @@ impl Attachment {
     pub async fn focus(&self, gained: bool) -> Result<()> {
         self.send(wire::FOCUS, vec![gained as u8]).await
     }
+    /// Set the desired grid without taking control from another viewer.
+    /// On a negotiated stream only the current leader's grid is applied.
+    pub async fn prefer_size(&self, size: Size) -> Result<()> {
+        if !self.size_control {
+            return Err(Error::Protocol("size control unavailable"));
+        }
+        self.send(wire::FACTS, serde_json::to_vec(&json!({"size":size}))?)
+            .await
+    }
     pub async fn facts(&self, display: &Display) -> Result<()> {
         self.send(wire::FACTS, serde_json::to_vec(display)?).await
     }

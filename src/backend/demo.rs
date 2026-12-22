@@ -249,9 +249,11 @@ impl Demo {
                 }
                 return Ok(vec![]);
             }
-            Resize(id, size) => {
+            Visibility(_, None) => return Ok(vec![]),
+            Visibility(id, Some(size)) | Resize(id, size) => {
                 if let Some(s) = self.shells.get(&id) {
-                    s.master.resize(dimensions(size))?
+                    s.master.resize(dimensions(size))?;
+                    return Ok(vec![Event::Size(id, size)]);
                 }
                 return Ok(vec![]);
             }
@@ -308,7 +310,15 @@ impl Demo {
                     }
                 }
             },
-            Close(target) => self.close(&target),
+            Close {
+                target, expected, ..
+            } => {
+                anyhow::ensure!(
+                    target.terminals(&self.sessions).as_ref() == Some(&expected),
+                    "Close cancelled · target changed"
+                );
+                self.close(&target);
+            }
         }
         Ok(vec![Event::Tree(self.sessions.clone())])
     }

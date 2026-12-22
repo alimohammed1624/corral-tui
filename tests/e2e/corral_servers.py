@@ -180,6 +180,38 @@ def close(t, key):
     time.sleep(.2)
 
 
+def fresh_prompt(t, s, addr, rename_tab):
+    """Drive a prompt across a real foreground/title change on a new shell."""
+    prefix(t, "comma" if rename_tab else "x")
+    t.wait_for("Rename" if rename_tab else "Close")
+    if rename_tab:
+        t.type("Ht")
+    # Ensure a title change while editing even on very fast machines.
+    sent = r"printf '\033]2;FRESH\007'"
+    leaked = s.root / "leaked-key"
+    if not rename_tab:
+        sent += f"; stty -icanon -echo; head -c 1 > {leaked}"
+    s.hc("terminal.send", terminal=addr, text=sent)
+    until(lambda: any(b["address"] == addr and b.get("title") == "FRESH"
+                      for b in s.hc("terminal.list")["terminals"]), "shell title changed")
+    t.wait_for("┌ FRESH")
+    assert ("Rename" if rename_tab else "Close") in t.screen()
+    shot(t, "H-fresh-" + ("rename" if rename_tab else "close"))
+    if rename_tab:
+        t.type("ab")
+        t.key("enter")
+        t.wait_for("Htab")
+        # The PTY transcript must contain only the command from terminal.send.
+        transcript = s.hc("terminal.read", terminal=addr)["text"]
+        assert transcript.strip() == "$ " + sent + "\n$", transcript
+    else:
+        until(leaked.exists, "input probe ready")
+        t.key("y")
+        until(lambda: all(b["address"] != addr for b in s.hc("terminal.list")["terminals"]),
+              "confirmation closed the terminal")
+        assert leaked.read_bytes() == b""
+
+
 def operations(t, s, rex):
     tag = "R" if rex else "H"
     print(tag, "operations", flush=True)
@@ -193,7 +225,10 @@ def operations(t, s, rex):
 
     prefix(t, "shift+c")
     until(lambda: len(sessions()) == 2, "create session")
-    time.sleep(.35)
+    if rex:
+        time.sleep(.25)
+    else:
+        t.wait_for("space 2")
     rename(t, "shift+4", tag + "work")
     work = until(lambda: next((x for x in sessions() if x.get("label" if rex else "name") == tag + "work"), None), "session label")
 
@@ -215,8 +250,12 @@ def operations(t, s, rex):
     assert len(tabs()) == len(blocks()) == 1
     prefix(t, "c")
     until(lambda: len(tabs()) == 2, "create tab")
-    time.sleep(.25)
-    rename(t, "comma", tag + "tab")
+    if rex:
+        time.sleep(.25)
+        rename(t, "comma", "Rtab")
+    else:
+        t.wait_for("2 shell")
+        fresh_prompt(t, s, blocks()[0]["content"]["terminal"], True)
     until(lambda: tabs()[-1]["label" if rex else "name"] == tag + "tab", "tab label")
     rename(t, "r", tag + "left")
     until(lambda: blocks()[0].get("label" if rex else "title") == tag + "left", "pane label")
@@ -260,7 +299,7 @@ def operations(t, s, rex):
     if rex:
         assert tabs()[-1]["layers"][0]["layout"]["split"]["direction"] == "vertical"
     else:
-        assert tabs()[-1]["root"]["children"][0]["children"][0]["type"] == "column"
+        assert tabs()[-1]["root"]["children"][0]["type"] == "column"
     time.sleep(.25)
     close(t, "shift+7")
     until(lambda: len(tabs()) == 1, "close tab")
@@ -268,15 +307,15 @@ def operations(t, s, rex):
     if not rex:
         prefix(t, "c")
         until(lambda: len(tabs()) == 2, "extra tab")
-        time.sleep(.25)
-        close(t, "x")
+        t.wait_for("2 shell")
+        fresh_prompt(t, s, blocks()[0]["content"]["terminal"], False)
         until(lambda: len(tabs()) == 1, "last pane removes tab")
         switch(t, "Hwork")
         close(t, "x")
         until(lambda: not tabs(), "space retained without tabs")
         prefix(t, "c")
         until(lambda: len(tabs()) == 1, "reuse empty space")
-        time.sleep(.25)
+        t.wait_for("1 shell")
     close(t, "shift+x")
     until(lambda: len(sessions()) == 1, "close session")
     if not rex:
@@ -313,8 +352,16 @@ def terminal_checks(t, s, tag):
     t.wait_for("│TYPED" + tag)
     paste(t, "echo PASTED" + tag)
     t.wait_for("│PASTED" + tag)
+    reporter = s.root / "report.py"
+    reporter.write_text(r"""import time
+# Give the server time to observe the foreground process before its first OSC.
+time.sleep(.25)
+for state in ("working", "blocked"):
+    print("\033]7501;state=" + state + ":app=test\033\\", end="", flush=True)
+    input()
+""")
+    line(t, f"python3 {reporter}")
     for state in ("working", "blocked"):
-        line(t, "printf '\\033]7501;state=" + state + ":app=test\\033\\\\'; read answer")
         t.wait_for("● work" if state == "working" else "! block")
         if tag == "H":
             assert s.hc("terminal.list")["terminals"][0]["status"]["state"] == state
@@ -345,12 +392,23 @@ def terminal_checks(t, s, tag):
     path = shot(t, tag + "-graphics")
     for color in ("#ef325b", "#16cd91", "#456bfa"):
         assert contains_color(path, color, tolerance=2), path
+    prefix(t, "n")
+    t.wait_for("ALTERNATE")
+    prefix(t, "p")
+    t.wait_for("Images ready")
+    path = shot(t, tag + "-cached")
+    for color in ("#ef325b", "#16cd91", "#456bfa"):
+        assert contains_color(path, color, tolerance=2), path
     t.key("q")
     time.sleep(.2)
     n = s.log().count("Connected")
     prefix(t, "shift+r")
     until(lambda: s.log().count("Connected") > n, "manual reconnect")
-    time.sleep(.35)
+    t.wait_for("Images ready")
+    path = shot(t, tag + "-reattach")
+    for color in ("#ef325b", "#16cd91"):
+        assert contains_color(path, color, tolerance=2) == (tag == "R"), path
+    assert not contains_color(path, "#456bfa", tolerance=2), path
     line(t, "echo RECONNECTED" + tag)
     t.wait_for("│RECONNECTED" + tag)
 
@@ -404,7 +462,9 @@ def mixed_layout(t, s):
     for i in range(4):
         t.wait_for("MIXED" + str(i))
     screen = t.screen()
-    assert screen.index("MIXED3") < screen.index("MIXED2")
+    def column(label):
+        return next(line.index(label) for line in screen.splitlines() if label in line)
+    assert column("MIXED3") < column("MIXED2")
     shot(t, "mixed")
     prefix(t, "o")
     time.sleep(.15)
@@ -539,11 +599,209 @@ viaH = "loop"
         process.wait(timeout=5)
 
 
+def rex_input(t, s):
+    print("Rex reattach, keyboard and legacy mouse", flush=True)
+    switch(t, "Rseed")
+    probe = s.root / "probe.py"
+    probe.write_text(r"""import os, termios, tty
+old = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    os.write(1, b"\033[2J\033[H\033[48;5;231mWHITE\033[0m\r\n"
+                b"\033[48;5;123mERASE\033[K\033[0m\r\n"
+                b"\033[48;2;30;40;50mRGB\033[K\033[0m\r\n"
+                b"\033[>1u\033[?1000hPROBE-READY\r\n")
+    while True:
+        data = os.read(0, 4096)
+        open(__file__ + ".bin", "ab").write(data)
+        os.write(1, data.hex().encode() + b"\r\n")
+        if b"q" in data:
+            break
+finally:
+    os.write(1, b"\033[<u\033[?1000l")
+    termios.tcsetattr(0, termios.TCSANOW, old)
+""")
+    line(t, f"python3 {probe}")
+    t.wait_for("PROBE-READY")
+    prefix(t, "n")
+    t.wait_for("ALTERNATE")
+    assert not size(s).get("owner"), size(s)
+    old_size = size(s)["columns"]
+    t.resize(148, 31)
+    time.sleep(.3)
+    assert size(s)["columns"] == old_size
+    prefix(t, "p")
+    t.wait_for("PROBE-READY")
+    n = s.log().count("Connected")
+    prefix(t, "shift+r")
+    until(lambda: s.log().count("Connected") > n, "fresh Rex attach")
+    t.wait_for("PROBE-READY")
+    path = shot(t, "R-erase")
+    w, h = t.cell
+    # The colored name ends at column 30. No white fill at the old margin.
+    assert not contains_color(path, "#ffffff", (40*w, 2*h, 90*w, 3*h), tolerance=1)
+    assert contains_color(path, "#87ffff", (40*w, 3*h, 90*w, 4*h), tolerance=1)
+    assert contains_color(path, "#1e2832", (40*w, 4*h, 90*w, 6*h), tolerance=1)
+    t.key("esc")
+    t.wait_for("1b5b323775")
+    t.click(130*w + w//2, 9*h + h//2)
+    result = Path(str(probe) + ".bin")
+    until(lambda: b"\033[M " in result.read_bytes(), "wide legacy click")
+    data = result.read_bytes()
+    assert b"\033[M " + bytes([32 + 106, 32 + 8]) in data, data
+    until(lambda: b"\033[M#" in result.read_bytes(), "wide legacy release")
+    shot(t, "R-input")
+    t.type("q")
+    t.wait_for("│71")
+    prefix(t, "shift+7")
+    t.wait_for("Close")
+    split = s.api("session.new_split", session_id=s.sid, anchor_id=s.bid,
+                  direction="horizontal", side="after", focus=False,
+                  layout=dict(block=dict(flavor="com.superlogical.terminal.shell")))
+    t.wait_for("Cancelled")
+    t.key("y")
+    shot(t, "R-split-conflict")
+    view = s.api("session.view", session_id=s.sid)
+    assert len(view["windows"][0]["layers"][0]["blocks"]) == 2
+    t.key("esc")
+    s.api("block.close", session_id=s.sid, block_id=split["block_ids"][0])
+
+
+def desktop_changes(t, s):
+    print("desktop conflicts, sizes and diagnostics", flush=True)
+    switch(t, "Hseed")
+    t.wait_for("HISTORYEND")
+    original = hc_doc(s)
+
+    def replace(value):
+        version = s.hc("doc.get", name="herdr-app")["version"]
+        s.hc("doc.set", name="herdr-app", version=version, value=value)
+
+    prefix(t, "shift+7")
+    t.wait_for("Close")
+    changed = hc_doc(s)
+    children = changed["spaces"][0]["tabs"][0]["root"]["children"]
+    children.append(dict(id="desktop", type="block", content=dict(mod="editor")))
+    replace(changed)
+    time.sleep(.15)
+    t.key("y")
+    t.wait_for("review and try again")
+    assert hc_doc(s) == changed and len(s.hc("terminal.list")["terminals"]) == 3
+    shot(t, "H-refused")
+    prefix(t, "shift+7")
+    t.wait_for("Close")
+    children.append(dict(id="second", type="block", content=dict(terminal="t3")))
+    replace(changed)
+    t.wait_for("Cancelled")
+    t.key("y")
+    shot(t, "H-split-conflict")
+    assert hc_doc(s) == changed and len(s.hc("terminal.list")["terminals"]) == 3
+    t.key("esc")
+    children.pop()
+    children[-1]["content"] = dict(future_view={"complex": True})
+    replace(changed)
+    time.sleep(.2)
+    assert "HISTORYEND" in t.screen() and "Hseed" in t.screen()
+    replace({"future_schema": []})
+    t.wait_for("expected spaces array")
+    t.wait_for("HISTORYEND")
+    shot(t, "H-unreadable")
+    replace(original)
+    until(lambda: "expected spaces array" not in t.screen(), "layout recovered")
+    changed = hc_doc(s)
+    children = changed["spaces"][0]["tabs"][0]["root"]["children"]
+    children[0]["size"] = dict(px=400)
+    children.append(dict(id="flex", type="block", size=dict(weight=2), content=dict(terminal="t3")))
+    replace(changed)
+
+    def widths():
+        return {b["address"]: b["cols"] for b in s.hc("terminal.list")["terminals"]}
+
+    w, h = t.cell
+    until(lambda: abs(widths()["t1"] + 2 - 400/w) < 2 and widths()["t3"] > 30, "pixel shares")
+    shot(t, "H-pixel")
+    version = s.hc("doc.get", name="herdr-app")["version"]
+    args = ["mousemove", "--window", t.window, (24 + round(400/w))*w, 7*h, "mousedown", "1"]
+    for x in range(66, 87):
+        args += ["mousemove", "--window", t.window, x*w, 7*h]
+    t._x(*args, "mouseup", "1")
+    until(lambda: s.hc("doc.get", name="herdr-app")["version"] > version, "one drag edit")
+    time.sleep(.2)
+    edited = s.hc("doc.get", name="herdr-app")
+    assert edited["version"] == version + 1, edited
+    sized = edited["value"]["spaces"][0]["tabs"][0]["root"]["children"]
+    assert abs(sized[0]["size"]["px"] - 62*w) < 2*w and sized[1]["size"]["weight"] == 2, sized
+    t.resize(60, 7)
+    time.sleep(.35)
+    assert min(widths().values()) >= 12, widths()
+    assert all(b["rows"] >= 3 for b in s.hc("terminal.list")["terminals"])
+    t.resize(148, 31)
+    replace(original)
+    time.sleep(.25)
+    retired = hc_doc(s)
+    retired["spaces"][0]["tabs"].append(dict(id="retired", name="Retired", root=dict(
+        type="block", id="old", content=dict(terminal="t9999"))))
+    replace(retired)
+    t.wait_for("Retired")
+    switch(t, "Retired")
+    t.wait_for("exited")
+    shot(t, "H-exited")
+    close(t, "shift+7")
+    until(lambda: hc_doc(s) == original, "close exited tab")
+
+
+def frozen(s):
+    """Pause a private relay without sending signals to any server."""
+    import select
+    import threading
+    print("frozen core", flush=True)
+    path = s.root / "relay.sock"
+    pause = threading.Event()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        listener.settimeout(5)
+
+        def relay():
+            local, _ = listener.accept()
+            with local, socket.socket(socket.AF_UNIX) as remote:
+                remote.connect(str(s.core))
+                while not pause.is_set():
+                    for src in select.select([local, remote], [], [], .1)[0]:
+                        data = src.recv(65536)
+                        if not data:
+                            return
+                        (remote if src is local else local).sendall(data)
+                # Stay connected without answering any RPCs.
+                while local.recv(65536):
+                    pass
+
+        worker = threading.Thread(target=relay, daemon=True)
+        worker.start()
+        with Terminal(s.corral("--socket", f"herdr-core={path}"), cols=114, rows=32) as t:
+            t.wait_for("Hseed")
+            t.wait_for("Rseed")
+            time.sleep(5.5)
+            t.wait_for("● herdr-core")
+            pause.set()
+            start = time.monotonic()
+            t.wait_for("○ herdr-core", timeout=13)
+            print("core offline after", round(time.monotonic()-start, 2), "seconds")
+            switch(t, "Rseed")
+            line(t, "echo RESPONSIVE")
+            t.wait_for("│RESPONSIVE")
+            shot(t, "H-frozen")
+            detach(t)
+        worker.join(2)
+        assert not worker.is_alive()
+
+
 def main():
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=HERE / "artifacts/servers")
     parser.add_argument("--ssh", action="store_true", help="also test forwarding via throwaway localhost sshd")
+    parser.add_argument("--regressions", action="store_true", help="run the independent close, size, input and freeze checks")
     args = parser.parse_args()
     if not HC or not REX:
         print("SKIP corral_servers requires both herdr-core and rex on PATH")
@@ -553,6 +811,20 @@ def main():
     with private() as s:
         seed(s)
         try:
+            if args.regressions:
+                with Terminal(s.corral(), cols=150, rows=32) as t:
+                    try:
+                        t.wait_for("Rseed")
+                        t.wait_for("Hseed")
+                        rex_input(t, s)
+                        desktop_changes(t, s)
+                        detach(t)
+                    except BaseException:
+                        print(t.screen(), s.log())
+                        raise
+                frozen(s)
+                print("PASS", OUT)
+                return
             with Terminal(s.corral(), cols=114, rows=32) as t:
                 try:
                     t.wait_for("Rseed")
