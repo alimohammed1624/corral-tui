@@ -1,0 +1,130 @@
+use super::*;
+use anyhow::Result;
+use std::{path::PathBuf, time::Duration};
+use tokio::time::{sleep, timeout};
+
+#[derive(Clone, Debug, Default)]
+pub enum Address {
+    #[default]
+    Local,
+    Socket(PathBuf),
+    Ssh {
+        host: String,
+        socket: String,
+    },
+}
+
+#[async_trait]
+pub(super) trait Driver: Send + Sync {
+    async fn connect(&self) -> Result<Box<dyn Live>>;
+}
+
+#[async_trait]
+pub(super) trait Live: Send {
+    /// Return normally on manual reconnect or shutdown. A failure discards the
+    /// entire generation, including stream handles and any pending input.
+    async fn serve(self: Box<Self>, rx: &mut Receiver<Request>, tx: &Sender<Event>) -> Result<()>;
+}
+
+pub(super) async fn run(
+    driver: &dyn Driver,
+    mut rx: Receiver<Request>,
+    tx: Sender<Event>,
+) -> Result<()> {
+    // Both clients subscribe before reading the initial model. The resulting
+    // Tree satisfies both List and Subscribe, with no intervening gap.
+    while !matches!(
+        rx.recv().await,
+        Some(Request::Subscribe | Request::Reconnect)
+    ) {
+        if rx.is_closed() {
+            return Ok(());
+        }
+    }
+    let mut offline = false;
+    let mut delay = 1;
+    loop {
+        let connect = timeout(Duration::from_secs(60), driver.connect());
+        tokio::pin!(connect);
+        let attempt = loop {
+            tokio::select! {
+                result = &mut connect => break result.unwrap_or_else(|e|Err(e.into())),
+                req = rx.recv() => if req.is_none() { return Ok(()) },
+            }
+        };
+        let error = match attempt {
+            Ok(live) => {
+                offline = false;
+                delay = 1;
+                tx.send(Event::Connection(Connection::Connected)).await?;
+                let result = live.serve(&mut rx, &tx).await;
+                if rx.is_closed() {
+                    return Ok(());
+                }
+                match result {
+                    Ok(()) => {
+                        tx.send(Event::Connection(Connection::Reconnecting)).await?;
+                        continue;
+                    }
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        };
+        if !offline {
+            // The transparent protocol errors wrap io::Error without adding
+            // it to the source chain.
+            let missing = |e: &std::io::Error| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                )
+            };
+            let reason = if matches!(error.downcast_ref::<corral_rex::Error>(),Some(corral_rex::Error::Io(e)) if missing(e))
+                || matches!(error.downcast_ref::<corral_herdr::Error>(),Some(corral_herdr::Error::Io(e)) if missing(e))
+            {
+                "Server not running · retrying".into()
+            } else {
+                format!("{error} · retrying")
+            };
+            tx.send(Event::Connection(Connection::Disconnected(reason)))
+                .await?;
+            offline = true;
+        }
+        let pause = sleep(Duration::from_secs(delay));
+        tokio::pin!(pause);
+        delay = (delay * 2).min(10);
+        loop {
+            tokio::select! {
+                _=&mut pause=>break,
+                req=rx.recv()=>match req {
+                    None=>return Ok(()),
+                    Some(Request::Reconnect)=>{delay=1;break},
+                    _=>{},
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn bytes(tx: &Sender<Event>, id: &Id, data: Vec<u8>, replay: bool) -> Result<()> {
+    // Keep large snapshots from monopolizing the UI's event loop.
+    for chunk in data.chunks(16384) {
+        let out = if replay {
+            Output::Replay(chunk.to_vec())
+        } else {
+            Output::Live(chunk.to_vec())
+        };
+        tx.send(Event::Terminal(id.clone(), out)).await?;
+    }
+    Ok(())
+}
+
+pub(super) fn title(names: &[&str]) -> String {
+    names
+        .iter()
+        .find(|s| !s.is_empty())
+        .copied()
+        .unwrap_or("shell")
+        .to_owned()
+}

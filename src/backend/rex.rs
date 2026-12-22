@@ -1,0 +1,453 @@
+//! One control connection, with a data stream only for each visible block.
+use super::{
+    server::{self, Driver, Live, title},
+    *,
+};
+use anyhow::{Context, Result};
+use corral_rex as api;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::watch;
+
+pub struct Rex {
+    pub name: String,
+    pub address: Address,
+}
+#[async_trait]
+impl Backend for Rex {
+    fn host(&self) -> Host {
+        Host {
+            id: self.name.clone(),
+            title: self.name.clone(),
+            capabilities: Capabilities::all(),
+        }
+    }
+    async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
+        server::run(&*self, rx, tx).await
+    }
+}
+#[async_trait]
+impl Driver for Rex {
+    async fn connect(&self) -> Result<Box<dyn Live>> {
+        let transport = match &self.address {
+            Address::Local => api::Transport::discover()?,
+            Address::Socket(path) => api::Transport::unix(path),
+            Address::Ssh { host, socket } => api::Transport::ssh(host, socket)?,
+        };
+        let client = api::Client::connect(transport).await?;
+        Ok(Box::new(Control {
+            name: self.name.clone(),
+            model: client.model(),
+            state: client.connection(),
+            client,
+            streams: HashMap::new(),
+            dividers: HashMap::new(),
+        }))
+    }
+}
+
+struct Control {
+    name: String,
+    client: api::Client,
+    model: watch::Receiver<Arc<api::Model>>,
+    state: watch::Receiver<api::Connection>,
+    streams: HashMap<Id, Stream>,
+    dividers: HashMap<Id, Divider>,
+}
+struct Stream {
+    data: api::Terminal,
+    sid: String,
+    desired: Size,
+    claimed: bool,
+}
+struct Divider {
+    sid: String,
+    before: String,
+    after: String,
+    direction: api::Direction,
+}
+fn direction(axis: Axis) -> api::Direction {
+    match axis {
+        Axis::Columns => api::Direction::Horizontal,
+        Axis::Rows => api::Direction::Vertical,
+    }
+}
+
+fn pane(name: &str, b: &api::Block) -> Layout {
+    use api::ProgramState::*;
+    let status = b
+        .programs
+        .iter()
+        .map(|p| match p.state {
+            Blocked | Error => Agent::Blocked,
+            Working => Agent::Working,
+            Idle => Agent::Idle,
+            Done => Agent::Done,
+            Unknown => Agent::Unknown,
+        })
+        .max_by_key(|a| match a {
+            Agent::Blocked => 4,
+            Agent::Working => 3,
+            Agent::Done => 2,
+            Agent::Idle => 1,
+            Agent::Unknown => 0,
+        })
+        .unwrap_or_default();
+    Layout::Leaf(Pane {
+        id: Id::new(name, &b.block_id),
+        title: title(&[&b.label, &b.title]),
+        cwd: None,
+        status,
+        attention: matches!(status, Agent::Blocked | Agent::Done),
+    })
+}
+/// Rex names unlabelled items after their ID, such as "Window 89abcdef".
+fn placeholder(prefix: &str, label: &str) -> bool {
+    label
+        .strip_prefix(prefix)
+        .is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+impl Control {
+    fn project(&mut self, sid: &str, layer: &api::Layer, node: &api::Node) -> Option<Layout> {
+        if let Some(split) = &node.split {
+            let left = self.project(sid, layer, &split.before);
+            let right = self.project(sid, layer, &split.after);
+            return match (left, right) {
+                (Some(first), Some(second)) => {
+                    let id = Id::new(&self.name, &split.split_id);
+                    let axis = if split.direction == "horizontal" {
+                        Axis::Columns
+                    } else {
+                        Axis::Rows
+                    };
+                    self.dividers.insert(
+                        id.clone(),
+                        Divider {
+                            sid: sid.into(),
+                            before: first.panes().last()?.id.local.clone(),
+                            after: second.panes().first()?.id.local.clone(),
+                            direction: direction(axis),
+                        },
+                    );
+                    Some(Layout::Split {
+                        id,
+                        axis,
+                        ratio: (split.ratio * 1000.).round() as u16,
+                        first: Box::new(first),
+                        second: Box::new(second),
+                    })
+                }
+                (l, r) => l.or(r),
+            };
+        }
+        let bid = node.block_id.as_ref()?;
+        layer
+            .blocks
+            .iter()
+            .find(|b| &b.block_id == bid && b.creator_name == "com.superlogical.terminal")
+            .map(|b| pane(&self.name, b))
+    }
+    async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
+        let model = self.model.borrow_and_update().clone();
+        let mut sessions = vec![];
+        let mut limits = HashMap::new();
+        self.dividers.clear();
+        for (i, s) in model.sessions.iter().enumerate() {
+            let mut tabs = vec![];
+            for w in &s.windows {
+                let mut roots = w
+                    .layers
+                    .iter()
+                    .filter_map(|l| self.project(&s.session_id, l, l.layout.as_ref()?));
+                let Some(mut root) = roots.next() else {
+                    continue;
+                };
+                let extra: Vec<_> = roots.collect();
+                let layered = !extra.is_empty();
+                for other in extra {
+                    root = Layout::Split {
+                        id: Id::new(&self.name, &w.window_id),
+                        axis: Axis::Columns,
+                        ratio: 500,
+                        first: Box::new(root),
+                        second: Box::new(other),
+                    };
+                }
+                if layered {
+                    for pane in root.panes() {
+                        limits.insert(pane.id.clone(), Capabilities::all() - Capabilities::DIVIDER);
+                    }
+                }
+                let focused = w.focused_block_id.as_ref().map(|b| Id::new(&self.name, b));
+                let label = if placeholder("Window ", &w.label) {
+                    let panes = root.panes();
+                    panes
+                        .iter()
+                        .find(|p| Some(&p.id) == focused.as_ref())
+                        .or(panes.first())
+                        .map_or(String::new(), |p| p.title.clone())
+                } else {
+                    w.label.clone()
+                };
+                tabs.push(Tab {
+                    id: Id::new(&self.name, &w.window_id),
+                    title: title(&[&label, "shell"]),
+                    root,
+                    focused,
+                });
+            }
+            sessions.push(Session {
+                id: Id::new(&self.name, &s.session_id),
+                title: if placeholder("Session ", &s.label) {
+                    format!("session {}", i + 1)
+                } else {
+                    title(&[&s.label, &format!("session {}", i + 1)])
+                },
+                tabs,
+            });
+        }
+        tx.send(Event::Limits(limits)).await?;
+        tx.send(Event::Tree(sessions)).await?;
+        Ok(())
+    }
+    fn session(&self, id: &Id) -> Result<String> {
+        self.model
+            .borrow()
+            .sessions
+            .iter()
+            .find(|s| {
+                s.windows.iter().any(|w| w.window_id == id.local)
+                    || s.blocks().any(|b| b.block_id == id.local)
+            })
+            .map(|s| s.session_id.clone())
+            .context("Session disappeared")
+    }
+    async fn claim(&mut self, id: &Id) -> Result<()> {
+        let s = self.streams.get_mut(id).context("Block not attached")?;
+        let sid = &s.sid;
+        let bid = &id.local;
+        if !s.claimed {
+            let size = s.desired;
+            self.client
+                .resize(
+                    sid,
+                    bid,
+                    size.cols,
+                    size.rows,
+                    Some((size.cell_width, size.cell_height)),
+                )
+                .await?;
+        }
+        // Another client may have taken ownership since our last keystroke.
+        self.client
+            .own_block(sid, bid, api::Ownership::Take)
+            .await?;
+        s.claimed = true;
+        Ok(())
+    }
+    async fn request(&mut self, req: Request, tx: &Sender<Event>) -> Result<()> {
+        use Request::*;
+        let c = &self.client;
+        let typed = matches!(req, Input(..));
+        match req {
+            List | Subscribe => self.publish(tx).await?,
+            Reconnect | AutomaticInput(..) => {}
+            Attach(id, desired) => {
+                let sid = self.session(&id)?;
+                let data = c.terminal(&sid, &id.local).await?;
+                self.streams.insert(
+                    id,
+                    Stream {
+                        data,
+                        sid,
+                        desired,
+                        claimed: false,
+                    },
+                );
+            }
+            Detach(id) => {
+                if let Some(s) = self.streams.remove(&id) {
+                    let sid = s.sid;
+                    drop(s.data);
+                    if s.claimed {
+                        let _ = c.disown_block(&sid, &id.local).await;
+                    }
+                    if !self.streams.values().any(|s| s.sid == sid) {
+                        let _ = c.detach(&sid).await;
+                    }
+                }
+            }
+            Resize(id, size) => {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.desired = size;
+                    if s.claimed {
+                        c.resize(
+                            &s.sid,
+                            &id.local,
+                            size.cols,
+                            size.rows,
+                            Some((size.cell_width, size.cell_height)),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Focus(id) => {
+                let sid = self.session(&id)?;
+                c.focus_block(&sid, &id.local).await?;
+                self.claim(&id).await?;
+            }
+            FocusReport(id, gained) => {
+                if let Some(s) = self.streams.get(&id) {
+                    let action = if gained {
+                        api::Focus::In
+                    } else {
+                        api::Focus::Out
+                    };
+                    c.input(&s.sid, &id.local, api::Input::Focus { action })
+                        .await?;
+                }
+            }
+            Input(id, data) | Pointer(id, data) => {
+                if typed {
+                    self.claim(&id).await?;
+                }
+                let Some(stream) = self.streams.get(&id) else {
+                    return Ok(());
+                };
+                let sid = &stream.sid;
+                let mut text = std::str::from_utf8(&data).context("Rex requires UTF-8 input")?;
+                while !text.is_empty() {
+                    let mut n = text.len().min(8192);
+                    while !text.is_char_boundary(n) {
+                        n -= 1
+                    }
+                    self.client.write(sid, &id.local, &text[..n]).await?;
+                    text = &text[n..];
+                }
+            }
+            CreateSession => {
+                let model = self.model.borrow().clone();
+                let mut n = model.sessions.len() + 1;
+                while model
+                    .sessions
+                    .iter()
+                    .any(|s| s.label == format!("session {n}"))
+                {
+                    n += 1;
+                }
+                c.create(&format!("session {n}")).await?;
+            }
+            CreateTab(id) => {
+                c.new_window(&id.local, "", true).await?;
+            }
+            Split(id, axis) => {
+                c.new_split(
+                    &self.session(&id)?,
+                    &id.local,
+                    direction(axis),
+                    api::Side::After,
+                    true,
+                )
+                .await?;
+            }
+            Close(target) => match target {
+                Target::Session(id) => c.destroy(&id.local).await?,
+                Target::Tab(id) => c.close_window(&self.session(&id)?, &id.local).await?,
+                Target::Pane(id) => c.close_block(&self.session(&id)?, &id.local).await?,
+            },
+            Rename(target, label) => match target {
+                Target::Session(id) => c.set_label(&id.local, &label).await?,
+                Target::Tab(id) => {
+                    c.set_window_label(&self.session(&id)?, &id.local, &label)
+                        .await?
+                }
+                Target::Pane(id) => {
+                    c.set_block_label(&self.session(&id)?, &id.local, &label)
+                        .await?
+                }
+            },
+            Divider(id, ratio) => {
+                let d = self.dividers.get(&id).context("Divider disappeared")?;
+                c.resize_pane(
+                    &d.sid,
+                    &d.before,
+                    &d.after,
+                    d.direction,
+                    f64::from(ratio) / 1000.,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+async fn read(streams: &mut HashMap<Id, Stream>) -> (Id, Option<api::Result<api::TerminalEvent>>) {
+    futures_util::future::select_all(
+        streams
+            .iter_mut()
+            .map(|(id, s)| Box::pin(async move { (id.clone(), s.data.recv().await) })),
+    )
+    .await
+    .0
+}
+#[async_trait]
+impl Live for Control {
+    async fn serve(
+        mut self: Box<Self>,
+        rx: &mut Receiver<Request>,
+        tx: &Sender<Event>,
+    ) -> Result<()> {
+        self.publish(tx).await?;
+        loop {
+            tokio::select! {
+                r=rx.recv()=>{
+                    let Some(req)=r else{return Ok(())};
+                    if matches!(req,Request::Reconnect){return Ok(())}
+                    if let Err(err)=self.request(req,tx).await {tx.send(Event::Error(err.to_string())).await?;}
+                }
+                _=self.state.changed()=>anyhow::bail!("Rex connection lost"),
+                result=self.model.changed()=>{
+                    result?;
+                    self.publish(tx).await?;
+                }
+                (id,event)=read(&mut self.streams), if !self.streams.is_empty()=>{
+                    use api::TerminalEvent::*;
+                    let size=self.streams[&id].desired;
+                    match event.transpose(){
+                        Ok(Some(Snapshot(snapshot)))=>{
+                            let actual=Size{cols:snapshot.columns,rows:snapshot.rows,..size};
+                            tx.send(Event::Terminal(id.clone(),super::Output::Reset(actual))).await?;
+                            server::bytes(tx,&id,snapshot.vt,true).await?;
+                        }
+                        Ok(Some(Output(data)))=>server::bytes(tx,&id,data,false).await?,
+                        Ok(Some(Resize(s)))=>{
+                            tx.send(Event::Size(id,Size{cols:s.columns,rows:s.rows,..size})).await?;
+                        }
+                        Ok(None|Some(ChildExited(_)))=>{self.streams.remove(&id);}
+                        Ok(Some(_))=>{}
+                        Err(e)=>{self.streams.remove(&id);tx.send(Event::Error(e.to_string())).await?;}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placeholder;
+
+    #[test]
+    fn only_generated_labels_are_placeholders() {
+        assert!(placeholder("Window ", "Window 89abcdef"));
+        for label in [
+            "Window 1",
+            "Window 89abcdefg",
+            "Window notahexa",
+            "build",
+            "",
+        ] {
+            assert!(!placeholder("Window ", label), "{label}");
+        }
+    }
+}

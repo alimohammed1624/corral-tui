@@ -1,0 +1,808 @@
+mod view;
+use crate::{
+    backend::{Capabilities as Cap, *},
+    clean,
+    graphics::Draw,
+    input,
+    layout::{Divider, Tiles},
+    terminal::Screen,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use crossterm::event::{
+    Event as Input, KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as Mod, MouseButton,
+    MouseEvent, MouseEventKind as M,
+};
+use ratatui::layout::{Position, Rect};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+pub struct Server {
+    host: Host,
+    connection: Connection,
+    sessions: Vec<Session>,
+    loaded: bool,
+    limits: HashMap<Id, Cap>,
+}
+
+impl Server {
+    fn panes(&self) -> impl Iterator<Item = &Pane> {
+        self.sessions
+            .iter()
+            .flat_map(|s| &s.tabs)
+            .flat_map(|t| t.root.panes())
+    }
+    fn locate(&self, id: &Id) -> Option<(&Session, &Tab)> {
+        self.sessions.iter().find_map(|s| {
+            s.tabs
+                .iter()
+                .find(|t| t.root.panes().iter().any(|p| &p.id == id))
+                .map(|t| (s, t))
+        })
+    }
+    fn supports(&self, c: Cap) -> bool {
+        self.host.capabilities.contains(c)
+            && (c == Cap::RECONNECT || matches!(self.connection, Connection::Connected))
+    }
+}
+enum Overlay {
+    None,
+    Help,
+    Switch(String, usize),
+    Rename(Target, String),
+    Confirm(Target),
+    Copy(u16, Option<i32>),
+}
+pub struct App {
+    servers: Vec<Server>,
+    active: usize,
+    focus: Option<Id>,
+    pending_focus: Option<Id>,
+    initial_selection: bool,
+    screens: HashMap<Id, Screen>,
+    attached: HashMap<Id, Size>,
+    pub outbox: Vec<(usize, Request)>,
+    pub draws: Vec<Draw>,
+    pub cursor: Option<Cursor>,
+    pub clipboard: Option<String>,
+    pub quit: bool,
+    pub dirty: bool,
+    pub kitty: bool,
+    pub cell: (u16, u16),
+    pub local_demo: bool,
+    prefix: char,
+    pending: bool,
+    sidebar: u16,
+    hide_sidebar: bool,
+    zoom: bool,
+    overlay: Overlay,
+    tiles: Tiles,
+    links: Vec<(Rect, usize, Option<Id>)>,
+    drag: Option<Divider>,
+    message: Option<(String, Instant)>,
+    waiting: Option<usize>,
+}
+
+impl App {
+    pub fn new(hosts: Vec<Host>, prefix: char, sidebar: u16) -> Self {
+        let servers = hosts
+            .into_iter()
+            .map(|host| Server {
+                host,
+                connection: Connection::Connecting,
+                sessions: vec![],
+                loaded: false,
+                limits: HashMap::new(),
+            })
+            .collect();
+        Self {
+            servers,
+            active: 0,
+            focus: None,
+            pending_focus: None,
+            initial_selection: true,
+            screens: HashMap::new(),
+            attached: HashMap::new(),
+            outbox: vec![],
+            draws: vec![],
+            cursor: None,
+            clipboard: None,
+            quit: false,
+            dirty: true,
+            kitty: false,
+            cell: (8, 16),
+            local_demo: false,
+            prefix,
+            pending: false,
+            sidebar,
+            hide_sidebar: false,
+            zoom: false,
+            overlay: Overlay::None,
+            tiles: Tiles::default(),
+            links: vec![],
+            drag: None,
+            message: None,
+            waiting: None,
+        }
+    }
+    fn supports(&self, c: Cap) -> bool {
+        self.servers.get(self.active).is_some_and(|s| {
+            s.supports(c)
+                && (self.current().is_some()
+                    || (Cap::RECONNECT
+                        | Cap::CREATE_SESSION
+                        | Cap::CREATE_TAB
+                        | Cap::CLOSE_SESSION
+                        | Cap::RENAME_SESSION)
+                        .contains(c))
+                && self
+                    .focus
+                    .as_ref()
+                    .and_then(|id| s.limits.get(id))
+                    .is_none_or(|caps| caps.contains(c))
+        })
+    }
+    pub fn notice(&mut self, text: &str) {
+        self.message = Some((clean(text), Instant::now() + Duration::from_secs(4)));
+        self.dirty = true
+    }
+    fn request(&mut self, cap: Cap, req: Request) {
+        if self.supports(cap) {
+            if matches!(
+                req,
+                Request::CreateSession | Request::CreateTab(_) | Request::Split(..)
+            ) {
+                self.waiting = Some(self.active)
+            }
+            self.outbox.push((self.active, req))
+        } else {
+            self.notice("Unavailable on this backend")
+        }
+    }
+    fn current(&self) -> Option<(&Session, &Tab)> {
+        self.servers.get(self.active)?.locate(self.focus.as_ref()?)
+    }
+    // An empty desktop space can still receive a new tab.
+    fn selected_session(&self) -> Option<&Session> {
+        self.current().map(|(s, _)| s).or_else(|| {
+            self.servers
+                .get(self.active)?
+                .sessions
+                .iter()
+                .find(|s| s.tabs.is_empty() && Some(&s.id) == self.focus.as_ref())
+        })
+    }
+    fn screen(&self) -> Option<&Screen> {
+        self.screens.get(self.focus.as_ref()?)
+    }
+    fn focused_mut(&mut self) -> Option<&mut Screen> {
+        self.screens.get_mut(self.focus.as_ref()?)
+    }
+    fn focus_event(&mut self, on: bool) {
+        if self.screen().is_some_and(|s| s.modes().focus)
+            && let Some(id) = self.focus.clone()
+            && self.attached.contains_key(&id)
+        {
+            self.request(Cap::INPUT, Request::FocusReport(id, on))
+        }
+    }
+    fn select(&mut self, server: usize, id: Option<Id>) {
+        self.set_selection(server, id, true)
+    }
+    fn set_selection(&mut self, server: usize, id: Option<Id>, explicit: bool) {
+        self.initial_selection &= !explicit && id.is_none();
+        if self.focus == id && self.active == server {
+            if explicit
+                && let Some(id) = id
+                && self.supports(Cap::FOCUS)
+                && self.attached.contains_key(&id)
+            {
+                self.request(Cap::FOCUS, Request::Focus(id));
+            }
+            return;
+        }
+        self.focus_event(false);
+        if let Some(s) = self.focused_mut() {
+            s.bottom()
+        }
+        self.overlay = Overlay::None;
+        self.active = server;
+        self.focus = id.clone();
+        self.pending_focus = None;
+        if let Some(id) = id {
+            for s in &mut self.servers[server].sessions {
+                if let Some(t) = s
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.root.panes().iter().any(|p| p.id == id))
+                {
+                    t.focused = Some(id.clone())
+                }
+            }
+            if explicit && self.supports(Cap::FOCUS) {
+                if self.attached.contains_key(&id) {
+                    self.request(Cap::FOCUS, Request::Focus(id))
+                } else {
+                    self.pending_focus = Some(id)
+                }
+            }
+            if let Some(screen) = self.focused_mut() {
+                screen.bell = false
+            }
+        }
+        self.focus_event(true);
+    }
+    pub fn event(&mut self, i: usize, event: Event) {
+        self.dirty = true;
+        match event {
+            Event::Connection(state) => {
+                if !matches!(state, Connection::Connected) {
+                    let name = &self.servers[i].host.id;
+                    self.attached.retain(|id, _| &id.backend != name);
+                    self.servers[i].loaded = false;
+                }
+                self.servers[i].connection = state;
+            }
+            Event::Error(text) => {
+                self.waiting = None;
+                self.notice(&text)
+            }
+            Event::Limits(limits) => self.servers[i].limits = limits,
+            Event::Size(id, size) => {
+                if self.attached.contains_key(&id)
+                    && let Some(screen) = self.screens.get_mut(&id)
+                {
+                    screen.resize(size);
+                }
+            }
+            Event::Terminal(id, out) => {
+                if id.backend != self.servers[i].host.id {
+                    return;
+                }
+                if let Some(screen) = self.screens.get_mut(&id) {
+                    let reply = screen.apply(out);
+                    if !reply.is_empty() && self.servers[i].supports(Cap::INPUT) {
+                        self.outbox.push((i, Request::AutomaticInput(id, reply)))
+                    }
+                }
+            }
+            Event::Tree(sessions) => {
+                let server = &mut self.servers[i];
+                let previous = self
+                    .focus
+                    .as_ref()
+                    .and_then(|id| server.locate(id))
+                    .map(|(s, t)| (s.id.clone(), t.id.clone()));
+                let prev: HashSet<_> = server.panes().map(|p| p.id.clone()).collect();
+                let was_loaded = server.loaded;
+                server.sessions = sessions;
+                server.loaded = true;
+                let panes: Vec<_> = server.panes().map(|p| p.id.clone()).collect();
+                if panes.iter().any(|id| id.backend != server.host.id) {
+                    server.sessions.clear();
+                    self.notice("Invalid pane namespace");
+                    return;
+                }
+                for id in prev.iter().filter(|id| !panes.contains(id)) {
+                    self.screens.remove(id);
+                    if self.attached.remove(id).is_some() {
+                        self.outbox.push((i, Request::Detach(id.clone())))
+                    }
+                }
+                if self.local_demo && was_loaded && !prev.is_empty() && panes.is_empty() {
+                    self.quit = true;
+                    return;
+                }
+                let new = panes.iter().find(|id| !prev.contains(id)).cloned();
+                let lost = i == self.active
+                    && self.focus.as_ref().is_none_or(|id| {
+                        !panes.contains(id)
+                            && !server
+                                .sessions
+                                .iter()
+                                .any(|s| s.tabs.is_empty() && s.id == *id)
+                    });
+                if self.waiting == Some(i) && new.is_some() {
+                    self.waiting = None;
+                    self.select(i, new);
+                } else if lost || self.initial_selection && !panes.is_empty() {
+                    // Prefer a surviving sibling, then the same session.
+                    let target = previous
+                        .and_then(|(sid, tid)| {
+                            let session = server.sessions.iter().find(|s| s.id == sid)?;
+                            session
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .and_then(tab_focus)
+                                .or_else(|| Some(session_focus(session)))
+                        })
+                        .or_else(|| {
+                            server
+                                .sessions
+                                .iter()
+                                .flat_map(|s| &s.tabs)
+                                .next()
+                                .and_then(tab_focus)
+                        })
+                        .or_else(|| server.sessions.first().map(session_focus));
+                    self.set_selection(i, target, false);
+                }
+            }
+        }
+    }
+    pub fn detach_all(&mut self) {
+        for (id, _) in self.attached.drain() {
+            if let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) {
+                self.outbox.push((i, Request::Detach(id)));
+            }
+        }
+    }
+    pub fn tick(&mut self) {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|(_, t)| Instant::now() >= *t)
+        {
+            self.message = None;
+            self.dirty = true
+        }
+        for (id, screen) in &mut self.screens {
+            if let Some(bytes) = screen.timeout() {
+                self.dirty = true;
+                if !bytes.is_empty()
+                    && let Some(i) = self
+                        .servers
+                        .iter()
+                        .position(|s| s.host.id == id.backend && s.supports(Cap::INPUT))
+                {
+                    self.outbox
+                        .push((i, Request::AutomaticInput(id.clone(), bytes)))
+                }
+            }
+        }
+    }
+    fn send(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty()
+            && let Some(id) = self.focus.clone()
+        {
+            self.request(Cap::INPUT, Request::Input(id, bytes))
+        }
+    }
+    fn cycle(&mut self, delta: isize, panes: bool) {
+        if let Some((session, tab)) = self.current() {
+            let list: Vec<_> = if panes {
+                tab.root.panes().iter().map(|p| p.id.clone()).collect()
+            } else {
+                session.tabs.iter().filter_map(tab_focus).collect()
+            };
+            let current = if panes {
+                self.focus.clone()
+            } else {
+                tab_focus(tab)
+            };
+            if let Some(n) = list.iter().position(|p| Some(p) == current.as_ref()) {
+                self.select(
+                    self.active,
+                    Some(
+                        list[(n as isize + delta).rem_euclid(list.len() as isize) as usize].clone(),
+                    ),
+                );
+            }
+        }
+    }
+    fn rename(&mut self, target: Target, cap: Cap) {
+        if self.supports(cap) {
+            self.overlay = Overlay::Rename(target, String::new())
+        } else {
+            self.notice("Rename unavailable")
+        }
+    }
+    fn command(&mut self, key: KeyEvent) {
+        self.pending = false;
+        let focus = self.focus.clone().filter(|_| self.current().is_some());
+        if is_prefix(key, self.prefix) {
+            self.send(vec![(self.prefix as u8) & 31]);
+            return;
+        }
+        match key.code {
+            K::Char('d' | 'q') => self.quit = true,
+            K::Char('?') | K::F(1) => self.overlay = Overlay::Help,
+            K::Char('w' | 's' | 'f') => self.overlay = Overlay::Switch(String::new(), 0),
+            K::Char('b') => self.hide_sidebar = !self.hide_sidebar,
+            K::Char('z') => self.zoom = !self.zoom,
+            K::Char('R') => self.request(Cap::RECONNECT, Request::Reconnect),
+            K::Char('C') => self.request(Cap::CREATE_SESSION, Request::CreateSession),
+            K::Char('c') => {
+                if let Some(s) = self.selected_session() {
+                    self.request(Cap::CREATE_TAB, Request::CreateTab(s.id.clone()))
+                } else {
+                    self.request(Cap::CREATE_SESSION, Request::CreateSession)
+                }
+            }
+            K::Char('%' | '"' | '|' | '-') => {
+                if let Some(id) = focus {
+                    let axis = if matches!(key.code, K::Char('%' | '|')) {
+                        Axis::Columns
+                    } else {
+                        Axis::Rows
+                    };
+                    self.zoom = false;
+                    self.request(Cap::SPLIT, Request::Split(id, axis))
+                }
+            }
+            K::Char('n') => self.cycle(1, false),
+            K::Char('p') => self.cycle(-1, false),
+            K::Char('o') | K::Tab => self.cycle(1, true),
+            K::Left | K::Up | K::Right | K::Down | K::Char('h' | 'j' | 'k' | 'l') => {
+                self.direction(key.code)
+            }
+            K::Char(c @ '0'..='9') => {
+                if let Some((s, _)) = self.current()
+                    && let Some(t) = s.tabs.get((c as usize - '0' as usize).saturating_sub(1))
+                {
+                    self.select(self.active, tab_focus(t))
+                }
+            }
+            K::Char(',') => {
+                if let Some((_, t)) = self.current() {
+                    self.rename(Target::Tab(t.id.clone()), Cap::RENAME_TAB)
+                }
+            }
+            K::Char('$') => {
+                if let Some(s) = self.selected_session() {
+                    self.rename(Target::Session(s.id.clone()), Cap::RENAME_SESSION)
+                }
+            }
+            K::Char('r') => {
+                if let Some(id) = focus {
+                    self.rename(Target::Pane(id), Cap::RENAME_PANE)
+                }
+            }
+            K::Char('x') if self.supports(Cap::CLOSE_PANE) => {
+                if let Some(id) = focus {
+                    self.overlay = Overlay::Confirm(Target::Pane(id))
+                }
+            }
+            K::Char('&') if self.supports(Cap::CLOSE_TAB) => {
+                if let Some((_, t)) = self.current() {
+                    self.overlay = Overlay::Confirm(Target::Tab(t.id.clone()))
+                }
+            }
+            K::Char('X') if self.supports(Cap::CLOSE_SESSION) => {
+                if let Some(s) = self.selected_session() {
+                    self.overlay = Overlay::Confirm(Target::Session(s.id.clone()))
+                }
+            }
+            K::Char('[') | K::PageUp => {
+                if let Some(screen) = self.focused_mut() {
+                    let row = screen.cursor().map_or(0, |c| c.y);
+                    if key.code == K::PageUp {
+                        screen.scroll(i32::from(screen.size.rows))
+                    }
+                    self.overlay = Overlay::Copy(row, None)
+                }
+            }
+            K::Esc => {}
+            _ => self.notice("Command unavailable · ? for help after prefix"),
+        }
+    }
+    fn direction(&mut self, k: K) {
+        let Some((_, here)) = self
+            .tiles
+            .panes
+            .iter()
+            .find(|(id, _)| Some(id) == self.focus.as_ref())
+        else {
+            return;
+        };
+        let center = |r: &Rect| (i32::from(r.x + r.width / 2), i32::from(r.y + r.height / 2));
+        let (x, y) = center(here);
+        let best = self
+            .tiles
+            .panes
+            .iter()
+            .filter_map(|(id, r)| {
+                let (a, b) = center(r);
+                let (along, cross) = match k {
+                    K::Left | K::Char('h') => (x - a, y - b),
+                    K::Right | K::Char('l') => (a - x, y - b),
+                    K::Up | K::Char('k') => (y - b, x - a),
+                    _ => (b - y, x - a),
+                };
+                (along > 0).then_some((along + cross.abs() * 2, id))
+            })
+            .min_by_key(|(d, _)| *d);
+        if let Some((_, id)) = best {
+            self.select(self.active, Some(id.clone()))
+        } else if self.zoom {
+            self.cycle(1, true)
+        }
+    }
+    fn copy_key(&mut self, k: K, mut row: u16, mut anchor: Option<i32>) {
+        let Some(s) = self.focused_mut() else { return };
+        let max = s.size.rows - 1;
+        row = row.min(max);
+        let location = i32::from(row) - s.offset() as i32;
+        match k {
+            K::Esc | K::Char('q' | ']') => {
+                s.bottom();
+                return;
+            }
+            K::Char('k') | K::Up => {
+                if row > 0 {
+                    row -= 1
+                } else {
+                    s.scroll(1)
+                }
+            }
+            K::Char('j') | K::Down => {
+                if row < max {
+                    row += 1
+                } else {
+                    s.scroll(-1)
+                }
+            }
+            K::Char('u') | K::PageUp => s.scroll(i32::from(max.max(1))),
+            K::Char('d') | K::PageDown => s.scroll(-i32::from(max.max(1))),
+            K::Char('g') | K::Home => {
+                s.scroll(100000);
+                row = 0
+            }
+            K::Char('G') | K::End => {
+                s.bottom();
+                row = max
+            }
+            K::Char(' ' | 'v') => {
+                anchor = if anchor.is_some() {
+                    None
+                } else {
+                    Some(location)
+                }
+            }
+            K::Char('y') | K::Enter => {
+                let text = s.selection(anchor.unwrap_or(location), location);
+                s.bottom();
+                self.clipboard = Some(STANDARD.encode(text));
+                self.notice("Copied via OSC 52");
+                return;
+            }
+            _ => {}
+        }
+        self.overlay = Overlay::Copy(row, anchor);
+    }
+    fn overlay_key(&mut self, k: K) {
+        match std::mem::replace(&mut self.overlay, Overlay::None) {
+            Overlay::Help if !matches!(k, K::Esc | K::Enter | K::Char('q' | '?')) => {
+                self.overlay = Overlay::Help
+            }
+            Overlay::Confirm(target) if matches!(k, K::Char('y' | 'Y')) => {
+                let cap = match target {
+                    Target::Pane(_) => Cap::CLOSE_PANE,
+                    Target::Tab(_) => Cap::CLOSE_TAB,
+                    Target::Session(_) => Cap::CLOSE_SESSION,
+                };
+                self.request(cap, Request::Close(target))
+            }
+            Overlay::Rename(target, mut text) => match k {
+                K::Esc => {}
+                K::Enter if !text.trim().is_empty() => {
+                    let cap = match target {
+                        Target::Session(_) => Cap::RENAME_SESSION,
+                        Target::Tab(_) => Cap::RENAME_TAB,
+                        Target::Pane(_) => Cap::RENAME_PANE,
+                    };
+                    self.request(cap, Request::Rename(target, clean(text.trim())))
+                }
+                _ => {
+                    edit(&mut text, k);
+                    self.overlay = Overlay::Rename(target, text)
+                }
+            },
+            Overlay::Switch(mut text, mut index) => {
+                let matches = self.matches(&text);
+                match k {
+                    K::Esc => return,
+                    K::Enter => {
+                        if let Some((_, i, id, _)) = matches.get(index) {
+                            self.select(*i, id.clone())
+                        }
+                        return;
+                    }
+                    K::Up => index = index.saturating_sub(1),
+                    K::Down | K::Tab => index = (index + 1) % matches.len().max(1),
+                    _ => {
+                        edit(&mut text, k);
+                        index = 0
+                    }
+                }
+                self.overlay = Overlay::Switch(text, index)
+            }
+            Overlay::Copy(row, anchor) => self.copy_key(k, row, anchor),
+            _ => {}
+        }
+    }
+    fn matches(&self, query: &str) -> Vec<(usize, usize, Option<Id>, String)> {
+        let mut items = vec![];
+        let query = query.to_lowercase();
+        for (i, server) in self.servers.iter().enumerate() {
+            let mut add = |id: Option<Id>, name: String| {
+                let name = clean(&name);
+                let lower = name.to_lowercase();
+                let mut rest = lower.as_str();
+                let mut score = 0;
+                for c in query.chars() {
+                    let Some(n) = rest.find(c) else { return };
+                    score += n;
+                    rest = &rest[n + c.len_utf8()..];
+                }
+                items.push((score, i, id, name));
+            };
+            if server.sessions.is_empty() {
+                add(None, server.host.title.clone())
+            }
+            for s in &server.sessions {
+                if s.tabs.is_empty() {
+                    add(
+                        Some(s.id.clone()),
+                        format!("{} / {}", server.host.title, s.title),
+                    )
+                }
+                for t in &s.tabs {
+                    for p in t.root.panes() {
+                        add(
+                            Some(p.id.clone()),
+                            format!(
+                                "{} / {} / {} / {}  {}",
+                                server.host.title,
+                                s.title,
+                                t.title,
+                                p.title,
+                                p.cwd.as_deref().unwrap_or_default()
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        items.sort_by_key(|t| t.0);
+        items
+    }
+    fn mouse(&mut self, event: MouseEvent) {
+        if !matches!(self.overlay, Overlay::None | Overlay::Copy(..)) {
+            return;
+        }
+        let (x, y) = (event.column, event.row);
+        let pos = Position::new(x, y);
+        if let Some(d) = self.drag.clone() {
+            if matches!(event.kind, M::Drag(_) | M::Up(_)) {
+                self.request(Cap::DIVIDER, Request::Divider(d.id.clone(), d.ratio(x, y)))
+            }
+            if !matches!(event.kind, M::Drag(_)) {
+                self.drag = None
+            }
+            return;
+        }
+        if matches!(event.kind, M::Down(MouseButton::Left)) {
+            if let Some((_, i, id)) = self.links.iter().find(|(r, _, _)| r.contains(pos)) {
+                self.select(*i, id.clone());
+                return;
+            }
+            if self.supports(Cap::DIVIDER)
+                && let Some(d) = self
+                    .tiles
+                    .dividers
+                    .iter()
+                    .rev()
+                    .find(|d| d.hit.contains(pos))
+            {
+                self.drag = Some(d.clone());
+                return;
+            }
+        }
+        let Some((id, r)) = self
+            .tiles
+            .panes
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .cloned()
+        else {
+            return;
+        };
+        if matches!(event.kind, M::Down(_)) {
+            self.select(self.active, Some(id.clone()))
+        }
+        if x == r.x || y == r.y || x + 1 >= r.right() || y + 1 >= r.bottom() {
+            return;
+        }
+        let Some(s) = self.screens.get_mut(&id) else {
+            return;
+        };
+        let mode = s.modes();
+        if mode.mouse != Mouse::Off
+            && !event.modifiers.contains(Mod::SHIFT)
+            && matches!(self.overlay, Overlay::None)
+        {
+            let (ox, oy) = view::origin(s, r.width.saturating_sub(2), r.height.saturating_sub(2));
+            let data = input::mouse(event, x - r.x + ox, y - r.y + oy, mode);
+            if !data.is_empty() {
+                self.request(Cap::INPUT, Request::Pointer(id, data))
+            }
+        } else if matches!(event.kind, M::ScrollUp | M::ScrollDown) {
+            s.scroll(if event.kind == M::ScrollUp { 3 } else { -3 });
+        }
+    }
+    pub fn input(&mut self, event: Input) {
+        self.dirty = true;
+        match event {
+            Input::Key(key) => {
+                if matches!(key.code, K::Modifier(_))
+                    && (self.pending || !matches!(self.overlay, Overlay::None))
+                {
+                    return;
+                }
+                if key.kind == KeyEventKind::Release
+                    && (self.pending
+                        || !matches!(self.overlay, Overlay::None)
+                        || is_prefix(key, self.prefix))
+                {
+                    return;
+                }
+                if !matches!(self.overlay, Overlay::None) {
+                    self.overlay_key(key.code)
+                } else if self.pending {
+                    self.command(key)
+                } else if is_prefix(key, self.prefix) {
+                    self.pending = true;
+                    self.message = None
+                } else if self.focus.is_none() && matches!(key.code, K::Char('q') | K::Esc) {
+                    self.quit = true
+                } else if let Some(s) = self.focused_mut() {
+                    s.bottom();
+                    let bytes = input::key(key, s.modes());
+                    self.send(bytes)
+                }
+            }
+            Input::Mouse(event) => self.mouse(event),
+            Input::Paste(text) => match &mut self.overlay {
+                Overlay::Switch(s, _) | Overlay::Rename(_, s) => s.push_str(&clean(&text)),
+                Overlay::None => {
+                    if let Some(s) = self.screen() {
+                        self.send(input::paste(&text, s.modes()))
+                    }
+                }
+                _ => {}
+            },
+            Input::FocusGained => self.focus_event(true),
+            Input::FocusLost => self.focus_event(false),
+            Input::Resize(..) => self.drag = None,
+        }
+    }
+}
+fn session_focus(session: &Session) -> Id {
+    session
+        .tabs
+        .first()
+        .and_then(tab_focus)
+        .unwrap_or_else(|| session.id.clone())
+}
+fn tab_focus(tab: &Tab) -> Option<Id> {
+    tab.focused
+        .clone()
+        .filter(|id| tab.root.panes().iter().any(|p| &p.id == id))
+        .or_else(|| tab.root.panes().first().map(|p| p.id.clone()))
+}
+fn is_prefix(key: KeyEvent, prefix: char) -> bool {
+    key.modifiers == Mod::CONTROL
+        && matches!(key.code,K::Char(c) if c.eq_ignore_ascii_case(&prefix))
+}
+fn edit(text: &mut String, k: K) {
+    match k {
+        K::Backspace => {
+            text.pop();
+        }
+        K::Char(c) if !c.is_control() && text.len() < 200 => text.push(c),
+        _ => {}
+    }
+}

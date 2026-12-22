@@ -1,0 +1,602 @@
+use crate::{Error, Hello, Result};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Child,
+    sync::{Mutex, mpsc, oneshot},
+    task::AbortHandle,
+    time::timeout,
+};
+
+pub(crate) const MAX: usize = 16 << 20;
+const WINDOW: usize = 256 << 10;
+pub(crate) const DATA: u8 = 0;
+const CREDIT: u8 = 1;
+pub(crate) const CLOSE: u8 = 2;
+pub(crate) const RESIZE: u8 = 3;
+pub(crate) const FOCUS: u8 = 4;
+pub(crate) const FACTS: u8 = 5;
+pub(crate) const AUTOMATIC: u8 = 6;
+pub(crate) const CONTROL: u8 = 7;
+
+struct Frame {
+    channel: u32,
+    kind: u8,
+    data: Vec<u8>,
+}
+
+impl Frame {
+    async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Self> {
+        let channel = r.read_u32_le().await?;
+        let kind = r.read_u8().await?;
+        let len = r.read_u32_le().await? as usize;
+        if len > MAX {
+            return Err(Error::Protocol("oversized frame"));
+        }
+        let mut data = vec![0; len];
+        r.read_exact(&mut data).await?;
+        Ok(Self {
+            channel,
+            kind,
+            data,
+        })
+    }
+
+    async fn write(self, w: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+        w.write_u32_le(self.channel).await?;
+        w.write_u8(self.kind).await?;
+        w.write_u32_le(self.data.len() as u32).await?;
+        w.write_all(&self.data).await?;
+        w.flush().await?;
+        Ok(())
+    }
+}
+
+fn response(mut msg: Value) -> Result<Value> {
+    if let Some(err) = msg.get("error") {
+        let data = &err["data"];
+        return Err(Error::Rpc {
+            code: err["code"].as_i64().unwrap_or_default(),
+            kind: data["kind"].as_str().unwrap_or_default().into(),
+            message: err["message"].as_str().unwrap_or_default().into(),
+            hint: data["hint"].as_str().unwrap_or_default().into(),
+        });
+    }
+    msg.get_mut("result")
+        .map(Value::take)
+        .ok_or(Error::Protocol("missing result"))
+}
+
+pub(crate) struct Response {
+    pub value: Value,
+    pub stream: Option<Stream>,
+}
+
+struct Pending {
+    reply: oneshot::Sender<Result<Response>>,
+    close: Option<mpsc::OwnedPermit<u32>>,
+}
+
+type Inbox = Arc<StdMutex<VecDeque<Frame>>>;
+
+struct Route {
+    inbox: Inbox,
+    ready: mpsc::Sender<()>,
+    credit: usize,
+}
+
+impl Route {
+    fn enqueue(&self, frame: Frame) -> Result<()> {
+        let mut queue = self.inbox.lock().map_err(|_| Error::Disconnected)?;
+        // A full window may be fragmented into 262144 one-byte frames.
+        // Coalesce only adjacent DATA so display markers stay in order.
+        if frame.kind == DATA
+            && let Some(last) = queue.back_mut()
+            && last.kind == DATA
+        {
+            last.data.extend(frame.data);
+        } else {
+            if queue.len() >= 4096 {
+                return Err(Error::Protocol("excessive display markers"));
+            }
+            queue.push_back(frame);
+        }
+        // A single wake covers all queued frames.
+        let _ = self.ready.try_send(());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Routes {
+    calls: HashMap<u64, Pending>,
+    streams: HashMap<u32, Route>,
+}
+
+impl Routes {
+    fn receive(&mut self, frame: Frame) -> Result<()> {
+        let id = frame.channel;
+        if id == 0 {
+            if frame.kind != DATA {
+                return Ok(());
+            }
+            let msg: Value = serde_json::from_slice(&frame.data)?;
+            let Some(pending) = msg["id"].as_u64().and_then(|i| self.calls.remove(&i)) else {
+                return Ok(());
+            };
+            let result = response(msg).and_then(|value| {
+                // Install the channel before reading another byte. The first
+                // paint can be in the same socket read as the attach result.
+                let stream = if let Some(close) = pending.close {
+                    let channel = value["channel"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n != 0)
+                        .ok_or(Error::Protocol("invalid stream channel"))?;
+                    if self.streams.contains_key(&channel) {
+                        return Err(Error::Protocol("duplicate channel"));
+                    }
+                    let (ready, rx) = mpsc::channel(1);
+                    let inbox = Inbox::default();
+                    self.streams.insert(
+                        channel,
+                        Route {
+                            inbox: inbox.clone(),
+                            ready,
+                            credit: WINDOW,
+                        },
+                    );
+                    Some(Stream {
+                        channel,
+                        inbox,
+                        rx,
+                        close: Some(close),
+                        consumed: 0,
+                    })
+                } else {
+                    None
+                };
+                Ok(Response { value, stream })
+            });
+            // A cancelled caller drops the stream here, scheduling CLOSE.
+            let _ = pending.reply.send(result);
+            return Ok(());
+        }
+        let Some(route) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        match frame.kind {
+            DATA if !frame.data.is_empty() => {
+                route.credit = route
+                    .credit
+                    .checked_sub(frame.data.len())
+                    .ok_or(Error::Protocol("stream exceeded credit"))?;
+            }
+            RESIZE if frame.data.len() == 4 => {}
+            CONTROL if frame.data.len() == 5 => {}
+            CLOSE if frame.data.len() <= 65536 => {}
+            RESIZE | CONTROL | CLOSE => return Err(Error::Protocol("invalid control payload")),
+            _ => return Ok(()),
+        }
+        let closed = frame.kind == CLOSE;
+        route.enqueue(frame)?;
+        if closed || route.ready.is_closed() {
+            self.streams.remove(&id);
+        }
+        Ok(())
+    }
+}
+
+struct Message {
+    frame: Frame,
+    call: Option<(u64, Pending)>,
+    written: Option<oneshot::Sender<()>>,
+}
+
+async fn writer(
+    mut w: impl AsyncWrite + Unpin,
+    routes: &Mutex<Routes>,
+    mut messages: mpsc::Receiver<Message>,
+    mut closes: mpsc::Receiver<u32>,
+) -> Result<()> {
+    loop {
+        let msg = tokio::select! {
+            Some(id) = closes.recv() => Message {
+                frame: Frame {channel:id,kind:CLOSE,data:vec![]}, call:None,written:None,
+            },
+            msg = messages.recv() => msg.ok_or(Error::Disconnected)?,
+        };
+        {
+            let mut routes = routes.lock().await;
+            if let Some((id, pending)) = msg.call {
+                if routes.calls.len() >= 64 {
+                    let _ = pending
+                        .reply
+                        .send(Err(Error::Protocol("too many pending calls")));
+                    continue;
+                }
+                routes.calls.insert(id, pending);
+            }
+            let channel = msg.frame.channel;
+            if msg.frame.kind == CLOSE {
+                routes.streams.remove(&channel);
+            } else if msg.frame.kind == CREDIT
+                && let Some(route) = routes.streams.get_mut(&channel)
+            {
+                let bytes = msg
+                    .frame
+                    .data
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| Error::Protocol("invalid credit"))?;
+                route.credit += u32::from_le_bytes(bytes) as usize;
+            }
+        }
+        msg.frame.write(&mut w).await?;
+        if let Some(ack) = msg.written {
+            let _ = ack.send(());
+        }
+    }
+}
+
+async fn reader(mut r: impl AsyncRead + Unpin, routes: &Mutex<Routes>) -> Result<()> {
+    loop {
+        let frame = Frame::read(&mut r).await?;
+        routes.lock().await.receive(frame)?;
+    }
+}
+
+struct Connection {
+    hello: Hello,
+    messages: mpsc::Sender<Message>,
+    closes: mpsc::Sender<u32>,
+    next: std::sync::atomic::AtomicU64,
+    task: AbortHandle,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A cloneable connection. No background reconnect or replay of mutations.
+#[derive(Clone)]
+pub struct Client(Arc<Connection>);
+
+impl Client {
+    pub(crate) async fn start(
+        r: impl AsyncRead + Unpin + Send + 'static,
+        mut w: impl AsyncWrite + Unpin + Send + 'static,
+        child: Option<Child>,
+    ) -> Result<Self> {
+        let mut r = BufReader::new(r);
+        let hello = json!({"jsonrpc":"2.0","method":"hello","id":0,
+            "params":{"generation":1,"framed":true}});
+        w.write_all(&serde_json::to_vec(&hello)?).await?;
+        w.write_all(b"\n").await?;
+        w.flush().await?;
+        let mut line = vec![];
+        (&mut r)
+            .take(MAX as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if !line.ends_with(b"\n") {
+            return Err(Error::Protocol("truncated or oversized hello"));
+        }
+        let answer: Value = serde_json::from_slice(&line)?;
+        if answer["id"] != 0 {
+            return Err(Error::Protocol("unexpected hello reply"));
+        }
+        let hello: Hello = serde_json::from_value(response(answer)?)?;
+        if hello.generation != 1 || !hello.framed {
+            return Err(Error::Protocol("incompatible core"));
+        }
+        let (messages, rx) = mpsc::channel(32);
+        let (closes, close_rx) = mpsc::channel(128);
+        let task = tokio::spawn(async move {
+            let _child = child;
+            let routes = Mutex::new(Routes::default());
+            tokio::select! {
+                _ = reader(r,&routes) => {},
+                _ = writer(w,&routes,rx,close_rx) => {},
+            }
+        })
+        .abort_handle();
+        Ok(Self(Arc::new(Connection {
+            hello,
+            messages,
+            closes,
+            task,
+            next: 1.into(),
+        })))
+    }
+
+    pub fn hello(&self) -> &Hello {
+        &self.0.hello
+    }
+
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        stream: bool,
+    ) -> Result<Response> {
+        let id = self
+            .0
+            .next
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let data =
+            serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        if data.len() > MAX {
+            return Err(Error::Protocol("request too large"));
+        }
+        // Guarantee even a dropped/cancelled stream can enqueue CLOSE without
+        // blocking, regardless of the outbound data queue.
+        let close = if stream {
+            Some(
+                self.0
+                    .closes
+                    .clone()
+                    .try_reserve_owned()
+                    .map_err(|e| match e {
+                        mpsc::error::TrySendError::Full(_) => {
+                            Error::Protocol("stream limit reached")
+                        }
+                        mpsc::error::TrySendError::Closed(_) => Error::Disconnected,
+                    })?,
+            )
+        } else {
+            None
+        };
+        let (reply, rx) = oneshot::channel();
+        let msg = Message {
+            frame: Frame {
+                channel: 0,
+                kind: DATA,
+                data,
+            },
+            call: Some((id, Pending { reply, close })),
+            written: None,
+        };
+        timeout(Duration::from_secs(30), async {
+            self.0
+                .messages
+                .send(msg)
+                .await
+                .map_err(|_| Error::Disconnected)?;
+            rx.await.map_err(|_| Error::Disconnected)?
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn send(&self, channel: u32, kind: u8, data: Vec<u8>) -> Result<()> {
+        if data.len() > MAX {
+            return Err(Error::Protocol("payload too large"));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .messages
+            .send(Message {
+                frame: Frame {
+                    channel,
+                    kind,
+                    data,
+                },
+                call: None,
+                written: Some(tx),
+            })
+            .await
+            .map_err(|_| Error::Disconnected)?;
+        rx.await.map_err(|_| Error::Disconnected)
+    }
+}
+
+pub(crate) struct Stream {
+    channel: u32,
+    inbox: Inbox,
+    rx: mpsc::Receiver<()>,
+    close: Option<mpsc::OwnedPermit<u32>>,
+    consumed: u32,
+}
+
+impl Stream {
+    // Credit the previous delivery on the next poll. No await between taking
+    // a frame and handing it to the caller, so select! cannot lose output.
+    pub async fn recv(&mut self, client: &Client) -> Result<(u8, Vec<u8>)> {
+        if self.consumed != 0 {
+            let frame = Frame {
+                channel: self.channel,
+                kind: CREDIT,
+                data: self.consumed.to_le_bytes().to_vec(),
+            };
+            let _ = client
+                .0
+                .messages
+                .send(Message {
+                    frame,
+                    call: None,
+                    written: None,
+                })
+                .await;
+            self.consumed = 0;
+        }
+        let f = loop {
+            if let Some(frame) = self
+                .inbox
+                .lock()
+                .map_err(|_| Error::Disconnected)?
+                .pop_front()
+            {
+                break frame;
+            }
+            self.rx.recv().await.ok_or(Error::Disconnected)?;
+        };
+        if f.kind == DATA {
+            self.consumed = f.data.len() as u32;
+        }
+        if f.kind == CLOSE {
+            self.close = None;
+        }
+        Ok((f.kind, f.data))
+    }
+
+    pub async fn send(&self, client: &Client, kind: u8, data: Vec<u8>) -> Result<()> {
+        if self.close.is_none() {
+            return Err(Error::Disconnected);
+        }
+        client.send(self.channel, kind, data).await
+    }
+
+    pub async fn detach(mut self, client: &Client) -> Result<()> {
+        if self.close.is_some() {
+            self.send(client, CLOSE, vec![]).await?;
+            self.close = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Some(permit) = self.close.take() {
+            permit.send(self.channel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Attach, Event, Output, Size};
+    use tokio::io::{DuplexStream, duplex, split};
+
+    async fn mock(features: Value) -> (Client, DuplexStream) {
+        let (client, mut peer) = duplex(4096);
+        let (r, w) = split(client);
+        let reply = json!({"id":0,"result":{"framed":true,"generation":1,"version":"0.1.23","features":features,"core":{},"future":true}});
+        peer.write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        let c = Client::start(r, w, None).await.unwrap();
+        while peer.read_u8().await.unwrap() != b'\n' {}
+        (c, peer)
+    }
+    async fn send(peer: &mut DuplexStream, channel: u32, kind: u8, data: &[u8]) {
+        Frame {
+            channel,
+            kind,
+            data: data.into(),
+        }
+        .write(peer)
+        .await
+        .unwrap();
+    }
+    async fn reply(peer: &mut DuplexStream, id: u64, result: Value) {
+        send(
+            peer,
+            0,
+            DATA,
+            json!({"id":id,"result":result}).to_string().as_bytes(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ordered_notices_and_feature_gates() {
+        for (features, confirm) in [
+            (json!(["size_control", "automatic_input"]), true),
+            (json!(["size_control", "automatic_input"]), false),
+            (json!([]), true),
+        ] {
+            let enabled = confirm && features.as_array().unwrap().len() == 2;
+            let (c, mut peer) = mock(features).await;
+            let opts = Attach::new("t1", 80, 24);
+            let (attachment, ()) = tokio::join!(c.attach(&opts), async {
+                let f = Frame::read(&mut peer).await.unwrap();
+                let msg: Value = serde_json::from_slice(&f.data).unwrap();
+                assert_eq!(
+                    msg["params"]["size_control"] == true,
+                    c.hello().supports("size_control")
+                );
+                reply(&mut peer,1,json!({"channel":9,"terminal":{"address":"t1","state":"live","cols":80,"rows":24},"automatic_input":confirm,"size_control":confirm})).await;
+                send(&mut peer, 9, 99, b"unknown").await;
+                send(&mut peer, 9, CONTROL, &[80, 0, 24, 0, 1]).await;
+                send(&mut peer, 9, DATA, b"paint").await;
+            });
+            let mut a = attachment.unwrap();
+            if enabled {
+                assert!(matches!(
+                    a.recv().await.unwrap(),
+                    Output::SizeControl {
+                        size: Size { cols: 80, rows: 24 },
+                        leader: true
+                    }
+                ));
+            }
+            assert!(matches!(a.recv().await.unwrap(),Output::Data(bytes) if bytes==b"paint"));
+            a.automatic_input(b"reply").await.unwrap();
+            assert_eq!(
+                Frame::read(&mut peer).await.unwrap().kind,
+                if enabled { AUTOMATIC } else { DATA }
+            );
+            let (_, ()) = tokio::join!(a.recv(), async {
+                let credit = Frame::read(&mut peer).await.unwrap();
+                assert_eq!(credit.kind, CREDIT);
+                assert_eq!(credit.data, 5_u32.to_le_bytes());
+                send(&mut peer, 9, CLOSE, b"").await;
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_open_closes_late_channel() {
+        let (c, mut peer) = mock(json!([])).await;
+        tokio::select! {
+            _=c.subscribe()=>panic!("premature reply"),
+            _=Frame::read(&mut peer)=>{}
+        }
+        reply(&mut peer, 1, json!({"channel":3,"seq":0,"terminals":[]})).await;
+        let close = Frame::read(&mut peer).await.unwrap();
+        assert_eq!((close.channel, close.kind), (3, CLOSE));
+    }
+
+    #[tokio::test]
+    async fn unknown_events_and_partial_lines() {
+        let (c, mut peer) = mock(json!([])).await;
+        let (result, ()) = tokio::join!(c.subscribe(), async {
+            Frame::read(&mut peer).await.unwrap();
+            reply(&mut peer, 1, json!({"channel":4,"seq":0,"terminals":[]})).await;
+            send(&mut peer, 4, DATA, b"{\"meth").await;
+            send(&mut peer,4,DATA,b"od\":\"future\"}\n{\"method\":\"event\",\"params\":{\"seq\":1,\"type\":\"future\"}}\nmalformed\n").await;
+        });
+        let (_, mut events) = result.unwrap();
+        assert!(matches!(events.recv().await.unwrap(), Event::Unknown(_)));
+        assert!(matches!(events.recv().await.unwrap(),Event::Change(e) if e.kind=="future"));
+        assert!(events.recv().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_and_oversized_frames_fail_closed() {
+        let (c, mut peer) = mock(json!([])).await;
+        let (result, ()) = tokio::join!(c.list(false), async {
+            Frame::read(&mut peer).await.unwrap();
+            peer.write_all(&[0, 0, 0, 0, 0, 255, 255, 255, 255])
+                .await
+                .unwrap();
+        });
+        assert!(result.is_err());
+        let (c, mut peer) = mock(json!([])).await;
+        let (result, ()) = tokio::join!(c.subscribe(), async {
+            Frame::read(&mut peer).await.unwrap();
+            reply(&mut peer, 1, json!({"channel":0,"seq":0,"terminals":[]})).await;
+        });
+        assert!(result.is_err());
+    }
+}

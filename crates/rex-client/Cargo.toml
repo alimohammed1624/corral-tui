@@ -1,0 +1,23 @@
+[package]
+name = "corral-rex"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Async Rex terminal multiplexer client for corral"
+
+[dependencies]
+base64 = "0.22"
+crc32c = "0.6"
+futures-util = { version = "0.3", features = ["sink"] }
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time", "net", "process", "sync", "macros", "io-util"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+crossterm = "0.29"
+vt100 = "0.18"
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }

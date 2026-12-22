@@ -1,0 +1,509 @@
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use corral::{
+    backend::{demo::Demo, *},
+    graphics::Painter,
+    ui::App,
+};
+use crossterm::{
+    cursor::{SetCursorStyle as ShapeCmd, Show},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event as Input, EventStream,
+        KeyboardEnhancementFlags as Keys, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
+    },
+    execute,
+    style::ResetColor,
+    terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use futures_util::StreamExt;
+use nix::poll::{PollFd, PollFlags, poll};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use serde::Deserialize;
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, IsTerminal, Read, Write},
+    os::{fd::AsFd, unix::fs::OpenOptionsExt},
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc,
+    time,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about,
+    after_help = "Ctrl-b ?  Help    Ctrl-b d  Detach    Ctrl-b w  Switch\nConfig: $XDG_CONFIG_HOME/corral/config.toml"
+)]
+struct Cli {
+    /// Run private local Bash shells without connecting to any server
+    #[arg(long)]
+    demo: bool,
+    /// Select connections, e.g. herdr-core,local=rex (repeatable)
+    #[arg(long, value_name = "[NAME=]KIND", value_delimiter = ',')]
+    backend: Vec<String>,
+    /// Set a local or remote Unix socket (repeatable)
+    #[arg(long, value_name="NAME=PATH",value_parser=setting)]
+    socket: Vec<(String, String)>,
+    /// Forward a remote socket over OpenSSH (repeatable, requires a socket)
+    #[arg(long, value_name="NAME=HOST",value_parser=setting)]
+    ssh: Vec<(String, String)>,
+    /// Write connection and error logs under $XDG_STATE_HOME/corral
+    #[arg(long)]
+    log: bool,
+}
+#[derive(Deserialize)]
+#[serde(default)]
+struct Config {
+    prefix: String,
+    sidebar_width: u16,
+    backends: Vec<String>,
+    sockets: std::collections::HashMap<String, String>,
+    ssh: std::collections::HashMap<String, String>,
+    log: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            prefix: "ctrl-b".into(),
+            sidebar_width: 24,
+            backends: vec!["herdr-core".into(), "rex".into()],
+            sockets: Default::default(),
+            ssh: Default::default(),
+            log: false,
+        }
+    }
+}
+fn xdg(var: &str, default: &str) -> Result<PathBuf> {
+    let base = env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(default)))
+        .context("Set HOME or an XDG path")?;
+    Ok(base.join("corral"))
+}
+impl Config {
+    fn read() -> Result<Self> {
+        let path = xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
+        match fs::read_to_string(&path) {
+            Ok(s) => toml::from_str(&s)
+                .with_context(|| format!("Invalid configuration at {}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn key(&self) -> Result<char> {
+        let value = self.prefix.to_ascii_lowercase();
+        let Some(c) = value
+            .strip_prefix("ctrl-")
+            .or_else(|| value.strip_prefix("c-"))
+            .filter(|s| s.len() == 1)
+            .and_then(|s| s.chars().next())
+            .filter(char::is_ascii_lowercase)
+        else {
+            bail!("prefix must be ctrl- followed by a letter")
+        };
+        Ok(c)
+    }
+}
+fn log_file() -> Result<File> {
+    let dir = xdg("XDG_STATE_HOME", ".local/state")?;
+    fs::create_dir_all(&dir)?;
+    Ok(OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(dir.join("corral.log"))?)
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
+struct Guard;
+impl Guard {
+    fn enter() -> Result<Self> {
+        terminal::enable_raw_mode()?;
+        ACTIVE.store(true, Ordering::SeqCst);
+        let guard = Guard;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        Ok(guard)
+    }
+    fn restore() {
+        if !ACTIVE.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut out = io::stdout();
+        let _ = execute!(out, terminal::EndSynchronizedUpdate);
+        if KEYBOARD.swap(false, Ordering::SeqCst) {
+            let _ = execute!(out, PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(
+            out,
+            DisableMouseCapture,
+            DisableFocusChange,
+            DisableBracketedPaste,
+            ResetColor,
+            ShapeCmd::DefaultUserShape,
+            Show,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        Self::restore()
+    }
+}
+
+// Probe before crossterm owns stdin. DA terminates the reply on terminals
+// which ignore unknown APCs. Preserve ordinary early keystrokes.
+fn probe() -> Result<(bool, bool, Vec<u8>)> {
+    let mut out = io::stdout();
+    // tmux and screen use APC for the window title. A graphics query
+    // would show up in the status bar and cannot reach the outer emulator.
+    if env::var_os("TMUX").is_none() && env::var_os("STY").is_none() {
+        write!(out, "\x1b_Ga=q,i=4288711,s=1,v=1,f=24;AAAA\x1b\\")?;
+    }
+    write!(out, "\x1b[?u\x1b[c")?;
+    out.flush()?;
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+    // A cold Kitty launch (especially software rendering) can take hundreds
+    // of milliseconds. DA is the response barrier, not a short timing guess.
+    let until = Instant::now() + Duration::from_secs(2);
+    let mut data = vec![];
+    while Instant::now() < until && data.len() < 4096 {
+        let left = until.saturating_duration_since(Instant::now()).as_millis() as u16;
+        if poll(&mut fds, left)? == 0 {
+            break;
+        }
+        let mut buf = [0; 512];
+        let n = stdin.lock().read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if data.windows(3).enumerate().any(|(i, s)| {
+            s == b"\x1b[?"
+                && data[i + 3..].iter().find(|&&b| (0x40..=0x7e).contains(&b)) == Some(&b'c')
+        }) {
+            break;
+        }
+    }
+    let mut kitty = false;
+    let mut keyboard = false;
+    let mut early = vec![];
+    let mut rest = &data[..];
+    while !rest.is_empty() {
+        if rest.starts_with(b"\x1b_G") {
+            let Some(end) = rest.windows(2).position(|s| s == b"\x1b\\") else {
+                break;
+            };
+            kitty = rest[..end].starts_with(b"\x1b_Gi=4288711;OK");
+            rest = &rest[end + 2..];
+        } else if rest.starts_with(b"\x1b[?") {
+            let Some(end) = rest.iter().skip(3).position(|b| b.is_ascii_alphabetic()) else {
+                break;
+            };
+            keyboard |= rest[end + 3] == b'u';
+            rest = &rest[end + 4..];
+        } else {
+            early.push(rest[0]);
+            rest = &rest[1..]
+        }
+    }
+    Ok((kitty, keyboard, early))
+}
+
+fn cursor(c: Cursor) -> ShapeCmd {
+    match (c.shape, c.blinking) {
+        (Shape::Block, false) => ShapeCmd::SteadyBlock,
+        (Shape::Block, true) => ShapeCmd::BlinkingBlock,
+        (Shape::Bar, false) => ShapeCmd::SteadyBar,
+        (Shape::Bar, true) => ShapeCmd::BlinkingBar,
+        (Shape::Underline, false) => ShapeCmd::SteadyUnderScore,
+        (Shape::Underline, true) => ShapeCmd::BlinkingUnderScore,
+    }
+}
+fn pixel_size() -> (u16, u16) {
+    terminal::window_size()
+        .ok()
+        .and_then(|s| {
+            Some((
+                s.width.checked_div(s.columns)?,
+                s.height.checked_div(s.rows)?,
+            ))
+        })
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((8, 16))
+}
+
+fn setting(value: &str) -> std::result::Result<(String, String), String> {
+    value
+        .split_once('=')
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .map(|(k, v)| (k.into(), v.into()))
+        .ok_or_else(|| "expected NAME=VALUE".into())
+}
+
+fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
+    if cli.demo {
+        return Ok(vec![Box::new(Demo::default())]);
+    }
+    let specs = if cli.backend.is_empty() {
+        &config.backends
+    } else {
+        &cli.backend
+    };
+    let mut sockets = config.sockets.clone();
+    sockets.extend(cli.socket.iter().cloned());
+    let mut ssh = config.ssh.clone();
+    ssh.extend(cli.ssh.iter().cloned());
+    let mut names = std::collections::HashSet::new();
+    let mut adapters: Vec<Box<dyn Backend>> = Vec::new();
+    for spec in specs {
+        let (key, kind) = spec.split_once('=').unwrap_or((spec, spec));
+        if key.trim().is_empty() || key.chars().any(char::is_control) || !names.insert(key) {
+            bail!("Empty, invalid or duplicate connection name {key:?}")
+        }
+        let name = key.to_owned();
+        let address = match (ssh.get(key), sockets.get(key)) {
+            (Some(host), path) => {
+                if host.is_empty()
+                    || host.starts_with('-')
+                    || host.contains(char::is_whitespace)
+                    || host.contains(char::is_control)
+                {
+                    bail!("Invalid SSH host for {key}")
+                }
+                let socket = path
+                    .filter(|p| p.starts_with('/') && !p.contains(':'))
+                    .with_context(|| {
+                        format!("Set an absolute remote socket with --socket {key}=/path")
+                    })?;
+                Address::Ssh {
+                    host: host.clone(),
+                    socket: socket.clone(),
+                }
+            }
+            (None, Some(path)) => Address::Socket(path.into()),
+            (None, None) => Address::Local,
+        };
+        adapters.push(match kind {
+            "herdr-core" => Box::new(herdr::Herdr { name, address }),
+            "rex" => Box::new(rex::Rex { name, address }),
+            _ => bail!("Unknown backend {kind:?}, expected herdr-core or rex"),
+        });
+    }
+    for (key, _) in cli.ssh.iter().chain(&cli.socket) {
+        if !names.contains(key.as_str()) {
+            bail!("No backend named {key:?}")
+        }
+    }
+    Ok(adapters)
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = Config::read()?;
+    let prefix = config.key()?;
+    let adapters = register(&cli, &config)?;
+    let mut log = (cli.log || config.log).then(log_file).transpose()?;
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!("corral requires an interactive terminal")
+    }
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        Guard::restore();
+        hook(panic)
+    }));
+    let _guard = Guard::enter()?;
+    let (kitty, keyboard, mut early) = probe()?;
+    if keyboard {
+        execute!(io::stdout(), PushKeyboardEnhancementFlags(Keys::all()))?;
+        KEYBOARD.store(true, Ordering::SeqCst);
+    }
+    execute!(
+        io::stdout(),
+        EnableMouseCapture,
+        EnableFocusChange,
+        EnableBracketedPaste
+    )?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+    let mut painter = Painter::default();
+
+    let mut app = App::new(
+        adapters.iter().map(|b| b.host()).collect(),
+        prefix,
+        config.sidebar_width,
+    );
+    app.kitty = kitty;
+    app.cell = pixel_size();
+    app.local_demo = cli.demo;
+    let mut senders = vec![];
+    let (bus, mut events) = mpsc::channel::<(usize, Event)>(256);
+    for (i, backend) in adapters.into_iter().enumerate() {
+        let (tx, rx) = mpsc::channel(512);
+        senders.push(tx.clone());
+        tx.send(Request::List).await?;
+        tx.send(Request::Subscribe).await?;
+        let (out, mut incoming) = mpsc::channel(128);
+        let relay = bus.clone();
+        let task = tokio::spawn(backend.run(rx, out));
+        tokio::spawn(async move {
+            while let Some(event) = incoming.recv().await {
+                if relay.send((i, event)).await.is_err() {
+                    return;
+                }
+            }
+            let reason = match task.await {
+                Ok(Ok(())) => "Connection closed".into(),
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            let _ = relay
+                .send((i, Event::Connection(Connection::Disconnected(reason))))
+                .await;
+        });
+    }
+    let mut input = EventStream::new();
+    let mut interval = time::interval(Duration::from_millis(16));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _=sigterm.recv()=>break,
+            _=sighup.recv()=>break,
+            _=sigint.recv()=>break,
+            Some((i,event))=events.recv()=>{
+                if let Some(log)=&mut log {
+                    match &event {
+                        Event::Connection(state)=>writeln!(log,"backend {i} {state:?}")?,
+                        Event::Error(msg)=>writeln!(log,"backend {i} error {}",corral::clean(msg))?,
+                        _=>{}
+                    }
+                }
+                app.event(i,event)
+            }
+            event=input.next()=>{
+                let Some(event)=event else{break};
+                let event=event?;
+                if matches!(event,Input::Resize(..)){
+                    app.cell=pixel_size();
+                    // Ratatui clears the outer screen on resize, invalidating placements.
+                    painter.update(&mut io::stdout(),vec![])?;
+                }
+                app.input(event)
+            }
+            _=interval.tick()=>{
+                app.tick();
+                if app.dirty || painter.refresh_due(){
+                    if kitty {execute!(io::stdout(),terminal::BeginSynchronizedUpdate)?;}
+                    terminal.try_draw(|f| -> io::Result<()> {
+                        app.draw(f);
+                        // Install virtual placements before the corresponding
+                        // placeholder glyphs reach Kitty, in the same frame.
+                        if kitty {
+                            painter.update(&mut io::stdout().lock(),std::mem::take(&mut app.draws))?;
+                        }
+                        Ok(())
+                    })?;
+                    if let Some(c)=app.cursor{execute!(io::stdout(),cursor(c))?}
+                    if kitty{execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
+                }
+            }
+        }
+        if app.quit {
+            break;
+        }
+        if let Some(data) = app.clipboard.take() {
+            write!(io::stdout(), "\x1b]52;c;{data}\x07")?;
+            io::stdout().flush()?;
+        }
+        for (i, req) in std::mem::take(&mut app.outbox) {
+            if !early.is_empty()
+                && let Request::Attach(id, _) = &req
+            {
+                let input = Request::Input(id.clone(), std::mem::take(&mut early));
+                if senders[i].try_send(req).is_err() || senders[i].try_send(input).is_err() {
+                    app.notice("Backend busy or disconnected")
+                }
+            } else if senders[i].try_send(req).is_err() {
+                app.notice("Backend busy or disconnected")
+            }
+        }
+    }
+    painter.update(&mut io::stdout(), vec![])?;
+    Guard::restore();
+    app.detach_all();
+    drop(bus);
+    // Give adapters a bounded opportunity to unsubscribe before runtime shutdown.
+    let _ = time::timeout(Duration::from_millis(500), async {
+        for (i, req) in app.outbox {
+            let _ = senders[i].send(req).await;
+        }
+        drop(senders);
+        while events.recv().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod registration {
+    use super::*;
+
+    #[test]
+    fn defaults_aliases_and_invalid_destinations() {
+        let defaults = Cli::parse_from(["corral"]);
+        let names = |cli: &Cli, config: &Config| {
+            register(cli, config)
+                .unwrap()
+                .iter()
+                .map(|b| b.host().id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&defaults, &Config::default()), ["herdr-core", "rex"]);
+        let config: Config = toml::from_str(
+            r#"
+            backends = ["desk=rex", "lab=rex"]
+            [sockets]
+            desk = "/tmp/one"
+            lab = "/tmp/two"
+            [ssh]
+            lab = "me@lab"
+        "#,
+        )
+        .unwrap();
+        assert_eq!(names(&defaults, &config), ["desk", "lab"]);
+        let cli = Cli::parse_from([
+            "corral",
+            "--backend",
+            "a=herdr-core,b=herdr-core",
+            "--socket",
+            "a=/tmp/a",
+            "--ssh",
+            "a=test",
+        ]);
+        assert_eq!(names(&cli, &config), ["a", "b"]);
+        for host in ["-oProxyCommand=echo", "-N", "host name"] {
+            let cli = Cli::parse_from(["corral", "--ssh", &format!("lab={host}")]);
+            assert!(register(&cli, &config).is_err());
+        }
+        for spec in ["unknown", "a=rex,a=herdr-core"] {
+            let cli = Cli::parse_from(["corral", "--backend", spec]);
+            assert!(register(&cli, &config).is_err());
+        }
+    }
+}
