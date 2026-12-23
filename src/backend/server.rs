@@ -306,6 +306,8 @@ async fn refuse(req: Request, tx: &Sender<Event>, reason: &str) -> Result<()> {
         .await?;
     } else if let Some(id) = attachment(&req) {
         tx.send(Event::Attached(id, Err(reason.into()))).await?;
+    } else if let Request::Close { token, .. } = req {
+        tx.send(Event::Closed(token, Err(reason.into()))).await?;
     } else if let Request::Create(token, _) = req {
         tx.send(Event::Created(token, Err(reason.into()))).await?;
     } else {
@@ -396,6 +398,7 @@ pub(super) struct Requests {
     attached: HashSet<Id>,
     stale: HashSet<Id>,
     creating: Option<u64>,
+    closing: Option<u64>,
     marker: Option<Marker>,
     pub pasting: bool,
     restoring: bool,
@@ -421,6 +424,7 @@ impl Requests {
         self.replay = matches!(req, Request::Attach(..));
         self.restoring = matches!(req, Request::Focus(id) if id.restore);
         match req {
+            Request::Close { token, .. } => self.closing = Some(*token),
             Request::Create(token, _) => self.creating = Some(*token),
             Request::Detach(id) => {
                 // Evicting a hidden stream does not clear the UI's stale flag.
@@ -481,6 +485,12 @@ impl Requests {
     pub async fn finish(&mut self, tx: &Sender<Event>, result: Result<()>) -> Result<()> {
         if self.pasting {
             return result;
+        }
+        if let Some(token) = self.closing {
+            tx.send(Event::Closed(token, result.map_err(|e| e.to_string())))
+                .await?;
+            self.closing = None;
+            return Ok(());
         }
         if self.restoring {
             if let Err(e) = result {
@@ -543,7 +553,7 @@ impl Requests {
             self.created(tx, Err(anyhow::anyhow!("Connection interrupted")))
                 .await?;
         }
-        if self.attaching.is_some() {
+        if self.attaching.is_some() || self.closing.is_some() {
             self.finish(tx, Err(anyhow::anyhow!("Connection interrupted")))
                 .await?;
         }
@@ -710,6 +720,35 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn every_close_has_one_correlated_result() {
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let mut requests = Requests::default();
+        let close = |token| Request::Close {
+            token,
+            target: Target::Session(Id::new("test", "s")),
+            expected: HashSet::new(),
+            closing_session: None,
+            version: None,
+        };
+        requests.start(&close(1));
+        requests.finish(&tx, Ok(())).await.unwrap();
+        requests.start(&close(2));
+        requests
+            .finish(&tx, Err(anyhow::anyhow!("denied")))
+            .await
+            .unwrap();
+        requests.start(&close(3));
+        requests.deferred = Some(close(4));
+        requests.interrupted(&tx).await.unwrap();
+        requests.interrupted(&tx).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Closed(1, Ok(())))));
+        for token in 2..=4 {
+            assert!(matches!(events.try_recv(), Ok(Event::Closed(t, Err(_))) if token==t));
+        }
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

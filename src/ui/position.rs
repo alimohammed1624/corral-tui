@@ -331,7 +331,13 @@ impl Server {
         }
         recent
             .iter()
-            .find(|id| id.backend == self.host.id)
+            .find(|id| {
+                self.locate(id).is_some()
+                    || self
+                        .sessions
+                        .iter()
+                        .any(|s| s.tabs.is_empty() && s.id == **id)
+            })
             .cloned()
             .or_else(|| {
                 self.sessions

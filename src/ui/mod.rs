@@ -1,5 +1,7 @@
 mod copy;
 mod editor;
+#[cfg(test)]
+mod model;
 use editor::Editor;
 mod position;
 mod routing;
@@ -22,8 +24,10 @@ use crossterm::event::{
 use ratatui::layout::{Position, Rect};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use tokio::time::Instant;
 
 struct Restore {
     old: Id,
@@ -187,6 +191,7 @@ enum Overlay {
     Rename(Target, Editor, HashSet<Id>),
     Confirm(Confirmation),
     Cancelled(&'static str),
+    Refused(String),
     Copy(CopyView),
 }
 struct Capture {
@@ -558,12 +563,13 @@ impl App {
             self.request(Cap::INPUT, Request::FocusReport(id, on))
         }
     }
-    fn leave_creation(&mut self) {
+    fn leave_destination(&mut self) {
         if let Some(token) = self.route.follow.take() {
-            self.release_queued(&Destination::Creating(token));
+            self.release_queued(&Destination::Pending(token));
         }
     }
     fn guard_focus(&mut self, program_exited: bool, pasting: bool) {
+        self.route.discard_line = false;
         self.numbered = None;
         self.pending = false;
         self.legacy_guard = None;
@@ -613,8 +619,9 @@ impl App {
         true
     }
     fn select(&mut self, server: usize, id: Option<Id>) {
+        self.route.discard_line = false;
         self.focus_guard = None;
-        self.leave_creation();
+        self.leave_destination();
         self.set_selection(server, id, true)
     }
     fn restore_layer(&mut self) {
@@ -629,7 +636,7 @@ impl App {
             self.refused(Cap::FOCUS);
             return;
         }
-        let Some(token) = self.reserve_creation() else {
+        let Some(token) = self.reserve_destination() else {
             return;
         };
         self.servers[self.active].restore = Some(Restore {
@@ -835,10 +842,9 @@ impl App {
                     self.notice(&format!("Restore failed · input not sent · {text}"));
                     return;
                 }
-                self.closing
-                    .retain(|id| id.backend != self.servers[i].host.id);
                 self.notice(&text);
             }
+            Event::Closed(token, result) => self.close_reply(i, token, result),
             Event::Created(token, result) => self.created(i, token, result),
             Event::Stale(id, reason) => self.stale(i, id, reason),
             Event::PasteBoundary(id, open) => {
@@ -959,7 +965,10 @@ impl App {
                 let follow_restore = restored.as_ref().is_some_and(|r| {
                     departed.as_ref() == Some(&r.old) && self.route.follow == Some(r.token)
                 });
-                let requested = follow_restore
+                // A pending destination already owns subsequent input.
+                // Losing the old pane must not split that queued run.
+                let requested = self.route.follow.is_some()
+                    || self.closing_target(i, departed.as_ref())
                     || departed
                         .as_ref()
                         .is_some_and(|id| self.closing.contains(id));
@@ -1129,7 +1138,6 @@ impl App {
                     && matches!(self.overlay, Overlay::None)
                 {
                     self.quit = true;
-                    return;
                 }
                 let lost = i == self.active
                     && self.focus.as_ref().is_none_or(|id| {
@@ -1168,10 +1176,11 @@ impl App {
                     let (index, target) = fallback.unwrap_or((i, local));
                     self.set_selection(index, target, false);
                 }
+                self.close_tree(i, &previous, departed.as_ref());
                 if let Some(restore) = restored {
                     let new = restore.new.unwrap();
                     if !follow_restore && self.route.follow == Some(restore.token) {
-                        self.leave_creation();
+                        self.leave_destination();
                     }
                     self.created(i, restore.token, Ok(new));
                 }
@@ -1497,7 +1506,21 @@ impl App {
             .clamp(50, 950) as u16;
         self.request(Cap::DIVIDER, Request::Divider(d.id.clone(), ratio));
     }
-    fn command(&mut self, mut key: KeyEvent) {
+    fn command(&mut self, key: KeyEvent) {
+        self.run_command(key);
+        if matches!(key.code, K::Char('x' | 'X' | '&' | 'T'))
+            && matches!(self.overlay, Overlay::None)
+            && !key.modifiers.contains(Mod::CONTROL)
+        {
+            let reason = self
+                .message
+                .take()
+                .map(|(text, _)| text)
+                .unwrap_or_else(|| "No close target".into());
+            self.overlay = Overlay::Refused(reason);
+        }
+    }
+    fn run_command(&mut self, mut key: KeyEvent) {
         if key.code == K::Tab && key.modifiers.contains(Mod::SHIFT) {
             key.code = K::BackTab;
         }
@@ -1560,7 +1583,7 @@ impl App {
         }
         if self.focus.as_ref().is_some_and(|id| id.restore) {
             if Self::navigation(key.code) {
-                self.leave_creation();
+                self.leave_destination();
             } else if matches!(
                 key.code,
                 K::Char(
@@ -1574,8 +1597,8 @@ impl App {
         if self.pending_command(key.code) {
             return;
         }
-        if matches!(key.code, K::Char('w' | 's' | 'f' | 'R')) {
-            self.leave_creation();
+        if key.code == K::Char('R') {
+            self.leave_destination();
         }
         let focus = self.focus.clone().filter(|_| self.current().is_some());
         match key.code {
@@ -1600,6 +1623,7 @@ impl App {
             }
             K::Char('b') => self.hide_sidebar = !self.hide_sidebar,
             k if Self::navigation(k) => {
+                self.route.discard_line = false;
                 self.focus_guard = None;
                 if let Some(id) = focus
                     && let Some(target) = self.navigate(self.active, &id, k)
@@ -1737,7 +1761,7 @@ impl App {
                 if prompt.desktop
                     != Confirmation::desktop_count(&prompt.target, &self.servers[self.active])
                 {
-                    self.notice("Desktop content changed, review and try again");
+                    self.reject_run("Desktop content changed, review and try again");
                     return;
                 }
                 let Confirmation {
@@ -1751,12 +1775,20 @@ impl App {
                     Target::Tab(_) => Cap::CLOSE_TAB,
                     Target::Session(_) => Cap::CLOSE_SESSION,
                 };
-                if self.supports(cap) {
-                    self.closing.extend(expected.iter().cloned());
+                if !self.supports(cap) {
+                    self.reject_run("Close no longer available");
+                    return;
                 }
+                let Some(token) =
+                    self.begin_close(&target, prompt.closing_session.as_ref(), &expected)
+                else {
+                    self.reject_run("Close unavailable");
+                    return;
+                };
                 self.request(
                     cap,
                     Request::Close {
+                        token,
                         closing_session: prompt.closing_session,
                         target,
                         expected,
@@ -1935,7 +1967,7 @@ impl App {
     fn release_held(&mut self) {
         self.release_pointer();
         if let Some(token) = self.route.follow {
-            self.release_queued(&Destination::Creating(token));
+            self.release_queued(&Destination::Pending(token));
         }
         if let Some(id) = self.focus.clone() {
             self.release_keys(&id, false);
@@ -1987,7 +2019,7 @@ impl App {
         }
         if matches!(event.kind, M::Down(_)) {
             self.choose_initial(true);
-            self.leave_creation();
+            self.leave_destination();
             self.initial_selection = false;
         }
         if let M::Drag(button) | M::Up(button) | M::Down(button) = event.kind
@@ -2425,6 +2457,7 @@ impl App {
             }
         }
         if matches!(self.overlay, Overlay::Copy(_))
+            && self.search.field.is_none()
             && (self.pending || is_prefix(shortcut, self.prefix))
         {
             self.overlay = Overlay::None;
@@ -2444,6 +2477,14 @@ impl App {
             }
             match self.overlay {
                 Overlay::Update => self.update_key(shortcut),
+                Overlay::Refused(_) => {
+                    self.overlay = Overlay::None;
+                    if is_prefix(shortcut, self.prefix) {
+                        self.pending = true;
+                    } else if !matches!(shortcut.code, K::Esc | K::Enter | K::Char('n')) {
+                        self.reject_run("Close refused");
+                    }
+                }
                 Overlay::Cancelled(_) => {
                     self.discard_after_move(&key);
                     match shortcut.code {
@@ -2497,10 +2538,12 @@ impl App {
                 return;
             }
             if self.route.discard_line {
-                if shortcut.code == K::Enter {
+                if matches!(shortcut.code, K::Enter | K::Esc) {
                     self.route.discard_line = false;
+                    self.message = None;
+                } else if self.message.is_none() {
+                    self.notice("Input ignored · retype the command after Return");
                 }
-                self.notice("Input ignored · retype the command after Return");
                 return;
             }
             if self.focus.as_ref().is_some_and(|id| id.restore) && self.route.follow.is_none() {

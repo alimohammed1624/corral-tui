@@ -113,12 +113,12 @@ struct Image {
     bytes: Vec<u8>,
 }
 #[derive(Debug, Clone)]
-struct Placement {
+pub(crate) struct Placement {
     image: u32,
     local: u32,
     outer: u32,
-    x: i32,
-    y: i32,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
     cols: u16,
     rows: u16,
     source: [u32; 4],
@@ -142,8 +142,26 @@ pub struct Draw {
     pub offset: [u16; 2],
     natural: bool,
     virtual_image: bool,
+    covered: bool,
 }
 impl Draw {
+    // Virtual images follow their glyphs, which the overlay itself replaces.
+    // Keep covered uploads resident so uncovering only needs a place command.
+    pub(crate) fn cover(draws: &mut [Self], rect: Rect) {
+        for draw in draws {
+            draw.covered |= !draw.virtual_image && draw.area.intersects(rect);
+        }
+    }
+
+    fn unchanged(&self, other: &Self) -> bool {
+        self.placement == other.placement
+            && self.image_id() == other.image_id()
+            && self.covered == other.covered
+            && self.area == other.area
+            && self.source == other.source
+            && self.offset == other.offset
+    }
+
     pub fn image_id(&self) -> u32 {
         self.image.outer
     }
@@ -544,6 +562,18 @@ impl Graphics {
             !p.visible.is_empty()
         });
     }
+    /// Primary pins in source cell order, independent of their paint order.
+    /// Placeholder cells already move with the text grid.
+    pub(crate) fn primary_pins(&mut self) -> Vec<&mut Placement> {
+        let mut pins: Vec<_> = self
+            .placements
+            .iter_mut()
+            .filter(|p| !p.alt && !p.virtual_image)
+            .collect();
+        pins.sort_unstable_by_key(|p| (p.y, p.x));
+        pins
+    }
+
     pub(crate) fn clamp_columns(&mut self, cols: u16) {
         for pin in self.placements.iter_mut().filter(|p| !p.virtual_image) {
             pin.x = pin.x.min(i32::from(cols) - 1);
@@ -591,6 +621,7 @@ impl Graphics {
                         area: Rect::new(0, 0, p.cols, p.rows),
                         source: p.source,
                         virtual_image: true,
+                        covered: false,
                     });
                 }
                 let x = p.x - i32::from(origin.0);
@@ -648,6 +679,7 @@ impl Graphics {
                     ],
                     natural: p.natural,
                     virtual_image: false,
+                    covered: false,
                 })
             })
             .collect()
@@ -680,13 +712,7 @@ pub struct Painter {
 impl Painter {
     pub fn update(&mut self, out: &mut impl Write, draws: Vec<Draw>) -> std::io::Result<()> {
         if self.last.len() == draws.len()
-            && self.last.iter().zip(&draws).all(|(a, b)| {
-                a.placement == b.placement
-                    && a.area == b.area
-                    && a.source == b.source
-                    && a.offset == b.offset
-                    && a.image_id() == b.image_id()
-            })
+            && self.last.iter().zip(&draws).all(|(a, b)| a.unchanged(b))
         {
             return Ok(());
         }
@@ -699,10 +725,18 @@ impl Painter {
         for id in uploaded.difference(&wanted) {
             write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
         }
-        let active: HashSet<_> = draws.iter().map(|d| (d.image_id(), d.placement)).collect();
-        for previous in &self.last {
+        let mut active: HashMap<_, _> = draws
+            .iter()
+            .filter(|d| !d.covered)
+            .map(|d| ((d.image_id(), d.placement), d))
+            .collect();
+        for previous in self.last.iter().filter(|d| !d.covered) {
             let (id, p) = (previous.image_id(), previous.placement);
-            if wanted.contains(&id) && !active.contains(&(id, p)) {
+            if let Some(draw) = active.get(&(id, p)) {
+                if previous.unchanged(draw) {
+                    active.remove(&(id, p));
+                }
+            } else if wanted.contains(&id) {
                 write!(out, "\x1b_Ga=d,d=i,i={id},p={p},q=2\x1b\\")?;
             }
         }
@@ -729,6 +763,9 @@ impl Painter {
                     )?;
                 }
             }
+            if !active.contains_key(&(img.outer, draw.placement)) {
+                continue;
+            }
             let a = draw.area;
             let [x, y, w, h] = draw.source;
             let [dx, dy] = draw.offset;
@@ -753,5 +790,44 @@ impl Painter {
         self.last = draws;
         out.flush()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_overlays_only_change_intersecting_placements_and_reuse_uploads() {
+        let mut g = Graphics::default();
+        let size = Size::new(32, 6);
+        g.command(b"a=t,i=1,s=1,v=1,f=24;AAAA", (0, 0), size, false);
+        for x in [0, 10, 20] {
+            g.command(b"a=p,i=1,c=4,r=3;", (x, 1), size, false);
+        }
+        let draws = g.visible(Rect::new(0, 0, 32, 6), 0, false);
+        let mut painter = Painter::default();
+        let mut render = |overlays: &[Rect]| {
+            let mut frame = draws.clone();
+            for &area in overlays {
+                Draw::cover(&mut frame, area);
+            }
+            let mut out = Vec::new();
+            painter.update(&mut out, frame).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(render(&[]).matches("a=t,").count(), 1);
+        let first = Rect::new(3, 3, 7, 1); // touches, but does not cover, the middle image
+        let last = Rect::new(20, 1, 1, 1);
+        let hidden = render(&[first, last]);
+        assert_eq!(hidden.matches("a=d,d=i,").count(), 2);
+        assert!(!hidden.contains("a=p,"));
+        assert!(render(&[last, first]).is_empty());
+        let restored = render(&[]);
+        assert_eq!(restored.matches("a=p,").count(), 2);
+        assert!(!restored.contains("a=t,"));
+        for batch in [hidden, restored] {
+            assert!(!batch.contains(&format!(",p={},", draws[1].placement)));
+        }
     }
 }

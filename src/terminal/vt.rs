@@ -294,6 +294,46 @@ mod tests {
     }
 
     #[test]
+    fn image_pins_follow_glyphs_wide_wraps_and_unused_rows() {
+        let mut live = page("abcde界fghij");
+        live.quirks.clamp_image_columns = true;
+        // Deliberately place out of order, and twice on the same glyph.
+        for (id, y, x) in [(1, 5, 3), (2, 1, 10), (3, 1, 6), (4, 1, 10)] {
+            send(
+                &mut live,
+                &format!("\x1b[{y};{x}H\x1b_Ga=T,i={id},c=1,r=1,s=1,v=1,f=24,C=1;AAAA\x1b\\"),
+            );
+        }
+        send(&mut live, "\x1b[2;1H");
+        let mut copy = live.freeze();
+        let pins = |s: &Screen| {
+            s.graphics
+                .visible(ratatui::layout::Rect::new(0, 0, 12, 8), 0, false)
+                .into_iter()
+                .map(|d| (d.area.x, d.area.y))
+                .collect::<Vec<_>>()
+        };
+        let original = pins(&live);
+        for s in [&mut live, &mut copy] {
+            s.resize(Size::new(6, 8));
+            assert_eq!(pins(s), [(2, 6), (4, 1), (0, 1), (4, 1)]);
+            s.resize(Size::new(12, 6));
+            assert_eq!(pins(s), original);
+        }
+    }
+
+    #[test]
+    fn rex_pin_in_padding_tracks_the_start_of_its_source_row() {
+        let mut screen = page(
+            "0123456789abcdef\x1b[2;8H\x1b_Ga=T,i=1,c=1,r=1,s=1,v=1,f=24,C=1;AAAA\x1b\\\x1b[3;1H",
+        );
+        screen.quirks.clamp_image_columns = true;
+        screen.resize(Size::new(7, 6));
+        let pins = screen.graphics.primary_pins();
+        assert_eq!((pins[0].x, pins[0].y), (6, 1));
+    }
+
+    #[test]
     fn pending_wrap_obeys_the_operation() {
         for op in ["K", "J", "X", "P", "3P", "@", "?K"] {
             let s = page(&format!("abcdefghijkl\x1b[{op}Z"));

@@ -1,4 +1,4 @@
-//! Bind commands and pane input to a concrete pane or to a creation token.
+//! Bind commands and pane input to a concrete pane or a pending destination.
 //! Resolve dependent actions in order after the destination has attached.
 //! Never reinterpret queued keystrokes as commands in a different UI.
 use super::*;
@@ -10,7 +10,7 @@ const MAX_DESTINATIONS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Destination {
-    Creating(u64),
+    Pending(u64),
     Pane(Id),
 }
 
@@ -28,13 +28,28 @@ pub(super) enum Stroke {
 struct Queue {
     bytes: usize,
     overflow: bool,
-    strokes: Vec<Stroke>,
+    // Commands after a creation/close depend on its first paint. Ordinary
+    // switches to existing tabs still have independent input queues.
+    first_paint: bool,
+    strokes: Vec<(u64, Stroke)>,
+}
+
+// The RPC and the tree travel independently. Keep the first successor
+// even if another tree (or explicit user navigation) races the reply.
+struct PendingClose {
+    origin: Id,
+    target: Target,
+    recent: Vec<Id>,
+    acknowledged: bool,
+    successor: Option<Option<Id>>,
 }
 
 #[derive(Default)]
 pub(super) struct Routing {
     serial: u64,
-    creations: HashMap<u64, usize>,
+    sequence: u64,
+    destinations: HashMap<u64, usize>,
+    closes: HashMap<u64, PendingClose>,
     pub(super) follow: Option<u64>,
     startup: Option<u64>,
     pub(super) discard_line: bool,
@@ -60,7 +75,7 @@ impl Queue {
         self.strokes
             .iter()
             .rev()
-            .find_map(|stroke| match stroke {
+            .find_map(|(_, stroke)| match stroke {
                 Stroke::Key(key) if key.kind != KeyEventKind::Release => {
                     Some(key.ui(false).code != K::Enter)
                 }
@@ -93,16 +108,26 @@ impl Routing {
         let Some(queue) = self.held.remove(dst) else {
             return collecting;
         };
-        for stroke in queue.strokes {
+        for (_, stroke) in queue.strokes {
             if let Stroke::Then(token, _) = stroke {
-                self.creations.remove(&token);
-                self.discard(&Destination::Creating(token));
+                self.destinations.remove(&token);
+                self.discard(&Destination::Pending(token));
                 if self.follow == Some(token) {
                     self.follow = None;
                 }
             }
         }
         true
+    }
+    fn discard_pane(&mut self, id: &Id, focused: bool) -> bool {
+        let dest = Destination::Pane(id.clone());
+        if focused
+            && self.follow.is_none()
+            && self.held.get(&dest).is_some_and(Queue::incomplete_line)
+        {
+            self.discard_line = true;
+        }
+        self.discard(&dest)
     }
     pub(super) fn removed(&mut self, id: &Id) -> bool {
         self.keys.remove(id);
@@ -165,6 +190,7 @@ impl App {
     pub(super) fn resolve_paste(&mut self, close: bool) {
         let id = self.focus.clone().unwrap();
         self.route.uncertain.remove(&id);
+        self.route.discard_line = false;
         if close {
             self.route.repair.insert(id);
         } else {
@@ -180,7 +206,7 @@ impl App {
     }
     pub fn waiting_for_delivery(&self, i: usize) -> bool {
         let server = &self.servers[i];
-        self.route.creations.values().any(|&host| host == i)
+        self.route.destinations.values().any(|&host| host == i)
             || self.route.outstanding().any(|id| {
                 id.backend == server.host.id
                     && server.loaded
@@ -218,12 +244,17 @@ impl App {
             if owner != dest {
                 continue;
             }
-            if let Some(mut key) = queue.strokes.iter().rev().find_map(|stroke| match stroke {
-                Stroke::Key(k) if k.number == number && k.kind == KeyEventKind::Press => {
-                    Some(k.clone())
-                }
-                _ => None,
-            }) {
+            if let Some(mut key) = queue
+                .strokes
+                .iter()
+                .rev()
+                .find_map(|(_, stroke)| match stroke {
+                    Stroke::Key(k) if k.number == number && k.kind == KeyEventKind::Press => {
+                        Some(k.clone())
+                    }
+                    _ => None,
+                })
+            {
                 key.kind = KeyEventKind::Release;
                 releases.push(key);
             }
@@ -250,21 +281,131 @@ impl App {
             self.outbox.push((self.active, req));
         }
     }
-    pub(super) fn reserve_creation(&mut self) -> Option<u64> {
-        if self.route.creations.len() >= MAX_DESTINATIONS {
-            self.notice("Too many pending creations");
+    pub(super) fn reject_run(&mut self, reason: &str) {
+        self.route.discard_line = true;
+        self.notice(&format!("{reason} · input not sent · Return to resume"));
+    }
+    pub(super) fn begin_close(
+        &mut self,
+        target: &Target,
+        session: Option<&Id>,
+        expected: &HashSet<Id>,
+    ) -> Option<u64> {
+        let origin = self.focus.clone()?;
+        let token = self.reserve_destination()?;
+        self.closing.extend(expected.iter().cloned());
+        self.route.closes.insert(
+            token,
+            PendingClose {
+                origin,
+                target: session
+                    .cloned()
+                    .map(Target::Session)
+                    .unwrap_or_else(|| target.clone()),
+                recent: self.position.recent.clone(),
+                acknowledged: false,
+                successor: None,
+            },
+        );
+        Some(token)
+    }
+    pub(super) fn following_close(&self) -> bool {
+        self.route
+            .follow
+            .is_some_and(|token| self.route.closes.contains_key(&token))
+    }
+    pub(super) fn closing_target(&self, i: usize, id: Option<&Id>) -> bool {
+        self.route.closes.iter().any(|(token, close)| {
+            self.route.destinations.get(token) == Some(&i)
+                && close.successor.is_none()
+                && (Some(&close.origin) == id
+                    || matches!(&close.target,Target::Session(s) if Some(s) == id))
+        })
+    }
+    pub(super) fn close_reply(&mut self, i: usize, token: u64, result: Result<(), String>) {
+        if self.route.destinations.get(&token) != Some(&i) {
+            return;
+        }
+        let Some(close) = self.route.closes.get_mut(&token) else {
+            return;
+        };
+        if let Err(reason) = result {
+            self.finish_close(i, token, Err(reason));
+        } else {
+            close.acknowledged = true;
+            if let Some(next) = close.successor.take() {
+                self.finish_close(i, token, Ok(next));
+            }
+        }
+    }
+    pub(super) fn close_tree(&mut self, i: usize, previous: &[Session], departed: Option<&Id>) {
+        let server = &self.servers[i];
+        let mut ready = Vec::new();
+        for (&token, close) in &mut self.route.closes {
+            if self.route.destinations.get(&token) != Some(&i)
+                || close.successor.is_some()
+                || close.target.terminals(&server.sessions).is_some()
+            {
+                continue;
+            }
+            let next = if departed == Some(&close.origin)
+                || matches!(&close.target,Target::Session(s) if Some(s) == departed)
+            {
+                self.focus.clone()
+            } else {
+                server.fallback(previous, Some(&close.origin), &close.recent)
+            };
+            if close.acknowledged {
+                ready.push((token, Ok(next)));
+            } else {
+                close.successor = Some(next);
+            }
+        }
+        for (token, result) in ready {
+            self.finish_close(i, token, result);
+        }
+    }
+    fn finish_close(&mut self, i: usize, token: u64, result: Result<Option<Id>, String>) {
+        let close = self.route.closes.remove(&token).unwrap();
+        if let Some(ids) = close.target.terminals(&self.servers[i].sessions) {
+            self.closing.retain(|id| !ids.contains(id));
+        }
+        if matches!(result, Ok(None)) && !self.route.held.contains_key(&Destination::Pending(token))
+        {
+            self.route.destinations.remove(&token);
+            if self.route.follow == Some(token) {
+                self.route.follow = None;
+            }
+            return;
+        }
+        let result = result.and_then(|id| id.ok_or_else(|| "No remaining pane".to_owned()));
+        let dest = result
+            .as_ref()
+            .ok()
+            .and_then(|id| self.servers.iter().position(|s| s.host.id == id.backend))
+            .unwrap_or(i);
+        self.route.destinations.insert(token, dest);
+        self.resolve_destination(dest, token, result, true);
+        if dest != i {
+            self.resolve_input(dest);
+        }
+    }
+    pub(super) fn reserve_destination(&mut self) -> Option<u64> {
+        if self.route.destinations.len() >= MAX_DESTINATIONS {
+            self.notice("Too many pending destinations");
             return None;
         }
         self.focus_guard = None;
+        self.route.discard_line = false;
         self.route.serial += 1;
         let token = self.route.serial;
-        self.route.creations.insert(token, self.active);
+        self.route.destinations.insert(token, self.active);
         self.route.follow = Some(token);
         Some(token)
     }
     pub(super) fn pending_command(&mut self, key: K) -> bool {
         let destination = if let Some(token) = self.route.follow {
-            Destination::Creating(token)
+            Destination::Pending(token)
         } else if let Some(id) = &self.focus
             && self.route.held.contains_key(&Destination::Pane(id.clone()))
         {
@@ -274,9 +415,15 @@ impl App {
         };
         match key {
             key if matches!(key, K::Char('C' | 'c' | '%' | '"' | '|' | '-'))
-                || self.route.follow.is_some() && Self::navigation(key) =>
+                || Self::navigation(key)
+                    && (self.route.follow.is_some()
+                        || self
+                            .route
+                            .held
+                            .get(&destination)
+                            .is_some_and(|q| q.first_paint)) =>
             {
-                if let Some(child) = self.reserve_creation() {
+                if let Some(child) = self.reserve_destination() {
                     self.route_input(destination, Stroke::Then(child, key));
                 }
             }
@@ -309,7 +456,7 @@ impl App {
             return;
         };
         match stroke {
-            Stroke::Then(token, key) if self.route.creations.contains_key(&token) => {
+            Stroke::Then(token, key) if self.route.destinations.contains_key(&token) => {
                 if Self::navigation(key) {
                     let next = self.navigate(i, id, key).unwrap_or_else(|| id.clone());
                     self.created(i, token, Ok(next));
@@ -364,7 +511,7 @@ impl App {
             self.refused(cap);
             return;
         }
-        let Some(token) = self.reserve_creation() else {
+        let Some(token) = self.reserve_destination() else {
             return;
         };
         if cap == Cap::SPLIT
@@ -376,15 +523,24 @@ impl App {
             .push((self.active, Request::Create(token, creation)));
     }
     pub(super) fn created(&mut self, i: usize, token: u64, result: Result<Id, String>) {
-        if self.route.creations.get(&token) != Some(&i) {
+        self.resolve_destination(i, token, result, false);
+    }
+    fn resolve_destination(
+        &mut self,
+        i: usize,
+        token: u64,
+        result: Result<Id, String>,
+        close: bool,
+    ) {
+        if self.route.destinations.get(&token) != Some(&i) {
             return;
         }
-        self.route.creations.remove(&token);
+        self.route.destinations.remove(&token);
         let select = self.route.follow == Some(token);
         if select {
             self.route.follow = None;
         }
-        let source = Destination::Creating(token);
+        let source = Destination::Pending(token);
         let server = &self.servers[i];
         let result = result.and_then(|id| {
             if id.backend == server.host.id
@@ -403,6 +559,12 @@ impl App {
             Ok(id) => id,
             Err(reason) => {
                 self.delivery_failed |= self.sending;
+                let following = self.route.follow;
+                let partial = self
+                    .route
+                    .held
+                    .get(&source)
+                    .is_none_or(Queue::incomplete_line);
                 self.route.discard(&source);
                 if self.route.follow.is_none()
                     && matches!(
@@ -410,10 +572,15 @@ impl App {
                         Overlay::PendingRename(..) | Overlay::Waiting(..)
                     )
                 {
-                    self.overlay = Overlay::None;
+                    self.cancel_overlay("Destination unavailable");
                 }
                 self.forwarded.retain(|_, owner| *owner != source);
-                self.notice(&format!("Creation failed · input not sent · {reason}"));
+                let operation = if close { "Close" } else { "Creation" };
+                let message = format!("{operation} failed · input not sent · {reason}");
+                if select && (partial || close) || following != self.route.follow {
+                    self.route.discard_line = true;
+                }
+                self.notice(&message);
                 return;
             }
         };
@@ -424,15 +591,26 @@ impl App {
         // A detach immediately following a creation must still wait for
         // the new incarnation's first attachment, even without a keystroke.
         if !id.exited && server.locate(&id).is_some() && !self.ready.contains(&id) {
-            self.route.held.entry(source.clone()).or_default();
+            self.route
+                .held
+                .entry(source.clone())
+                .or_default()
+                .first_paint = true;
         }
         if let Some(next) = self.route.held.remove(&source) {
             let queue = self.route.held.entry(target).or_default();
+            queue.first_paint |= next.first_paint;
             queue.bytes += next.bytes;
             queue.overflow |= next.overflow
                 || queue.bytes > INPUT_BYTES
                 || queue.strokes.len() + next.strokes.len() > INPUT_REQUESTS;
+            // Switch can select the eventual successor before the close
+            // reply. Merge its newer input in original keystroke order.
+            let merge = !queue.strokes.is_empty();
             queue.strokes.extend(next.strokes);
+            if merge {
+                queue.strokes.sort_unstable_by_key(|(seq, _)| *seq);
+            }
         }
         // Intermediate panes have a logical focus even when no frame
         // is displayed between two queued navigation commands.
@@ -475,29 +653,34 @@ impl App {
         let mut interrupted = false;
         let tokens: Vec<_> = self
             .route
-            .creations
+            .destinations
             .iter()
             .filter_map(|(&token, &server)| (server == i).then_some(token))
             .collect();
         for token in tokens {
-            if self.route.startup == Some(token) {
+            let startup = self.route.startup == Some(token);
+            if startup {
                 self.route.startup = None;
-                self.route.discard_line = self
-                    .route
-                    .held
-                    .get(&Destination::Creating(token))
-                    .is_some_and(Queue::incomplete_line);
             }
-            self.route.creations.remove(&token);
+            let closing = self.route.closes.remove(&token).is_some();
+            self.route.destinations.remove(&token);
             if self.route.follow == Some(token) {
+                self.route.discard_line |= closing
+                    || self
+                        .route
+                        .held
+                        .get(&Destination::Pending(token))
+                        .map_or(!startup, Queue::incomplete_line);
                 self.route.follow = None;
             }
-            lost |= self.route.discard(&Destination::Creating(token));
+            lost |= self.route.discard(&Destination::Pending(token));
         }
         for p in self.servers[i].panes() {
             interrupted |= self.route.interrupt(&p.id);
             self.route.stale.remove(&p.id);
-            lost |= self.route.discard(&Destination::Pane(p.id.clone()));
+            lost |= self
+                .route
+                .discard_pane(&p.id, self.focus.as_ref() == Some(&p.id));
         }
         self.delivery_failed |= self.sending && (interrupted || lost);
         if interrupted {
@@ -517,7 +700,9 @@ impl App {
                 self.forwarded.clear();
             }
             let interrupted = self.route.interrupt(&id);
-            let lost = self.route.discard(&Destination::Pane(id));
+            let lost = self
+                .route
+                .discard_pane(&id, self.focus.as_ref() == Some(&id));
             self.delivery_failed |= self.sending && (interrupted || lost);
             if interrupted {
                 self.notice("Stale pane · paste may be incomplete");
@@ -543,7 +728,7 @@ impl App {
                 self.route.discard_line = self
                     .route
                     .held
-                    .get(&Destination::Creating(token))
+                    .get(&Destination::Pending(token))
                     .is_some_and(Queue::incomplete_line);
             }
             if self.route.follow == Some(token) {
@@ -554,7 +739,7 @@ impl App {
     }
     pub(super) fn destination(&mut self) -> Option<Destination> {
         if let Some(token) = self.route.follow {
-            return Some(Destination::Creating(token));
+            return Some(Destination::Pending(token));
         }
         if let Some(id) = &self.focus {
             return Some(Destination::Pane(id.clone()));
@@ -566,10 +751,10 @@ impl App {
                 self.servers[0].connection,
                 Connection::Connecting | Connection::Connected
             )
-            && let Some(token) = self.reserve_creation()
+            && let Some(token) = self.reserve_destination()
         {
             self.route.startup = Some(token);
-            return Some(Destination::Creating(token));
+            return Some(Destination::Pending(token));
         }
         if self.initial_selection {
             self.route.discard_line = true;
@@ -600,7 +785,17 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| "Input unavailable".into()));
         }
-        Ok(!self.route.blocked.contains(id)
+        // A pending close can resolve to this pane. Do not let direct
+        // typing overtake earlier input until we know its destination.
+        let preceding = self.route.closes.iter().any(|(token, close)| {
+            let possible = match &close.successor {
+                None => self.route.destinations.get(token) == Some(&i),
+                Some(next) => next.as_ref() == Some(id),
+            };
+            possible && self.route.held.contains_key(&Destination::Pending(*token))
+        });
+        Ok(!preceding
+            && !self.route.blocked.contains(id)
             && self.ready.contains(id)
             && !self.hidden.contains(id)
             && !self.route.repair.contains(id))
@@ -622,12 +817,21 @@ impl App {
                         self.created(i, token, Err(reason));
                         return;
                     }
+                    if self.focus_guard.is_none()
+                        && self.focus.as_ref() == Some(id)
+                        && self.route.follow.is_none()
+                        && (matches!(stroke, Stroke::Start)
+                            || matches!(&stroke,Stroke::Key(k)
+                        if k.kind!=KeyEventKind::Release && !k.modifier_only() && k.ui(false).code!=K::Enter))
+                    {
+                        self.route.discard_line = true;
+                    }
                     self.notice(&reason);
                     return;
                 }
             }
         }
-        let cost = std::mem::size_of::<Stroke>()
+        let cost = std::mem::size_of::<(u64, Stroke)>()
             + match &stroke {
                 Stroke::Text(s) | Stroke::Rename(_, s) => s.len(),
                 Stroke::Key(k) => k.text.len(),
@@ -667,7 +871,8 @@ impl App {
         }
         let queue = self.route.held.entry(dest).or_default();
         queue.bytes += cost;
-        queue.strokes.push(stroke);
+        self.route.sequence += 1;
+        queue.strokes.push((self.route.sequence, stroke));
     }
 
     pub(super) fn resolve_input(&mut self, i: usize) {
@@ -731,14 +936,15 @@ impl App {
                         self.notice("Input queue full · queued input not sent");
                         continue;
                     }
-                    for stroke in queue.strokes {
+                    for (_, stroke) in queue.strokes {
                         self.deliver(i, &id, stroke);
                     }
                 }
                 Ok(false) => (),
                 Err(reason) => {
                     self.delivery_failed |= self.sending;
-                    self.route.discard(&dest);
+                    self.route
+                        .discard_pane(&id, self.focus.as_ref() == Some(&id));
                     self.notice(&format!("Input not sent · {reason}"));
                 }
             }
@@ -769,9 +975,9 @@ impl App {
                 *field = Editor::select(name, limit);
             }
         }
-        if let Overlay::Waiting(_, Destination::Creating(token))
-        | Overlay::PendingRename(_, Destination::Creating(token), _) = &self.overlay
-            && !self.route.creations.contains_key(token)
+        if let Overlay::Waiting(_, Destination::Pending(token))
+        | Overlay::PendingRename(_, Destination::Pending(token), _) = &self.overlay
+            && !self.route.destinations.contains_key(token)
         {
             self.cancel_overlay("Creation failed");
         }

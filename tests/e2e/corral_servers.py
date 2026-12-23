@@ -1651,6 +1651,10 @@ with open(sys.argv[1], "ab", buffering=0) as f:
                     assert connected.wait(5)
                     until(lambda: "stale" not in t.screen(), "Rex data stream restored")
                     t.wait_for("STREAM-READY")
+                    # BAD was discarded while stale. Recovery must not
+                    # execute the remainder of that line, including Return.
+                    t.type("TAIL")
+                    t.key("Return")
                     t.type("Z")
                     expected += b"Z"
                     until(lambda: raw.read_bytes() == expected, "exact repair before input")

@@ -28,6 +28,11 @@ Only a confirmed program exit also lets you resume after 250 ms of quiet.
 
 ## Layout and closing
 
+After you confirm a close, Corral queues typing and pastes until the server
+confirms the change and the next pane is ready. If the close fails, Corral
+discards the queued input and shows a notice. If Corral cannot offer a
+close, a box explains why and takes the next key.
+
 A herdr-core space is a session. Corral shares the desktop layout and keeps
 its own focus. A Rex window is a tab and a terminal block is a pane. New
 tabs and splits inherit the current pane's directory when the server
@@ -125,8 +130,10 @@ it assumes the window is focused. Unnamed herdr-core agents share seen
 turns through `herdr.seen`. Named herdr-core agents and Rex agents use
 connection-local state, so a reconnect can show a completion again.
 
-A lost stream freezes the pane and blocks input. Rex tries to resume the
-stream. Use **Ctrl-b R** to reconnect manually. On a busy machine Rex can
+A lost stream freezes the pane and blocks input. If you typed while it
+was blocked, press **Return** or **Esc** before retyping the command.
+Corral consumes that key to keep a partial command out of the shell.
+Rex tries to resume the stream. Use **Ctrl-b R** to reconnect manually. On a busy machine Rex can
 close a pane before delivering the last output of a program that prints a
 lot and exits immediately.
 

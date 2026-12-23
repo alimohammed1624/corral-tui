@@ -835,6 +835,68 @@ def long_session(s, tag):
         until(lambda: not hc_doc(s)["spaces"], "closed long session")
 
 
+def post_close(tag, ms):
+    """Type through the RPC. The replacement must get every byte, in order."""
+    with private() as s, latency(s, ms) as sockets:
+        seed(s)
+        if tag == "H":
+            protected = dict(type="block", id="hid", content=dict(terminal="t3"))
+            update(s, lambda d: d["spaces"][0]["tabs"][0]["root"]["children"].append(
+                dict(type="carousel", id="zz", children=[protected])))
+        opts = ("--backend", backend(tag), "--socket", f"{backend(tag)}={sockets[tag]}")
+        with launch(s, *opts) as t:
+            t.wait_for("HISTORYEND", timeout=20)
+            received = sink(s, t)
+            expected = b""
+            for delay in (5, 60, 120):
+                def type_keys(text):
+                    t._x("type", "--delay", delay, "--", text)
+
+                raw(t, "\x02[/tt")
+                t.wait_for("tt▏")
+                t.key("ctrl+b")
+                type_keys("arge")
+                t.wait_for("targe▏t")
+                t.key("enter", "esc")
+                for create, close in (("%", "x"), ("c", "&"), ("C", "X")):
+                    raw(t, f"\x02{create}echo TEMP-$((71+2))\r")
+                    t.wait_for("│TEMP-73", timeout=20)
+                    raw(t, "\x02" + close)
+                    t.wait_for("Close ")
+                    if create == "%":
+                        type_keys("yecho rm-danger one two")
+                        t.key("enter")
+                        expected += b"echo rm-danger one two\r"
+                    else:
+                        raw(t, "yfirst\x1b[200~second\x1b[201~third\r")
+                        expected += b"firstsecondthird\r"
+                    t.wait_for("SINK-READY", timeout=20)
+                    until(lambda: received.read_bytes().endswith(b"\r")
+                          and len(received.read_bytes()) >= len(expected), "whole line after close", 15)
+                    assert received.read_bytes() == expected, (tag, ms, delay, create, received.read_bytes())
+                print(tag, ms, "ms RTT", delay, "ms keys, search and close passed", flush=True)
+            if tag == "H":
+                switch(t, "Unplaced")
+                t.wait_for("Unplaced /")
+                for delay in (5, 60, 120):
+                    raw(t, "\x02x")
+                    t.wait_for("Cannot close")
+                    type_keys("yrefused")
+                    t.key("enter")
+                    t.wait_for("Unplaced /")
+                paste(t, "echo SAFE-$((42+1))")
+                t.wait_for("│SAFE-43")
+                assert "refused" not in s.hc("terminal.read", terminal="t3")["text"]
+            else:
+                t.resize(14, 7)
+                until(lambda: fixtures.server_grid(s, tag) == (12, 3), "small grid")
+                t.resize(11, 4)
+                t.wait_for("Too small")
+                t.resize(126, 32)
+                until(lambda: fixtures.server_grid(s, tag) == (100, 28), "recovered before typing")
+            t.screenshot(OUT / f"{tag}-close-{ms}.png")
+
+
 def remote_removal(tag, ms):
     """Keep typing through a peer's edit. Observe every byte at the fallback."""
     with private() as s, latency(s, ms) as sockets:
@@ -1081,6 +1143,7 @@ if __name__ == "__main__":
             for ms in (0, 50, 200)
             for tag in "HR"
         )
+        futures.extend(pool.submit(post_close, tag, ms) for tag in "HR" for ms in (0, 100, 200))
         futures.extend(pool.submit(remote_removal, tag, ms) for tag in "HR" for ms in (0, 200))
         futures.extend(
             [

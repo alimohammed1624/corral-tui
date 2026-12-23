@@ -374,7 +374,8 @@ impl App {
         let area = f.area();
         self.tiles = Tiles::default();
         if area.width < 12 || area.height < 5 {
-            self.sync_panes();
+            // There is no new layout. Keep the last usable attachments
+            // so a temporary shrink cannot relinquish Rex size ownership.
             self.looked.clear();
             self.line(f, area, "Too small · enlarge terminal", accent());
             return;
@@ -492,11 +493,9 @@ impl App {
                         line.height = 1;
                     }
                 }
+                Draw::cover(&mut self.draws, line);
                 f.buffer_mut()
                     .set_style(line, Style::default().on_cyan().black());
-            }
-            if self.numbered.is_some() {
-                self.draws.clear();
             }
             if matches!(self.overlay, Overlay::Copy(..)) {
                 self.presented = true;
@@ -505,7 +504,6 @@ impl App {
         self.status(f, Rect::new(0, area.height - 1, area.width, 1));
         if !matches!(self.overlay, Overlay::None | Overlay::Copy(..)) {
             self.quit_hint = false;
-            self.draws.clear();
             self.cursor = None;
             self.popup(f);
         }
@@ -699,17 +697,14 @@ impl App {
         self.tree_start = self.tree_start.min(last);
         let start = self.tree_start;
         self.line(f, Rect::new(0, 0, width, 1), "  corral", accent());
-        // Scrolling is independent of focus. Pin an offscreen selection
-        // at the nearer edge so even the first and last item can stay active.
-        for n in 0..height.min(lines.len()) {
-            let index =
-                if n == 0 && selected < start || n + 1 == height && selected >= start + height {
-                    selected
-                } else {
-                    start + n
-                };
-            let (name, style, i, id) = &lines[index];
-            let r = Rect::new(0, 1 + n as u16, width.saturating_sub(1), 1);
+        for (n, (name, style, i, id)) in lines.iter().skip(start).take(height).enumerate() {
+            let r = Rect::new(0, 1 + n as u16, width, 1);
+            if style
+                .add_modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+            {
+                f.buffer_mut().set_style(r, self.label_style(*style));
+            }
             self.line(f, r, name, *style);
             self.links.push((r, *i, id.clone()));
         }
@@ -886,6 +881,7 @@ impl App {
                         r.width.min(label.len() as u16),
                         r.height.min(1),
                     );
+                    Draw::cover(&mut self.draws, center);
                     self.line(f, center, &label, accent().reversed());
                 }
             } else if focused {
@@ -1055,7 +1051,11 @@ impl App {
     }
     fn status(&self, f: &mut Frame, r: Rect) {
         let width = usize::from(r.width);
-        let server = self.servers.get(self.active).filter(|_| self.body.x == 0);
+        let searching = matches!(self.overlay, Overlay::Copy(_)) && self.search.field.is_some();
+        let server = self
+            .servers
+            .get(self.active)
+            .filter(|_| self.body.x == 0 && !searching);
         let host = server.map_or_else(String::new, |s| {
             let title = middle(&s.host.title, (width / 3).max(10).min(width - 9));
             format!(" {title} ·")
@@ -1067,6 +1067,8 @@ impl App {
             " Resizing split · release to finish".into()
         } else if self.numbered.is_some() {
             " Select pane · press a number · Esc cancel".into()
+        } else if searching {
+            self.search.status(available, 0)
         } else if self.collecting_paste() {
             " Collecting paste… · waiting for the end before sending".to_owned()
         } else if self.uncertain_paste() {
@@ -1089,12 +1091,10 @@ impl App {
         } else if let Overlay::Copy(..) = self.overlay {
             self.search
                 .status(available, self.frozen.as_ref().map_or(0, Screen::offset))
-        } else if self
-            .focus
-            .as_ref()
-            .is_some_and(|id| self.closing.contains(id))
-        {
-            " Closing… · waiting for backend".to_owned()
+        } else if self.closing_target(self.active, self.focus.as_ref()) {
+            " Closing… · input queued".to_owned()
+        } else if self.following_close() {
+            " Waiting for server confirmation · input queued".to_owned()
         } else if let Some(guard) = &self.focus_guard {
             let what = match (guard.text, guard.paste) {
                 (true, true) => "discarded paste and typed input",
@@ -1118,6 +1118,8 @@ impl App {
             }
         } else if let Some((msg, _)) = &self.message {
             format!(" {}", middle(msg, available.saturating_sub(1)))
+        } else if self.route.discard_line {
+            " Input not sent · Return to resume".into()
         } else if self
             .focus
             .as_ref()
@@ -1384,6 +1386,14 @@ impl App {
                 vec![("Waiting for destination · Esc to cancel".into(), accent())],
                 0,
             ),
+            Overlay::Refused(reason) => (
+                "Refused".into(),
+                vec![
+                    (middle(reason, available), Style::default().yellow()),
+                    ("Press any key to dismiss".into(), muted()),
+                ],
+                0,
+            ),
             Overlay::Cancelled(reason) => (
                 "Cancelled".into(),
                 vec![
@@ -1530,6 +1540,7 @@ impl App {
             width,
             height,
         );
+        Draw::cover(&mut self.draws, r);
         self.hyperlinks
             .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
         self.underlines

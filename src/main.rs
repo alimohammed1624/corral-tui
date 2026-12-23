@@ -687,6 +687,7 @@ impl Drain {
             event,
             Event::DeliveryProgress
                 | Event::Created(..)
+                | Event::Closed(..)
                 | Event::Attached(..)
                 | Event::PasteBoundary(..)
         ) {
@@ -695,6 +696,7 @@ impl Drain {
         matches!(
             event,
             Event::Created(_, Err(_))
+                | Event::Closed(_, Err(_))
                 | Event::Attached(_, Err(_))
                 | Event::InputRejected(..)
                 | Event::Error(_)
@@ -1010,7 +1012,7 @@ async fn run() -> Result<std::process::ExitCode> {
                 if let Some(file)=&mut log {
                     let result=match &event {
                         Event::Connection(state)=>writeln!(file,"backend {i} {state:?}"),
-                        Event::Error(msg)=>writeln!(file,"backend {i} error {}",corral::clean(msg)),
+                        Event::Error(msg)|Event::Closed(_,Err(msg))=>writeln!(file,"backend {i} error {}",corral::clean(msg)),
                         _=>Ok(())
                     };
                     if let Err(e) = result {
@@ -1061,6 +1063,8 @@ async fn run() -> Result<std::process::ExitCode> {
                 app.delivery_failed |= app.sending;
                 if let Request::Create(token, _) = *req {
                     app.event(i, Event::Created(token, Err("Request queue full".into())));
+                } else if let Request::Close { token, .. } = *req {
+                    app.event(i, Event::Closed(token, Err("Request queue full".into())));
                 } else {
                     app.notice("Request queue full · request not sent");
                 }
@@ -1182,7 +1186,7 @@ mod registration {
             ("\x02wno-such-tab\rHELLO\r", "", 1),
             ("\x02t\x1b[200~界é\x1b[201~\rHELLO", "HELLO", 1),
             ("\x02t\x03HELLO", "HELLO", 1),
-            ("\x02xyHELLO", "HELLO", 1),
+            ("\x02xyHELLO", "HELLO", 2),
             ("\x02xnHELLO", "HELLO", 1),
             ("\x02?jqHELLO", "HELLO", 1),
             ("\x02ig lyyZ", "yZ", 1),
@@ -1201,12 +1205,11 @@ mod registration {
                 );
                 app.enable_updates(std::path::PathBuf::new()); // No polling or network.
                 app.event(0, Event::Connection(Connection::Connected));
-                app.event(
-                    0,
+                let tree = |first| {
                     Event::Tree(vec![Session {
                         id: id(10),
                         title: "local".into(),
-                        tabs: (1..=2)
+                        tabs: (first..=2)
                             .map(|i| Tab {
                                 id: id(i + 10),
                                 title: "shell".into(),
@@ -1220,8 +1223,9 @@ mod registration {
                                 }),
                             })
                             .collect(),
-                    }]),
-                );
+                    }])
+                };
+                app.event(0, tree(1));
                 let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
                 let mut keys = std::collections::VecDeque::new();
                 let mut parser = corral::input::Parser::default();
@@ -1243,7 +1247,11 @@ mod registration {
                                 assert_eq!(name, "界é");
                                 renamed = true;
                             }
-                            Request::Close { .. } => closed = true,
+                            Request::Close { token, .. } => {
+                                closed = true;
+                                app.event(0, Event::Closed(token, Ok(())));
+                                app.event(0, tree(2));
+                            }
                             _ => {}
                         }
                     }
@@ -1263,6 +1271,7 @@ mod registration {
                     }
                     assert!(keys.is_empty());
                 }
+                frame(&mut app);
                 frame(&mut app);
                 assert_eq!(bytes, expected.as_bytes(), "{command:?} cut {cut}");
                 assert_eq!(closed, command.contains("xy"));

@@ -29,6 +29,7 @@ pub(super) struct Updates {
     latest: Option<Version>,
     phase: Phase,
     checking: bool,
+    unreachable: bool,
     next: Instant,
     notice: Option<String>,
 }
@@ -61,6 +62,7 @@ impl Updates {
                 Event::SkipFailed => self.notice = Some("Skipped for this run only".into()),
                 Event::Checked(cache) => {
                     self.checking = false;
+                    self.unreachable = cache.is_none();
                     if let Some(cache) = cache {
                         self.observe(cache, prefix);
                     }
@@ -113,6 +115,7 @@ impl App {
             latest: None,
             phase: Phase::Idle,
             checking: false,
+            unreachable: false,
             next: Instant::now(),
             notice: None,
         });
@@ -214,6 +217,12 @@ impl App {
         let normal = Style::default();
         let action = normal.cyan().bold();
         let mut lines = Vec::new();
+        if state.unreachable && matches!(state.phase, Phase::Idle) {
+            lines.push((
+                "Could not reach GitHub · update check failed".into(),
+                normal.yellow(),
+            ));
+        }
         match (&state.phase, &state.latest) {
             (Phase::Installing, _) => lines.push(("Downloading and verifying…".into(), normal)),
             (Phase::Failed(reason), _) => {
@@ -234,6 +243,7 @@ impl App {
                 lines.push(("r  Restart now    l  Later".into(), action));
             }
             (_, None) if state.checking => lines.push(("Checking for updates…".into(), normal)),
+            (_, None) if state.unreachable => {}
             (_, None) => lines.push((format!("No update found · corral {CURRENT}"), normal)),
             (_, Some(v)) => {
                 lines.push((format!("corral {CURRENT} → {v}"), normal));
@@ -250,5 +260,31 @@ impl App {
             }
         }
         ("Update · Esc back".into(), lines, 0)
+    }
+}
+
+#[test]
+fn failed_check_is_distinct_from_a_successful_check_with_no_update() {
+    let mut app = App::new(vec![], 'b', 24);
+    app.enable_updates(PathBuf::new());
+    for cache in [None, Some(Cache::default())] {
+        let failure = cache.is_none();
+        let state = app.updates.as_mut().unwrap();
+        state.checking = true; // Deliver a simulated reply without launching a check.
+        state.tx.send(Event::Checked(cache)).unwrap();
+        app.poll_updates();
+        let lines = app.update_box().1;
+        assert_eq!(
+            lines
+                .iter()
+                .any(|(line, _)| line.contains("Could not reach GitHub")),
+            failure
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .any(|(line, _)| line.contains("No update found")),
+            !failure
+        );
     }
 }

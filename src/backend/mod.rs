@@ -12,7 +12,7 @@
 //! Reconnect publishes Connected and a fresh Tree, and
 //! invalidates attachments. On request channel closure, drain queued work
 //! before ending the actor. Report failures through InputRejected, Error,
-//! or the corresponding Created/Attached result. DeliveryProgress means
+//! or the corresponding Created/Closed/Attached result. DeliveryProgress means
 //! the worker advanced, not that the application consumed the input.
 //!
 //! Flow control is per exact pane incarnation. Always drain the shared
@@ -264,7 +264,10 @@ pub enum Request {
     Create(u64, Creation),
     /// Verify the complete set of namespaced pane IDs against a fresh server
     /// view at execution time. Reject a vanished target or mismatched membership.
+    /// Always return Closed(token, result). The tree retiring the target
+    /// can arrive on either side of the RPC result.
     Close {
+        token: u64,
         target: Target,
         expected: std::collections::HashSet<Id>,
         /// Session named in the last-pane or last-tab confirmation.
@@ -345,6 +348,9 @@ pub enum Event {
     /// (or the empty session ID when the new session contains no panes).
     /// Return Err on failure, rejection or interruption, never guess by diff.
     Created(u64, Result<Id, String>),
+    /// Correlate with the request even on refusal or interruption. A tree
+    /// alone cannot distinguish a successful edit from a competing client.
+    Closed(u64, Result<(), String>),
     /// Some(reason) freezes the last frame and prohibits all input. None
     /// resumes only after the replacement stream has delivered its paint.
     Stale(Id, Option<String>),

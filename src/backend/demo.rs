@@ -445,10 +445,13 @@ impl Backend for Demo {
                         Attach(id,_)|Visibility(id,Some(_))=>Some(id.clone()),
                         _=>None,
                     };
+                    let closing=match &req {Close{token,..}=>Some(*token),_=>None};
                     let result=self.request(req,&tx);
                     let status=result.as_ref().map(|_|()).map_err(|e|e.to_string());
                     for event in result.unwrap_or_default() {events.send(event).await?}
-                    if let Some(id)=opening {
+                    if let Some(token)=closing {
+                        events.send(Event::Closed(token,status)).await?;
+                    } else if let Some(id)=opening {
                         events.send(Event::Attached(id,status)).await?;
                     } else if let Err(reason)=status {events.send(Event::Error(reason)).await?}
                 }

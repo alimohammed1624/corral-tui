@@ -45,6 +45,19 @@ def fixture():
             if key == "g":
                 show()
                 sys.stdout.write(f"{ESC}[3J")
+            elif key == "l":
+                clear()
+                show()
+                move(1, 1)
+                sys.stdout.write("A" * 85)
+                move(1, 4)
+                sys.stdout.write("PIN")
+                move(1, 11)
+            elif key == "k":
+                clear()
+                for i, (col, row) in enumerate([(4, 1), (24, 14), (7, 14)]):
+                    transmit(41 + i, COLORS[i])
+                    place(41 + i, col, row)
             elif key == "j":
                 clear()
                 data = base64.b64encode(png(1024, 1024, bytes.fromhex(COLORS[0] + "ff"))).decode()
@@ -271,7 +284,9 @@ def run(binary, out):
         check(t, out, "both", expected([left, right]))
         prefix(t, "?")
         t.wait_for("Help")
-        check(t, out, "help", NONE)
+        # Help spans [34, 96) x [6, 26). The virtual placement on
+        # the left is clipped by its glyphs, leaving one visible row.
+        check(t, out, "help", [[], [cells(97, 5)], [cells(60, 5, 8, 1), cells(113, 5)]])
         t.key("esc")
         check(t, out, "restored", expected([left, right]))
         prefix(t, "z")
@@ -294,6 +309,38 @@ def run(binary, out):
         check(t, out, "delete-left", expected([right]))
         t.type(launch())
         check(t, out, "left", expected([left, right]))
+        t.type("k")
+
+        def overlay(name, hidden=()):
+            boxes = expected([right])
+            for i, pos in enumerate([(28, 2), (48, 15), (31, 15)]):
+                if i not in hidden:
+                    boxes[i].append(cells(*pos))
+            check(t, out, name, boxes)
+
+        overlay("overlay-base")
+        for key, title in [("w", "Switch"), (",", "Rename"), ("x", "Close")]:
+            prefix(t, key)
+            t.wait_for(title)
+            overlay(title + "-open", (1, 2))
+            if key == "w":
+                t.type("shell")
+                t.wait_for("shell▏")
+                overlay("filtered", (1, 2))
+            t.key("esc")
+            overlay(title + "-closed")
+        prefix(t, "q")
+        t.wait_for("Select pane")
+        overlay("numbers", (1,))
+        t.key("esc")
+        overlay("numbers-closed")
+        prefix(t, "[")
+        t.type("/xyz")
+        t.wait_for("xyz")
+        overlay("search")
+        t.key("esc", "q")
+        t.type("g")
+        check(t, out, "after-overlays", expected([left, right]))
         t.type("s")
         top = expected([left], 2, 2)
         check(t, out, "scroll", [[*a, *b] for a, b in zip(top, expected([right]))])
@@ -333,7 +380,8 @@ def run(binary, out):
         t.type("g")
         check(t, out, "before-close", expected([left, 82]))
         prefix(t, "x")
-        check(t, out, "confirm", NONE)
+        t.wait_for("Close")
+        check(t, out, "confirm", expected([left, 82]))
         t.key("y")
         check(t, out, "closed", expected([left]))
         prefix(t, "d")
@@ -439,6 +487,77 @@ def delayed(binary, out):
         check(t, out, "slow-probe", expected([25]))
 
 
+def reflow(binary, out, tag):
+    """Two direct placements and a placeholder grid below an 85-cell line."""
+    from corral_servers import HERE, paste, private, seed, server_grid, until
+
+    with private() as s:
+        seed(s)
+        cmd = s.corral("--backend", "rex" if tag == "R" else "herdr-core")
+        cmd[cmd.index("--log") - 1] = binary
+        with Terminal(cmd, cols=120, rows=34, timeout=12) as t:
+            t.wait_for("HISTORYEND")
+            paste(t, f"python3 {HERE / 'corral_graphics.py'} --fixture")
+            t.wait_for("Images ready")
+            t.key("l")
+            t.wait_for("│PIN")
+
+            def frame(name, width, y, *, replay=False):
+                until(lambda: server_grid(s, tag) == (width, t.rows - 4), name)
+                boxes = expected([25], y)
+                if replay:
+                    # Neither server replays virtual image transfers.
+                    boxes = boxes[:2] + [[]] if tag == "R" else NONE
+                server_images(t, out, f"{tag}-reflow-{name}", boxes)
+                assert "│PIN" in t.screen().splitlines()[y], (name, t.screen())
+
+            frame("initial", 94, 5)
+            prefix(t, "v")
+            frame("split", 46, 6)
+            prefix(t, "o")
+            prefix(t, "z")
+            frame("zoom", 94, 5)
+            prefix(t, "z")
+            frame("unzoom", 46, 6)
+            prefix(t, "z")
+            frame("wide", 94, 5)
+            for name, cols, rows, y in [
+                ("shrink", 72, 34, 6), ("grow", 120, 34, 5),
+                ("combined", 72, 24, 6), ("height", 72, 34, 6),
+                ("combined-back", 120, 30, 5),
+            ]:
+                t.resize(cols, rows)
+                frame(name, cols - 26, y)
+
+            t.key("a")
+            check(t, out, f"{tag}-alternate", NONE)
+            t.resize(72, 34)
+            until(lambda: server_grid(s, tag) == (46, 30), "alternate resized")
+            t.key("e")
+            frame("parked", 46, 6)
+            t.key("s", "s")
+            check(t, out, f"{tag}-in-history", NONE)
+            prefix(t, "[")
+            t.key("g")
+            frame("history", 46, 6)
+            t.resize(120, 34)
+            t.key("g")
+            frame("history-wide", 94, 5)
+            t.resize(72, 30)
+            t.key("g")
+            frame("history-narrow", 46, 6)
+            t.key("q")
+            check(t, out, f"{tag}-leave-history", NONE)
+            before = s.log().count("Connected")
+            t.key("ctrl+b", "shift+r")
+            until(lambda: s.log().count("Connected") > before, "reconnected")
+            t.wait_for(tag + "seed")
+            prefix(t, "[")
+            t.key("g")
+            t.wait_for("│PIN")
+            frame("replay", 46, 6, replay=True)
+
+
 def rex_narrowed(binary, out):
     """A pin beyond the new margin lands on the last column in Rex's snapshot."""
     from corral_servers import paste, private, seed, server_grid, server_screen, until
@@ -525,6 +644,7 @@ if __name__ == "__main__":
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(check, binary, out) for check in (run, controls, delayed, fallback)]
             if all(shutil.which(tool) for tool in ("herdr-core", "rex")):
+                jobs.extend(pool.submit(reflow, binary, out, tag) for tag in "HR")
                 jobs.append(pool.submit(rex_narrowed, binary, out))
                 jobs.extend(pool.submit(server_sequence, binary, out, order) for order in ("HR", "RH"))
             for job in jobs:

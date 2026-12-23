@@ -460,15 +460,18 @@ impl Screen {
         if size == self.size {
             return;
         }
-        // Only an actual server resize moves pins. Panning a smaller
-        // viewport or rewrapping a frozen copy must keep the original anchor.
+        // Alternate pages never rewrap. On the primary page a pin beyond
+        // the new margin may follow a glyph onto the next row instead.
+        let alternate = self.term.mode().contains(Mode::ALT_SCREEN);
         if self.quirks.clamp_image_columns && !self.frozen && size.cols < self.size.cols {
-            self.graphics.clamp_columns(size.cols);
-            for page in self.primary.iter_mut().chain(&mut self.vt.images) {
+            if alternate {
+                self.graphics.clamp_columns(size.cols);
+            }
+            if let Some(page) = &mut self.vt.images {
                 page.clamp_columns(size.cols);
             }
         }
-        if self.term.mode().contains(Mode::ALT_SCREEN) {
+        if alternate {
             // Term::resize always pulls history into the inactive primary
             // grid. Resize that page with the same rules as a visible one.
             // swap_alt clears the alternate grid on entry, so park its cells.
@@ -596,7 +599,12 @@ impl Screen {
         let mut cursor = Point::default();
         let mut saved_padding = None;
         let pending_wrap = source.cursor.input_needs_wrap;
-        let mut old_top = 0;
+        let mut pins = self.graphics.primary_pins().into_iter().peekable();
+        let topmost = source.topmost_line().0;
+        // A partially visible image can begin above the retained history.
+        while let Some(pin) = pins.next_if(|p| p.y < topmost) {
+            pin.y -= topmost;
+        }
         let mut viewed = 0;
         let (mut row, mut col) = (0i32, 0);
         let mut original_continuation = false;
@@ -643,30 +651,23 @@ impl Screen {
             {
                 len += 1;
             }
+            let printed = len;
+            let row_start = row + i32::from(col == width);
+            let col_start = col % width;
             if y == point.line.0 {
                 // A DECSC cursor saved by 1049 tracks a printed glyph.
                 // In trailing padding it tracks the start of its old row
                 // plus a column offset, clamped to the new right margin.
                 if saved && point.column.0 >= len && !pending_wrap {
                     saved_padding = Some(Point::new(
-                        Line(row + i32::from(col == width)),
-                        Column((col % width + point.column.0).min(width - 1)),
+                        Line(row_start),
+                        Column((col_start + point.column.0).min(width - 1)),
                     ));
                 }
                 len = len.max(point.column.0 + 1);
             }
-            if y == 0 {
-                old_top = row + i32::from(col == width);
-            }
             if y == view {
-                viewed = row + i32::from(col == width);
-            }
-            // On both servers a continuation erased by ED/EL contributes
-            // zero cells. A continuation containing typed spaces still
-            // ends the logical line, keeping the next row separate.
-            if original_continuation && len == 0 {
-                original_continuation = false;
-                continue;
+                viewed = row_start;
             }
             for x in 0..len {
                 let mut cell = std::mem::take(&mut line[Column(x)]);
@@ -682,6 +683,13 @@ impl Screen {
                     advance(&mut dest, &mut row);
                     col = 0;
                 }
+                // Follow the same glyph as the cursor, including wide-cell
+                // wraps. Multiple placements may share one source cell.
+                while let Some(pin) = pins.next_if(|p| p.y == y && p.x as usize == x && x < printed)
+                {
+                    pin.y = row;
+                    pin.x = col as i32;
+                }
                 if point == Point::new(Line(y), Column(x)) {
                     cursor = Point::new(Line(row), Column(col));
                 }
@@ -689,11 +697,31 @@ impl Screen {
                 dest[Line(row.min(height - 1))][Column(col)] = cell;
                 col += 1;
             }
+            // Like a saved cursor, a pin in unwritten padding is relative
+            // to the start of this physical row. It cannot force a wrap.
+            while let Some(pin) = pins.next_if(|p| p.y == y) {
+                pin.y = row_start;
+                pin.x += col_start as i32;
+            }
+            // On both servers a continuation erased by ED/EL contributes
+            // zero cells. A continuation containing typed spaces still
+            // ends the logical line, keeping the next row separate.
+            if original_continuation && len == 0 {
+                original_continuation = false;
+                continue;
+            }
             original_continuation = wraps && end_flags.contains(WRITTEN);
             if !wraps && y != last {
                 advance(&mut dest, &mut row);
                 col = 0;
             }
+        }
+        // Empty rows below the cursor are not copied into the text grid.
+        for pin in pins {
+            pin.y += row - last;
+        }
+        if self.quirks.clamp_image_columns && !self.frozen {
+            self.graphics.clamp_columns(size.cols);
         }
         // Count additional wraps above the cursor, including those
         // newly brought on screen from reflowed history. The viewport
@@ -734,7 +762,7 @@ impl Screen {
         dest.saved_cursor = source.saved_cursor;
         dest.saved_cursor.point.column.0 = dest.saved_cursor.point.column.0.min(width - 1);
         dest.saved_cursor.point.line.0 = dest.saved_cursor.point.line.0.min(height - 1);
-        self.graphics.scroll(top - old_top, false);
+        self.graphics.scroll(top, false);
         *self.term.grid_mut() = dest;
     }
     fn track_endpoint(&mut self, target: i32, row: &mut u16, offscreen: &mut i32) {

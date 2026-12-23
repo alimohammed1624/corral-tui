@@ -3702,3 +3702,53 @@ fn extreme_labels_keep_overlays_usable_and_close_targets_intact() {
         }
     }
 }
+
+#[test]
+fn search_editing_has_priority_over_labels_in_narrow_windows() {
+    for width in [12, 26, 32, 36, 48] {
+        let mut app = tree_app(1);
+        app.outbox.clear();
+        tty_bytes(&mut app, b"\x02[/tt\x02arge");
+        let mut term = Terminal::new(TestBackend::new(width, 8)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let row: String = (0..width)
+            .map(|x| term.backend().buffer()[(x, 7)].symbol())
+            .collect();
+        assert!(row.contains("targe▏t"), "{width} {row}");
+        tty_bytes(&mut app, b"\r");
+        assert!(input_bytes(&app, 1).is_empty());
+    }
+}
+
+#[test]
+fn sidebar_scroll_moves_the_entire_highlight_offscreen_without_changing_focus() {
+    use ratatui::style::Modifier;
+    let mut app = tree_app(24);
+    let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+    for (wheel, expected) in [
+        (None, vec![4]),
+        (Some(MouseEventKind::ScrollDown), vec![1]),
+        (Some(MouseEventKind::ScrollDown), vec![]),
+        (Some(MouseEventKind::ScrollUp), vec![1]),
+        (Some(MouseEventKind::ScrollUp), vec![4]),
+    ] {
+        if let Some(kind) = wheel {
+            app.input(Input::Mouse(MouseEvent {
+                kind,
+                column: 1,
+                row: 4,
+                modifiers: Mod::NONE,
+            }));
+        }
+        term.draw(|f| app.draw(f)).unwrap();
+        let frame = term.backend().buffer();
+        let selected = (1..11)
+            .filter(|&y| frame[(0, y)].modifier.contains(Modifier::REVERSED))
+            .collect::<Vec<_>>();
+        assert_eq!(selected, expected);
+        if let Some(&y) = selected.first() {
+            assert!((0..24).all(|x| frame[(x, y)].modifier.contains(Modifier::REVERSED)));
+        }
+        assert_eq!(app.focused_id(), Some(&Id::new("demo", 1)));
+    }
+}

@@ -1,6 +1,7 @@
 """Compare a Corral viewport against private servers' independent dumps."""
 
 import argparse
+import base64
 import concurrent.futures
 import itertools
 import os
@@ -24,6 +25,7 @@ from corral_servers import (
     server_screen,
     until,
 )
+from harness import wait_for_pixels
 
 HERE = Path(__file__).resolve()
 
@@ -378,7 +380,13 @@ def wrap_boundaries(t, s, tag, args):
     up = [a, "C"] if tag == "R" else [a + "C"]
     down = [a, "", "Bbb"] if tag == "R" else [a, "Bbb"]
     moved = a + "Bbb" + region + bottom + "region\r\n" * 3
+    # Pin a red square to the B on the second physical row. Widening
+    # joins B onto the first. Compare text and cursor independently too.
+    w, h = t.cell
+    red = base64.b64encode(bytes.fromhex("ef325b") * w * h).decode()
+    image = f"\033_Ga=T,i=77,f=24,s={w},v={h},c=1,r=1,C=1,z=1,q=2;{red}\033\\"
     cases = [
+        ("image", text + top + image, [a + "Bbb"]),
         ("write", text + top + "X", [a + "Xbb"]),
         ("EL", text + top + "\033[K", [a + "C"]),
         ("ED", text + top + "\033[J\033[3;1HC", [a + "C"]),
@@ -415,6 +423,12 @@ def wrap_boundaries(t, s, tag, args):
             assert compare(t, s, tag, False) == "full"
             actual = viewport(t, rows - 4)[0][: len(expected)]
             assert actual == expected, (actual, expected)
+            if label == "image":
+                left = 25 + len(a)
+                wait_for_pixels(
+                    t, args.out / f"{tag}-pin.png",
+                    {"ef325b": [(left * w, 2 * h, (left + 1) * w, 3 * h)]},
+                )
         except (AssertionError, TimeoutError) as exc:
             t.screenshot(args.out / f"{tag}-wrap-{label}.png")
             raise AssertionError(f"{tag} wrap-boundaries {label}: {exc}") from exc

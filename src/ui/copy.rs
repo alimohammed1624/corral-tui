@@ -18,9 +18,14 @@ impl Search {
     pub(super) fn status(&self, width: usize, offset: usize) -> String {
         if let Some(field) = &self.field {
             let dir = if self.backwards { '?' } else { '/' };
+            let label = if width >= 36 {
+                " COPY · paused  "
+            } else {
+                " "
+            };
             return format!(
-                " COPY · paused  {dir}{}",
-                field.display(width.saturating_sub(17))
+                "{label}{dir}{}",
+                field.display(width.saturating_sub(label.chars().count() + 1))
             );
         }
         if self.query.is_empty() {

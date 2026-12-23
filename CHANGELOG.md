@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.1.3]
+
+**Input and focus**
+
+- After you confirm a close, Corral holds typing and pastes for the next
+  pane. If the close fails, Corral discards the queued input and tells you.
+  An immediate refusal opens a box that consumes the next key.
+- When a connection or pane recovers, Corral keeps the rest of a discarded
+  command out of the shell.
+- Ctrl-b moves left while editing a copy-mode search. Narrow windows keep
+  the query and cursor visible.
+
+**Display and updates**
+
+- Enlarging a window after “Too small” restores the Rex grid immediately.
+- The sidebar highlight spans the full row and scrolls out of view with it.
+- Images follow their text through splits, zoom, resizing and scrollback, and popups hide only the images they cover.
+- Ctrl-b U reports when Corral could not reach GitHub.
+
 ## [0.1.2]
 
 **Closing panes and sessions**
