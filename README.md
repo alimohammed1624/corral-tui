@@ -106,8 +106,9 @@ use Shift-drag if your terminal passes it through.
 ## Configuration and SSH
 
 `--backend` replaces the connection list. Give each connection a unique name
-when using several of the same kind. `--socket` and `--ssh` override individual
-settings. Local discovery also respects `HC_SOCKET` and `REX_SERVER`.
+when using several of the same kind. Each connection accepts one `--socket`
+and one `--ssh` override. Local socket paths accept `~/`. Local discovery
+also respects `HC_SOCKET` and `REX_SERVER`.
 
 ```sh
 corral --backend rex
@@ -116,9 +117,10 @@ corral --backend work=rex --ssh work=devbox --socket work=/run/user/1000/rex/ser
 ```
 
 Save defaults in `$XDG_CONFIG_HOME/corral/config.toml` (usually
-`~/.config/corral/config.toml`). SSH requires an absolute remote socket path
-and a trusted OpenSSH host or alias with noninteractive login. Set the port
-and identity in SSH config.
+`~/.config/corral/config.toml`). Names in `[ssh]` and `[sockets]` must match
+configured connections. SSH requires an absolute remote socket path and a
+trusted OpenSSH host or alias with noninteractive login. Set the port and
+identity in SSH config.
 
 ```toml
 prefix = "ctrl-b"

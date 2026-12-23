@@ -467,11 +467,16 @@ sleep 10"""
                 t.wait_for("@demo")
                 pid = int((home / f"pid-{i}").read_text())
                 assert Path(f"/proc/{pid}/exe").resolve() == BINARY
-                action = ("d", "q", "term", "usr", "error")[(i + worker) % 5]
+                action = ("d", "numbers", "term", "usr", "error")[(i + worker) % 5]
                 if action == "error":
                     # Trigger a real write(2) error on the reconnect log.
                     resource.prlimit(pid, resource.RLIMIT_FSIZE, (1, 1))
-                if action in ("d", "q", "error"):
+                if action == "numbers":
+                    prefix(t, "q")
+                    t.wait_for("Select pane")
+                    t.key("Escape")
+                    action = "d"
+                if action in ("d", "error"):
                     t.key("ctrl+b")
                 key = {"error": "shift+r", "term": "a", "usr": "a"}.get(action, action)
                 t._x("keydown", key)
@@ -654,17 +659,20 @@ def copy_mode():
         t.wait_for("Copied via OSC")
         last = "A" * 80 + "B" * 80 + "C" * 80
         assert clipboard() == last
-        paste(t, "echo WAITING; while [ ! -e ~/evict ]; do sleep .05; done; seq 1 5200")
+        paste(t, "echo WAITING; while [ ! -e ~/evict ]; do sleep .05; done; seq 1 5200; touch ~/evicted")
         t.wait_for("│WAITING")
         prefix(t, "bracketleft")
         t.wait_for("COPY")
         t.key("g", "shift+v", "down")
         t.wait_for("│row001")
         (home / "evict").touch()
-        t.wait_for("evicted")
+        until((home / "evicted").exists, "live history eviction")
+        t.wait_for("paused")
+        t.wait_for("│row001")
         t.key("y")
+        t.wait_for("│5200")
         shot(t, "copy-evicted")
-        assert clipboard() == last
+        assert clipboard() == "row001\nrow002"
 
 
 def mouse_copy():
@@ -722,6 +730,40 @@ def mouse_copy():
         t.wait_for("│start b")
         t._x("mousemove", *point(11, 2), "click", "--repeat", 3, "--delay", 60, 1)
         clipboard(wrapped)
+        home = Path(t.env["HOME"])
+        paste(
+            t,
+            r"clear; printf 'before_token  \n'; while [ ! -e ~/rewrite ]; do sleep .05; done; "
+            r"printf '\033[Hafter__token\n'; touch ~/done",
+        )
+        t.wait_for("│before_token")
+        t._x("mousemove", *point(0, 0), "mousedown", 1, "sleep", ".06", "mousemove", *point(32, 0))
+        try:
+            t.wait_for("paused")
+            (home / "rewrite").touch()
+            until((home / "done").exists, "overwrite during drag")
+            t.settle()
+            t.wait_for("│before_token")
+            shot(t, "mouse-paused")
+        finally:
+            t._x("mouseup", 1)
+        clipboard("before_token  ")
+        t.wait_for("│after__token")
+
+        paste(t, r"clear; seq -f 'edge%03g' 1 90")
+        t.wait_for("│edge090")
+        t._x("mousemove", *point(6, 22), "mousedown", 1, "sleep", ".06", "mousemove", *point(0, 0))
+        try:
+            t.wait_for("│edge050")
+        finally:
+            t._x("mouseup", 1)
+        t.wait_for("Copied via OSC")
+        until(
+            lambda: b"edge050\n" in t._run("xclip", "-selection", "clipboard", "-o", timeout=2),
+            "held drag reaches scrollback",
+        )
+        rows = t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode().splitlines()
+        assert rows == [f"edge{i:03}" for i in range(int(rows[0][4:]), 91)], rows
         paste(t, r"clear; printf 'token: abc123 rest\n'")
         t.wait_for("│token: abc123 rest")
         paste(t, r"printf '\033[?1002h\033[?1006hMOUSE-READY'; sleep 30")

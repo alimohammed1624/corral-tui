@@ -232,6 +232,24 @@ fn decode(h: &Params, mut data: Vec<u8>) -> Option<Image> {
 }
 
 impl Graphics {
+    pub(crate) fn frozen(&self, alternate: bool) -> Self {
+        let placements = self
+            .placements
+            .iter()
+            .filter(|p| p.alt == alternate)
+            .cloned()
+            .map(|mut p| {
+                p.alt = false;
+                p
+            })
+            .collect();
+        Self {
+            images: self.images.clone(),
+            placements,
+            latest: self.latest,
+            pending: None,
+        }
+    }
     pub fn command(&mut self, body: &[u8], cursor: (u16, u16), size: Size, alt: bool) -> Response {
         let mut parts = body.splitn(2, |&b| b == b';');
         let control = std::str::from_utf8(parts.next().unwrap_or_default()).unwrap_or_default();

@@ -18,6 +18,19 @@ pub enum Address {
     },
 }
 
+pub(super) fn connect_error(error: anyhow::Error, socket: &std::path::Path) -> anyhow::Error {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    // Both client error types wrap io::Error transparently.
+    let missing = |e: &std::io::Error| matches!(e.kind(), NotFound | ConnectionRefused);
+    if matches!(error.downcast_ref::<corral_rex::Error>(), Some(corral_rex::Error::Io(e)) if missing(e))
+        || matches!(error.downcast_ref::<corral_herdr::Error>(), Some(corral_herdr::Error::Io(e)) if missing(e))
+    {
+        error.context(format!("Server not running · {}", socket.display()))
+    } else {
+        error
+    }
+}
+
 /// The UI echoes a token for a painted frame. Keep server-specific clocks
 /// (core turn and Rex updated_at) separate from that token, including when
 /// a named agent completes on the same core turn as an earlier completion.
@@ -106,6 +119,8 @@ pub(super) trait Live: Send {
     ) -> Result<()>;
 }
 
+const PASTE_UNKNOWN: &str = "Paste unconfirmed · all or none delivered · will not retry";
+
 pub(super) async fn run(
     driver: &dyn Driver,
     mut rx: Receiver<Request>,
@@ -138,6 +153,7 @@ pub(super) async fn run(
         };
         let mut interrupted = false;
         let mut uncertain = false;
+        let mut paste_unconfirmed = false;
         let error = match attempt {
             Ok(live) => {
                 // Commands still queued before Connected belong to the
@@ -168,8 +184,8 @@ pub(super) async fn run(
                                 },
                                 None=>{
                                     queue.close();
-                                    // Bound inactivity, not total drain time. A paste can
-                                    // require many sequential RPCs over a high-latency link.
+                                    // Bound inactivity. Ordered input can require
+                                    // many RPCs over a high-latency link.
                                     break loop {
                                         tokio::select! {
                                             result=&mut worker => break result,
@@ -187,9 +203,12 @@ pub(super) async fn run(
                 for req in queue.controls() {
                     reject(req, &tx).await?;
                 }
+                paste_unconfirmed = std::mem::take(&mut requests.pasting);
                 uncertain = requests.interrupted(&tx).await?;
                 if rx.is_closed() {
-                    if let Err(error) = result {
+                    if paste_unconfirmed {
+                        tx.send(Event::Error(PASTE_UNKNOWN.into())).await?;
+                    } else if let Err(error) = result {
                         tx.send(Event::Error(format!(
                             "{} · {error} · could not confirm delivery of pending requests",
                             driver.host().title
@@ -215,20 +234,8 @@ pub(super) async fn run(
             Err(e) => e,
         };
         if !offline {
-            // The transparent protocol errors wrap io::Error without adding
-            // it to the source chain.
-            let missing = |e: &std::io::Error| {
-                matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                )
-            };
             let reason = if uncertain {
                 "Paste marker delivery is uncertain · retrying connection".into()
-            } else if matches!(error.downcast_ref::<corral_rex::Error>(),Some(corral_rex::Error::Io(e)) if missing(e))
-                || matches!(error.downcast_ref::<corral_herdr::Error>(),Some(corral_herdr::Error::Io(e)) if missing(e))
-            {
-                "Server not running · retrying".into()
             } else {
                 format!("{error} · retrying")
             };
@@ -237,7 +244,9 @@ pub(super) async fn run(
             if interrupted {
                 // A completed write is not an acknowledgement that the
                 // program received it. Never replay ambiguous input or edits.
-                let warning = if uncertain {
+                let warning = if paste_unconfirmed {
+                    PASTE_UNKNOWN
+                } else if uncertain {
                     "paste marker delivery is uncertain · check pending input"
                 } else {
                     "check pending input or edits before retrying"
@@ -387,6 +396,8 @@ pub(super) struct Requests {
     stale: HashSet<Id>,
     creating: Option<u64>,
     marker: Option<Marker>,
+    pub pasting: bool,
+    restoring: bool,
     pending: Option<(Request, tokio::time::Instant)>,
     deferred: Option<Request>,
 }
@@ -407,6 +418,7 @@ impl Requests {
         self.input = inbox::input(req).map(|(id, _)| id.clone());
         self.attaching = attachment(req);
         self.replay = matches!(req, Request::Attach(..));
+        self.restoring = matches!(req, Request::Focus(id) if id.restore);
         match req {
             Request::Create(token, _) => self.creating = Some(*token),
             Request::Detach(id) => {
@@ -466,6 +478,17 @@ impl Requests {
     }
 
     pub async fn finish(&mut self, tx: &Sender<Event>, result: Result<()>) -> Result<()> {
+        if self.pasting {
+            return result;
+        }
+        if self.restoring {
+            if let Err(e) = result {
+                tx.send(Event::Error(format!("Cannot restore layer · {e}")))
+                    .await?;
+            }
+            self.restoring = false;
+            return Ok(());
+        }
         if self.marker.is_some() {
             match &result {
                 Ok(()) => self.acknowledge(tx).await?,
@@ -509,6 +532,12 @@ impl Requests {
             self.acknowledge(tx).await?;
         }
         let uncertain = self.marker.take().is_some();
+        if std::mem::take(&mut self.restoring) {
+            tx.send(Event::Error(
+                "Layer restore interrupted · check the server".into(),
+            ))
+            .await?;
+        }
         if self.creating.is_some() {
             self.created(tx, Err(anyhow::anyhow!("Connection interrupted")))
                 .await?;
@@ -706,6 +735,29 @@ mod tests {
             events.recv().await,
             Some(Event::InputRejected(..))
         ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_restore_has_one_outcome_even_on_interruption() {
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let mut requests = Requests::default();
+        let mut id = Id::new("server", "layer");
+        id.restore = true;
+        let restore = Request::Focus(id);
+        requests.start(&restore);
+        requests
+            .finish(&tx, Err(anyhow::anyhow!("refused")))
+            .await
+            .unwrap();
+        requests.interrupted(&tx).await.unwrap();
+        requests.start(&restore);
+        requests.interrupted(&tx).await.unwrap();
+        requests.interrupted(&tx).await.unwrap();
+        reject(restore, &tx).await.unwrap();
+        for _ in 0..3 {
+            assert!(matches!(events.try_recv(), Ok(Event::Error(_))));
+        }
         assert!(events.try_recv().is_err());
     }
 

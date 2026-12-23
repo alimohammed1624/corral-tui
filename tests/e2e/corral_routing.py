@@ -93,6 +93,7 @@ def proxy(s, tag, target=None, hold_replies=None):
             relay.shutdown()
             thread.join()
             cut()
+            path.unlink(missing_ok=True)
 
 
 def launch(s, *args):
@@ -219,16 +220,31 @@ with open(sys.argv[1],"ab",buffering=0) as out:
         t.wait_for("READYRAW")
         count = s.log().count("Connected")
         raw(t, "\x1b[200~HEAD")
-        until(lambda: result.read_bytes() == b"\x1b[200~", "opening marker")
-        # Observing a later write proves the opening RPC completed.
-        raw(t, "x" * 32768)
-        until(lambda: result.stat().st_size > 6, "acknowledged opening")
+        if tag == "R":
+            raw(t, "x" * 32768)
+            t.wait_for("Collecting paste")
+            assert result.read_bytes() == b""
+        else:
+            until(lambda: result.read_bytes() == b"\x1b[200~", "opening marker")
+            # Observing a later write proves the opening RPC completed.
+            raw(t, "x" * 32768)
+            until(lambda: result.stat().st_size > 6, "acknowledged opening")
         cut()
         until(lambda count=count: s.log().count("Connected") > count, "reconnect", timeout=15)
         t.wait_for("READYRAW")
         raw(t, "TAIL\x1b[201~AFTER")
         until(lambda: result.read_bytes().endswith(b"AFTER"), "typed after reconnect")
         data = result.read_bytes()
+        if tag == "R":
+            assert data == b"AFTER", data[-80:]
+            raw(t, "\x1b[200~")
+            for _ in range(32):
+                raw(t, "x" * 32768)
+            raw(t, "\x1b[201~NEXT")
+            t.wait_for("Paste exceeds Rex limit")
+            until(lambda: result.read_bytes().endswith(b"NEXT"), "typing after oversized paste")
+            assert result.read_bytes() == b"AFTERNEXT"
+            return
         assert (
             data.startswith(b"\x1b[200~HEAD")
             and data.endswith(b"\x1b[201~AFTER")
@@ -448,7 +464,8 @@ def ordered(tag, ms):
             t.wait_for("ZOOM")
             raw(t, f"\x02\x1b[Decho $X > {s.root}/arrow\r")
             check_file(s.root / "arrow", "left")
-            assert "ZOOM" not in t.screen()
+            # The shell can publish its result before Kitty paints the frame.
+            t._wait(lambda _: "ZOOM" not in t.screen() and "┐┌" in t.screen(), "show both panes", 4)
 
             def read(name):
                 return f"echo $X > {s.root}/{name}\r"
@@ -570,32 +587,38 @@ def uncertain(tag, ms):
             # Delay inbound traffic briefly so that the sink can observe the
             # RPC's effect. Lose the ACK, even with zero added link delay.
             time.sleep(0.08)
-            return result.read_bytes().endswith(b"\x1b[200~")
+            return result.read_bytes().endswith(b"\x1b[201~")
 
         with proxy(s, tag, sockets[tag], suppress) as (opts, _, cut), launch(s, *opts) as t:
             t.wait_for("HISTORYEND")
             result = sink(s, t, True)
+            if tag == "R":
+                # Drop the ACK for a native paste that reached the PTY. A
+                # reconnect must neither replay it nor issue an extra close.
+                count = s.log().count("Connected")
+                replies.set()
+                data = b"\x1b[200~HEAD-TAIL\x1b[201~"
+                raw(t, data.decode())
+                until(lambda: result.read_bytes() == data, "native paste")
+                cut()
+                replies.clear()
+                until(lambda: s.log().count("Connected") > count, "reconnect", timeout=15)
+                t.wait_for("SINK-READY")
+                raw(t, "AFTER")
+                until(lambda: result.read_bytes() == data + b"AFTER", "no native paste replay")
+                assert "Paste may be unfinished" not in t.screen()
+                print(tag, ms, "native paste delivered exactly once", flush=True)
+                return
             # XKB keycodes for AltGr+] and ! on each private X display.
-            layout, close, resume = (
-                ("fr", "ISO_Level3_Shift+20", "61")
-                if tag == "H"
-                else ("de", "ISO_Level3_Shift+18", "shift+10")
-            )
+            layout, close, resume = ("fr", "ISO_Level3_Shift+20", "61")
             t._run("setxkbmap", "-layout", layout)
             expected = b""
             for key in (close, resume):
                 count = s.log().count("Connected")
                 replies.set()
                 raw(t, "\x1b[200~HEAD")
-                if tag == "R":
-                    expected += b"\x1b[200~"
-                    until(
-                        lambda expected=expected: result.read_bytes() == expected,
-                        "unacknowledged opening",
-                    )
-                else:
-                    time.sleep(0.45)
-                    assert result.read_bytes() == expected, result.read_bytes()
+                time.sleep(0.45)
+                assert result.read_bytes() == expected, result.read_bytes()
                 cut()
                 replies.clear()
                 until(lambda count=count: s.log().count("Connected") > count, "reconnect", timeout=15)
@@ -632,6 +655,8 @@ def parallel_detach(s, tag):
         t.wait_for("Rseed")
         switch(t, tag + "seed")
         t.wait_for("HISTORYEND")
+        raw(t, "\x02%echo SPLITDONE\r")
+        t.wait_for("│SPLITDONE")
         raw(t, "\x02z")
         t.wait_for("ZOOM")
         gate.clear()
@@ -650,6 +675,50 @@ def parallel_detach(s, tag):
             assert t.screen().count("corral:") == 1, t.screen()
         finally:
             gate.set()
+
+
+def last_session(action, visited):
+    # Start without seed's unplaced terminals so the final session really
+    # is the last item on this server.
+    with private() as s, wrapped(s, "--backend", "rex", "--backend", "herdr-core") as t:
+        t.wait_for("No sessions")
+        if visited:
+            switch(t, "rex")
+            raw(t, "\x02Cecho REMEMBER-$((7+7))\r")
+            t.wait_for("REMEMBER-14")
+        switch(t, "herdr-core")
+        t.wait_for("No sessions")
+        raw(t, "\x02Cecho ACTIVE-$((6+6))\r")
+        t.wait_for("ACTIVE-12")
+        raw(t, "\x02$api\r")
+        t.wait_for("api / ")
+        if action == "exit":
+            raw(t, "exit\r")
+        else:
+            raw(t, "\x02" + action)
+            t.wait_for("This also closes the session api")
+            t.screenshot(OUT / f"session-close-{action}-{visited}.png")
+            raw(t, "y")
+        t.wait_for("REMEMBER-14" if visited else "No sessions")
+        assert "EXITDONE" not in t.screen()
+        raw(t, "\x02d")
+        detached(t)
+        print("Last session", action, "cross-server" if visited else "empty", "passed", flush=True)
+
+
+def incomplete_native_paste(s, tag):
+    with wrapped(s, "--backend", backend(tag)) as t:
+        t.wait_for("HISTORYEND")
+        result = sink(s, t, bracketed=True)
+        raw(t, "\x1b[200~half")
+        t.wait_for("Collecting paste")
+        parent = int((Path(t.env["HOME"]) / "parent").read_text())
+        pid = int(Path(f"/proc/{parent}/task/{parent}/children").read_text().split()[0])
+        assert Path(f"/proc/{pid}/exe").resolve() == BINARY
+        os.kill(pid, signal.SIGTERM)
+        t.wait_for("EXITDONE")
+        t.wait_for("incomplete paste was not sent")
+        assert not result.read_bytes()
 
 
 def interrupt_detach(s, tag):
@@ -723,12 +792,14 @@ def ownership(s, tag):
         # A different client removes the destination between two chunks.
         raw(t, "first")
         t.wait_for("│$ first")
+        raw(t, "\x02")
+        t.wait_for("PREFIX")
         if tag == "H":
             update(s, lambda d: d["spaces"][0]["tabs"].pop(0))
         else:
             s.api("block.close", session_id=s.sid, block_id=s.bid)
         t.wait_for("Focus changed")
-        raw(t, "wrong\x1b[200~PASTED\x1b[201~\r")
+        raw(t, "vwrong\x1b[200~PASTED\x1b[201~\r")
         t.wait_for("discarded paste and typed input · ready")
         t.wait_for("ALTERNATE")
         assert "wrong" not in t.screen() and "PASTED" not in t.screen()
@@ -804,13 +875,39 @@ def startup():
             t.screenshot(OUT / "remember-rex.png")
             raw(t, "\x02d")
             detached(t)
+        # A fast fallback must never replace the remembered position on
+        # passive detach. Restore the late server only before interaction.
+        for action in ["idle", "detach", "pressed"]:
+            with proxy(s, "R") as (opts, gate, _):
+                gate.clear()
+                try:
+                    with wrapped(s, "--backend", "herdr-core", *opts) as t:
+                        t.wait_for("HISTORYEND")
+                        if action == "pressed":
+                            raw(t, "\x02?")
+                            t.wait_for("Help")
+                            raw(t, "\x1b")
+                        if action != "detach":
+                            gate.set()
+                            t.wait_for("Rseed")
+                            if action == "idle":
+                                t.wait_for("ALTERNATE")
+                            else:
+                                t.settle()
+                                assert "HISTORYEND" in t.screen()
+                        raw(t, "\x02d")
+                        detached(t)
+                finally:
+                    gate.set()
+            assert json.loads(position.read_text()) == saved
         position.unlink()
         s.api("session.focus_block", session_id=s.sid, block_id=s.ralt)
         with wrapped(s, "--backend", "rex", "--backend", "herdr-core") as t:
             t.wait_for("ALTERNATE")
             raw(t, "\x02d")
             detached(t)
-        # A slow saved server must never steal the selection later.
+        # With no saved position, a slow server must never steal selection.
+        position.unlink()
         with proxy(s, "R") as (opts, gate, _):
             gate.clear()
             with wrapped(s, "--backend", "herdr-core", *opts) as t:
@@ -878,7 +975,18 @@ if __name__ == "__main__":
             for ms in (0, 50, 200)
             for tag in "HR"
         )
-        futures.extend([pool.submit(startup), pool.submit(limited_files)])
+        futures.extend(
+            [
+                pool.submit(startup),
+                pool.submit(limited_files),
+                pool.submit(run, (incomplete_native_paste, "R")),
+            ]
+        )
+        futures.extend(
+            pool.submit(last_session, action, visited)
+            for action in ("x", "&", "exit")
+            for visited in (True, False)
+        )
         for f in futures:
             if e := f.exception():
                 print("FAIL", repr(e), flush=True)

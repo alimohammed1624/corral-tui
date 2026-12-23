@@ -8,8 +8,7 @@ use alacritty_terminal::{
     Term,
     event::{Event as VtEvent, EventListener, WindowSize},
     grid::{Dimensions, Grid as VtGrid, Scroll},
-    index::{Column, Line, Point, Side},
-    selection::{Selection, SelectionType},
+    index::{Column, Line, Point},
     term::{
         Config, Osc52, TermMode as Mode,
         cell::{Flags, LineLength},
@@ -255,6 +254,7 @@ struct PendingFrame {
     live: bool,
 }
 
+#[derive(Clone)]
 struct Snapshot {
     cells: Vec<Cell>,
     size: Size,
@@ -306,11 +306,21 @@ impl Palette {
     }
 }
 const HISTORY: usize = 5000;
-// Alacritty 0.26 leaves the high bit free. Track blanks created by a tab
-// or erasure separately from literal spaces. Moving a cell preserves its
-// provenance while overwriting one replaces the flags.
-const VIRTUAL_BLANK: Flags = Flags::from_bits_retain(1 << 15);
-const _: () = assert!(!Flags::all().intersects(VIRTUAL_BLANK));
+// Alacritty 0.26 leaves the high bit free. Printed spaces inherit the
+// template flag, while erased cells and unwritten padding start empty.
+const WRITTEN: Flags = Flags::from_bits_retain(1 << 15);
+const _: () = assert!(!Flags::all().intersects(WRITTEN));
+fn written_width(
+    row: &alacritty_terminal::grid::Row<alacritty_terminal::term::cell::Cell>,
+) -> usize {
+    let used = row.line_length().0;
+    row[..]
+        .iter()
+        .rposition(|c| c.flags.contains(WRITTEN))
+        .map_or(used, |last| used.max(last + 1))
+}
+pub(crate) type Hit = ((i32, u16), (i32, u16));
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CopyView {
     pub row: u16,
@@ -351,6 +361,7 @@ impl CopyView {
     }
 }
 pub struct Screen {
+    frozen: bool,
     vt: vt::State,
     palette: Palette,
     reverse: bool,
@@ -401,6 +412,7 @@ impl Screen {
         Self {
             palette,
             reverse: false,
+            frozen: false,
             vt: vt::State::default(),
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
@@ -420,6 +432,25 @@ impl Screen {
             size,
         }
     }
+    /// One read-only page and its history. The live parser, VT replies and
+    /// alternate buffer stay with the attached pane. Image bytes are shared.
+    pub(crate) fn freeze(&self) -> Self {
+        use vte::ansi::Handler;
+        let mut copy = Self::with_palette(self.size, self.palette.clone());
+        copy.frozen = true;
+        copy.reverse = self.reverse;
+        copy.snapshot = self.snapshot.clone();
+        copy.title.clone_from(&self.title);
+        *copy.term.grid_mut() = self.term.grid().clone();
+        copy.term.grid_mut().update_history(HISTORY);
+        for i in 0..259 {
+            if let Some(rgb) = self.term.colors()[i] {
+                copy.term.set_color(i, rgb);
+            }
+        }
+        copy.graphics = self.graphics.frozen(self.modes().alternate);
+        copy
+    }
     pub fn resize(&mut self, size: Size) {
         let size = bounded(size);
         if size == self.size {
@@ -429,7 +460,6 @@ impl Screen {
             // Term::resize always pulls history into the inactive primary
             // grid. Resize that page with the same rules as a visible one.
             // swap_alt clears the alternate grid on entry, so park its cells.
-            let selection = self.term.selection.take();
             let mut alternate = std::mem::replace(
                 self.term.grid_mut(),
                 alacritty_terminal::grid::Grid::new(1, 2, 0),
@@ -457,10 +487,9 @@ impl Screen {
             }
             self.graphics.scroll(shift, true);
             *self.term.grid_mut() = alternate;
-            self.term.selection = selection;
             return;
         }
-        if self.size.cols != size.cols {
+        if self.frozen || self.size.cols != size.cols {
             self.reflow(size);
             self.margins = 0..i32::from(size.rows);
             self.size = size;
@@ -485,7 +514,7 @@ impl Screen {
                 grid.scroll_up(&(Line(0)..Line(old)), n as usize);
                 added -= n;
             }
-            restore = Some((point, saved, offset, self.term.selection.take()));
+            restore = Some((point, saved, offset));
         } else if new > old {
             shift = -(new - old).min(self.term.history_size() as i32);
         } else if new < old {
@@ -499,13 +528,12 @@ impl Screen {
             }
         }
         self.term.resize(size);
-        if let Some((point, saved, offset, selection)) = restore {
+        if let Some((point, saved, offset)) = restore {
             let grid = self.term.grid_mut();
             grid.update_history(HISTORY);
             grid.saved_cursor.point.line = saved.line;
             grid.cursor.point.line = point.line;
             grid.scroll_display(Scroll::Delta(offset as i32 - grid.display_offset() as i32));
-            self.term.selection = selection;
         } else if shift > 0 {
             if point.line.0 < shift {
                 self.term.grid_mut().cursor.point = Point::default();
@@ -529,10 +557,17 @@ impl Screen {
         self.term.resize(size);
         let height = i32::from(size.rows);
         let width = size.columns();
+        // The copy grid has no incoming rows. Allow its existing cells to
+        // wrap beyond the live history limit when the viewport narrows.
+        let history = if self.frozen {
+            source.total_lines() * (source.columns() / (width - 1) + 1)
+        } else {
+            HISTORY
+        };
         let mut dest = VtGrid::<alacritty_terminal::term::cell::Cell>::new(
             size.screen_lines(),
             width,
-            HISTORY,
+            history,
         );
         let point = source.cursor.point;
         let last = (point.line.0 + 1..i32::from(self.size.rows))
@@ -579,7 +614,7 @@ impl Screen {
         for y in source.topmost_line().0..=last {
             let line = &mut source[Line(y)];
             let wraps = line[last_col].flags.contains(Flags::WRAPLINE);
-            let mut len = line.line_length().0;
+            let mut len = written_width(line);
             if len > 0
                 && len <= last_col.0
                 && line[Column(len - 1)].flags.contains(Flags::WIDE_CHAR)
@@ -598,7 +633,7 @@ impl Screen {
             // On both servers a continuation erased by ED/EL contributes
             // zero cells. A continuation containing typed spaces still
             // ends the logical line, keeping the next row separate.
-            if continuation && len == 0 && line[Column(0)].flags.contains(VIRTUAL_BLANK) {
+            if continuation && len == 0 {
                 continuation = false;
                 continue;
             }
@@ -664,50 +699,6 @@ impl Screen {
         self.graphics.scroll(top - old_top, false);
         *self.term.grid_mut() = dest;
     }
-    // Alacritty rotates its selection on every scroll (including at the
-    // history limit, where neither cursor position nor history length moves).
-    // Keep it installed only across a mutation. An erased or partially evicted
-    // range must not be clamped to unrelated text.
-    pub(crate) fn track_copy<T>(
-        &mut self,
-        view: &mut CopyView,
-        update: impl FnOnce(&mut Self) -> T,
-    ) -> (T, bool) {
-        let CopyView {
-            row,
-            anchor,
-            offscreen,
-            ..
-        } = view;
-        let cursor = i32::from(*row) + *offscreen - self.offset() as i32;
-        let mark = anchor.unwrap_or(cursor);
-        let start = cursor.min(mark);
-        let end = cursor.max(mark);
-        let mut span = Selection::new(
-            SelectionType::Simple,
-            Point::new(Line(start), Column(0)),
-            Side::Left,
-        );
-        span.update(Point::new(Line(end), self.term.last_column()), Side::Right);
-        self.term.selection = Some(span);
-        let result = update(self);
-        let Some(range) = self
-            .term
-            .selection
-            .take()
-            .and_then(|s| s.to_range(&self.term))
-        else {
-            return (result, false);
-        };
-        let (a, b) = (range.start.line.0, range.end.line.0);
-        if b - a != end - start {
-            return (result, false);
-        }
-        let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
-        *anchor = anchor.map(|_| other);
-        self.track_endpoint(target, row, offscreen);
-        (result, true)
-    }
     fn track_endpoint(&mut self, target: i32, row: &mut u16, offscreen: &mut i32) {
         if *offscreen == 0 {
             self.show_row(target, row);
@@ -744,8 +735,8 @@ impl Screen {
             .collect()
     }
     pub(crate) fn resize_copy(&mut self, size: Size, view: &mut CopyView) -> bool {
-        if bounded(size).cols == self.size.cols {
-            return self.track_copy(view, |s| s.resize(size)).1;
+        if bounded(size) == self.size {
+            return true;
         }
         let before = self.reflow_map();
         let CopyView {
@@ -779,7 +770,7 @@ impl Screen {
         }
         self.resize(size);
         let after = self.reflow_map();
-        let lost = if self.term.history_size() == HISTORY {
+        let lost = if !self.frozen && self.term.history_size() == HISTORY {
             before
                 .last()
                 .unwrap()
@@ -1042,51 +1033,12 @@ impl Screen {
                     let point = self.term.grid().cursor.point;
                     let before = point.line.0;
                     let alt = self.modes().alternate;
-                    if self.term.selection.is_some() {
-                        // Alacritty clamps endpoints to the region. This can
-                        // leave their distance unchanged even as selected
-                        // rows are replaced, particularly for a downward scroll.
-                        let top = self.margins.start;
-                        let end = self.margins.end;
-                        let scroll = match effect {
-                            Effect::Scroll(delta) => Some((top, delta)),
-                            Effect::Lines(delta) if self.margins.contains(&before) => {
-                                Some((before, delta))
-                            }
-                            Effect::Index if before + 1 == end => Some((top, 1)),
-                            Effect::ReverseIndex if before == top => Some((top, -1)),
-                            _ => None,
-                        };
-                        if let Some((first, delta)) = scroll {
-                            let lost = if delta < 0 {
-                                Line((end + delta).max(first))..Line(end)
-                            } else if first > 0 || alt {
-                                Line(first)..Line((first + delta).min(end))
-                            } else {
-                                Line(0)..Line(0)
-                            };
-                            if !lost.is_empty()
-                                && self
-                                    .term
-                                    .selection
-                                    .as_ref()
-                                    .is_some_and(|s| s.intersects_range(lost))
-                            {
-                                self.term.selection = None;
-                            }
-                        }
-                    }
                     if matches!(effect, Effect::Clear) {
                         self.term.grid_mut().cursor.input_needs_wrap = false;
                         // ED 2 erases the page in both servers. Alacritty's
                         // default also pushes at least one row to history.
                         self.parser.advance(&mut self.term, b"\x18");
                         self.term.grid_mut().reset_region(..);
-                        self.term.selection = self
-                            .term
-                            .selection
-                            .take()
-                            .filter(|s| !s.intersects_range(Line(0)..));
                     } else {
                         self.dispatch(effect, &chunk[n - 1..]);
                     }
@@ -1108,28 +1060,6 @@ impl Screen {
                                 .remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
                         }
                     }
-                    if matches!(effect, Effect::Erase(..))
-                        && self.term.grid()[point.line].line_length().0 == 0
-                    {
-                        self.term.grid_mut()[point.line][Column(0)]
-                            .flags
-                            .insert(VIRTUAL_BLANK);
-                    }
-                    if matches!(effect, Effect::Tab) {
-                        // Remember the actual tab expansion, even if a later
-                        // resize moves the tab across a soft wrap or tab stop.
-                        let grid = self.term.grid_mut();
-                        let end = grid.cursor.point;
-                        if end.line == point.line && grid[point].c == '\t' {
-                            for x in point.column.0 + 1..end.column.0 {
-                                let cell = &mut grid[point.line][Column(x)];
-                                if cell.c != ' ' {
-                                    break;
-                                }
-                                cell.flags.insert(VIRTUAL_BLANK);
-                            }
-                        }
-                    }
                     self.placement_effect(effect, before, alt);
                 } else if self.vt.uk_active() && observe.1 == Some('#') && chunk.ends_with(b"#") {
                     self.text(&chunk[..n - 1]);
@@ -1141,6 +1071,11 @@ impl Screen {
         }
     }
     fn text(&mut self, bytes: &[u8]) {
+        self.term.grid_mut().cursor.template.flags.insert(WRITTEN);
+        self.write_text(bytes);
+        self.term.grid_mut().cursor.template.flags.remove(WRITTEN);
+    }
+    fn write_text(&mut self, bytes: &[u8]) {
         if !self.graphics.has_placements() {
             self.parser.advance(&mut self.term, bytes);
             return;
@@ -1693,6 +1628,71 @@ impl Screen {
         view.offscreen += b - at;
         view.columns = Some((left, right));
     }
+    /// Search full logical lines, retaining cell boundaries for wide and
+    /// combining glyphs. There is no synthetic space at a soft wrap.
+    pub(crate) fn find_text(&self, query: &str) -> Vec<Hit> {
+        let mut matches = Vec::new();
+        if query.is_empty() {
+            return matches;
+        }
+        let mut text = String::new();
+        let mut cells = Vec::new();
+        let top = if self.snapshot.is_some() {
+            0
+        } else {
+            self.term.topmost_line().0
+        };
+        for y in top..i32::from(self.size.rows) {
+            if self.snapshot.is_some() {
+                let mut x = 0;
+                while x < self.size.cols {
+                    let cell = self.cell(x, y as u16, false);
+                    let w = cell_width(&cell.text).max(1) as u16;
+                    cells.push((text.len(), (y, x), x + w - 1));
+                    text.push_str(if cell.text.is_empty() {
+                        " "
+                    } else {
+                        &cell.text
+                    });
+                    x += w;
+                }
+            } else {
+                let row = &self.term.grid()[Line(y)];
+                for (x, cell) in row[..][..written_width(row)].iter().enumerate() {
+                    if cell
+                        .flags
+                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                    {
+                        continue;
+                    }
+                    let x = x as u16;
+                    cells.push((
+                        text.len(),
+                        (y, x),
+                        x + u16::from(cell.flags.contains(Flags::WIDE_CHAR)),
+                    ));
+                    text.push(cell.c);
+                    text.extend(cell.zerowidth().unwrap_or_default());
+                }
+            }
+            if !self.wrapped(y) {
+                let mut pos = 0;
+                for (start, _) in text.match_indices(query) {
+                    while pos + 1 < cells.len() && cells[pos + 1].0 <= start {
+                        pos += 1;
+                    }
+                    let first = cells[pos].1;
+                    while pos + 1 < cells.len() && cells[pos + 1].0 < start + query.len() {
+                        pos += 1;
+                    }
+                    matches.push((first, (cells[pos].1.0, cells[pos].2)));
+                }
+                cells.clear();
+                text.clear();
+            }
+        }
+        matches
+    }
     pub(crate) fn selected_text(&self, view: CopyView) -> String {
         let extent = self.selection_extent(view);
         let end = extent.location(self.offset());
@@ -1717,6 +1717,7 @@ impl Screen {
             return (start.max(0)..=end)
                 .map(|y| {
                     let mut result = String::new();
+                    let mut written = 0;
                     let mut x = 0;
                     while x < self.size.cols && (y != end || x <= right) {
                         let cell = self.cell(x, y as u16, false);
@@ -1727,10 +1728,14 @@ impl Screen {
                             } else {
                                 &cell.text
                             });
+                            if !cell.text.is_empty() {
+                                written = result.len();
+                            }
                         }
                         x += width;
                     }
-                    if explicit_end && y == end {
+                    if explicit_end {
+                        result.truncate(written);
                         result
                     } else {
                         result.trim_end_matches(' ').to_owned()
@@ -1756,10 +1761,10 @@ impl Screen {
             } else {
                 last.0 + 1
             };
-            // An explicit character selection includes the cells under
-            // the highlight, even beyond the last nonblank glyph.
-            let width = if explicit_end && y == end {
-                last.0 + 1
+            // Keep literal spaces at the end of an explicit selection.
+            // Blank cells beyond the program's output are padding.
+            let width = if explicit_end {
+                written_width(row)
             } else {
                 row.line_length().0
             };
@@ -1770,7 +1775,7 @@ impl Screen {
                 {
                     continue;
                 }
-                if tab && cell.flags.contains(VIRTUAL_BLANK) {
+                if tab && cell.c == ' ' && !cell.flags.contains(WRITTEN) {
                     continue;
                 }
                 tab = cell.c == '\t';
@@ -1778,7 +1783,9 @@ impl Screen {
                 text.extend(cell.zerowidth().unwrap_or_default());
             }
             if y < end && !row[last].flags.contains(Flags::WRAPLINE) {
-                text.truncate(text.trim_end_matches(' ').len());
+                if !explicit_end {
+                    text.truncate(text.trim_end_matches(' ').len());
+                }
                 text.push('\n');
                 tab = false;
             }

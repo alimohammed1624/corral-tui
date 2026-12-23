@@ -4,11 +4,74 @@
 use super::*;
 use crate::terminal::cell_width;
 
+#[derive(Default)]
+pub(super) struct Search {
+    pub(super) field: Option<Editor>,
+    query: String,
+    pub(super) backwards: bool,
+    pub(super) hits: Vec<crate::terminal::Hit>,
+}
+impl Search {
+    pub(super) fn refresh(&mut self, page: &Screen) {
+        self.hits = page.find_text(&self.query);
+    }
+    pub(super) fn status(&self, width: usize, offset: usize) -> String {
+        if let Some(field) = &self.field {
+            let dir = if self.backwards { '?' } else { '/' };
+            return format!(
+                " COPY · paused  {dir}{}",
+                field.display(width.saturating_sub(17))
+            );
+        }
+        if self.query.is_empty() {
+            format!(" COPY ↑{offset} · paused  Space mark  V lines  / ? find  y copy  q exit")
+        } else {
+            let count = match self.hits.len() {
+                0 => "No matches".into(),
+                1 => "1 match".into(),
+                n => format!("{n} matches"),
+            };
+            format!(
+                " COPY ↑{offset} · paused  {count}  n/N next/previous  {}",
+                self.query
+            )
+        }
+    }
+    fn jump(&self, s: &mut Screen, view: &mut CopyView, reverse: bool, first: bool) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let pos = (view.location(s.offset()), view.column);
+        let index = if reverse ^ self.backwards {
+            let n = self
+                .hits
+                .partition_point(|h| h.0 < pos || first && h.0 == pos);
+            n.checked_sub(1).unwrap_or(self.hits.len() - 1)
+        } else {
+            self.hits
+                .partition_point(|h| h.0 < pos || !first && h.0 == pos)
+                % self.hits.len()
+        };
+        let (row, col) = self.hits[index].0;
+        view.offscreen = 0;
+        view.column = col;
+        if row + (s.offset() as i32) < 0 || row + s.offset() as i32 >= i32::from(s.size.rows) {
+            view.row = s.size.rows / 2;
+            s.show_row(row, &mut view.row);
+        } else {
+            view.row = (row + s.offset() as i32) as u16;
+        }
+        view.extend(s.offset());
+    }
+}
+
 pub(super) struct Drag {
     id: Id,
     bounds: Rect,
     origin: (u16, u16),
     down: Position,
+    last: Position,
+    scroll_at: Instant,
     clicks: u8,
     in_copy: bool,
 }
@@ -67,13 +130,32 @@ fn word(screen: &Screen, x: u16, y: u16, forward: bool) -> u16 {
 }
 
 impl App {
-    fn copy_selection(&mut self, view: CopyView, mouse: bool) {
-        self.overlay = Overlay::None;
-        let Some(s) = self.focused_mut() else { return };
-        let text = s.selected_text(view);
-        if !mouse {
-            s.bottom();
+    pub(super) fn edit_search(&mut self, key: &input::Key) {
+        let Some(field) = self.search.field.as_mut() else {
+            return;
+        };
+        match field.key(key, false) {
+            Some(K::Esc) => self.search.field = None,
+            Some(K::Enter) => {
+                if !field.is_empty() {
+                    self.search.query = field.to_string();
+                }
+                self.search.field = None;
+                if let Overlay::Copy(view) = &mut self.overlay
+                    && let Some(s) = &mut self.frozen
+                {
+                    self.search.refresh(s);
+                    self.search.jump(s, view, false, true);
+                }
+            }
+            _ => {}
         }
+    }
+    fn copy_selection(&mut self, view: CopyView) {
+        self.search = Search::default();
+        self.overlay = Overlay::None;
+        let Some(s) = self.frozen.take() else { return };
+        let text = s.selected_text(view);
         if text.is_empty() {
             self.notice("Selection is empty · clipboard unchanged");
         } else {
@@ -82,7 +164,9 @@ impl App {
         }
     }
     pub(super) fn copy_key(&mut self, k: K, mut view: CopyView) {
-        let Some(s) = self.focused_mut() else { return };
+        let Some(s) = self.frozen.as_mut() else {
+            return;
+        };
         let max = s.size.rows - 1;
         let location = view.location(s.offset());
         if view.offscreen != 0 && !matches!(k, K::Char('y' | 'q' | ']') | K::Esc | K::Enter) {
@@ -92,10 +176,16 @@ impl App {
         let old = view.column;
         match k {
             K::Esc | K::Char('q' | ']') => {
-                s.bottom();
+                self.frozen = None;
+                self.search = Search::default();
                 return;
             }
-            K::Char('y') | K::Enter => return self.copy_selection(view, false),
+            K::Char('/' | '?') => {
+                self.search.field = Some(Editor::default());
+                self.search.backwards = k == K::Char('?');
+            }
+            K::Char('n' | 'N') => self.search.jump(s, &mut view, k == K::Char('N'), false),
+            K::Char('y') | K::Enter => return self.copy_selection(view),
             K::Char('k') | K::Up => {
                 if view.row > 0 {
                     view.row -= 1
@@ -152,7 +242,11 @@ impl App {
         if r.width <= 2 || r.height <= 2 {
             return;
         }
-        let Some(s) = self.screens.get(&id) else {
+        if !matches!(self.overlay, Overlay::Copy(_)) {
+            self.search = Search::default();
+            self.frozen = self.screens.get(&id).map(Screen::freeze);
+        }
+        let Some(s) = self.frozen.as_ref() else {
             return;
         };
         let mut origin = view::origin(s, r.width - 2, r.height - 2);
@@ -193,27 +287,32 @@ impl App {
             bounds,
             origin,
             down: pos,
+            last: pos,
+            scroll_at: Instant::now() + Duration::from_millis(350),
             clicks,
             in_copy,
         });
         self.overlay = Overlay::Copy(selection);
     }
     pub(super) fn move_selection(&mut self, pos: Position, release: bool) {
-        let Some(drag) = self.selection_drag.take() else {
+        let Some(mut drag) = self.selection_drag.take() else {
             return;
         };
         let Overlay::Copy(mut view) = self.overlay else {
             return;
         };
-        let Some(s) = self.screens.get(&drag.id) else {
+        let Some(s) = self.frozen.as_ref() else {
             return;
         };
         if self.focus.as_ref() != Some(&drag.id) {
             return;
         }
         let moved = drag.down != pos;
-        if moved {
+        // A stationary mouse-up after a scroll or reflow must use the
+        // tracked endpoint instead of reselecting the old screen position.
+        if pos != drag.last {
             self.clicks = None;
+            drag.last = pos;
             let r = drag.bounds;
             view.column =
                 (pos.x.saturating_sub(r.x).min(r.width - 1) + drag.origin.0).min(s.size.cols - 1);
@@ -227,13 +326,43 @@ impl App {
             self.selection_drag = Some(drag);
             self.overlay = Overlay::Copy(view);
         } else if moved || drag.clicks > 1 {
-            self.copy_selection(view, true);
+            self.copy_selection(view);
         } else if drag.in_copy {
             view.anchor = None;
             view.columns = None;
             self.overlay = Overlay::Copy(view);
         } else {
             self.overlay = Overlay::None;
+            self.frozen = None;
+        }
+    }
+    pub(super) fn scroll_drag(&mut self) {
+        let Some(drag) = &mut self.selection_drag else {
+            return;
+        };
+        let Overlay::Copy(view) = &mut self.overlay else {
+            return;
+        };
+        let Some(screen) = &mut self.frozen else {
+            return;
+        };
+        let now = Instant::now();
+        if now < drag.scroll_at || drag.last.y == drag.down.y {
+            return;
+        }
+        let delta = if drag.last.y <= drag.bounds.y {
+            1
+        } else if drag.last.y + 1 >= drag.bounds.bottom() {
+            -1
+        } else {
+            return;
+        };
+        drag.scroll_at = now + Duration::from_millis(55);
+        let before = screen.offset();
+        screen.scroll(delta);
+        if screen.offset() != before {
+            view.extend(screen.offset());
+            self.dirty = true;
         }
     }
     pub(super) fn cancel_selection(&mut self) {
@@ -242,6 +371,7 @@ impl App {
             && matches!(self.overlay, Overlay::Copy(_))
         {
             self.overlay = Overlay::None;
+            self.frozen = None;
         }
         self.clicks = None;
     }

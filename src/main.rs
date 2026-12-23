@@ -47,7 +47,7 @@ struct Cli {
     #[arg(long)]
     no_update_check: bool,
     /// Run private local Bash shells without connecting to any server
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["backend", "socket", "ssh"])]
     demo: bool,
     /// Select connections, e.g. herdr-core,local=rex (repeatable)
     #[arg(long, value_name = "[NAME=]KIND", value_delimiter = ',')]
@@ -97,12 +97,29 @@ fn xdg(var: &str, default: &str) -> Result<PathBuf> {
 impl Config {
     fn read() -> Result<Self> {
         let path = xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
-        match fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s)
-                .with_context(|| format!("Invalid configuration at {}", path.display())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
+        let read = || -> Result<Self> {
+            let mut file = match File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => file,
+                // A dangling symlink is a broken configuration, not a request for defaults.
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && fs::symlink_metadata(&path)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    return Ok(Self::default());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            anyhow::ensure!(file.metadata()?.is_file(), "expected a regular file");
+            let mut raw = String::new();
+            file.read_to_string(&mut raw)?;
+            Ok(toml::from_str(&raw)?)
+        };
+        read().with_context(|| format!("Invalid configuration at {}", path.display()))
     }
     fn key(&self) -> Result<char> {
         let value = self.prefix.to_ascii_lowercase();
@@ -385,36 +402,71 @@ fn setting(value: &str) -> std::result::Result<(String, String), String> {
         .ok_or_else(|| "expected NAME=VALUE".into())
 }
 
-fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
-    if cli.demo {
-        return Ok(vec![Box::new(Demo::default())]);
+fn connections(specs: &[String]) -> Result<Vec<(&str, &str)>> {
+    anyhow::ensure!(!specs.is_empty(), "Expected at least one backend");
+    let mut names = std::collections::HashSet::new();
+    let mut connections = Vec::new();
+    for spec in specs {
+        let (key, kind) = spec.split_once('=').unwrap_or((spec, spec));
+        if key.is_empty() || key.trim() != key || corral::clean(key) != key || !names.insert(key) {
+            bail!("Empty, invalid or duplicate connection name {key:?}")
+        }
+        if !matches!(kind, "herdr-core" | "rex") {
+            bail!("Unknown backend {kind:?}, expected herdr-core or rex")
+        }
+        connections.push((key, kind));
     }
-    let specs = if cli.backend.is_empty() {
-        &config.backends
-    } else {
-        &cli.backend
-    };
+    Ok(connections)
+}
+
+fn validate_settings<'a>(
+    connections: &[(&str, &str)],
+    source: &str,
+    settings: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in settings {
+        if !connections.iter().any(|(name, _)| *name == key) {
+            let (closest, _) = connections
+                .iter()
+                .min_by_key(|(name, _)| strsim::osa_distance(key, name))
+                .unwrap();
+            bail!("No backend named {key:?} in {source}. Did you mean {closest:?}?")
+        }
+        if !seen.insert(key) {
+            bail!("Duplicate {source} setting for {key:?}")
+        }
+        if value.trim().is_empty() || value.contains(char::is_control) {
+            bail!("Empty or invalid {source} value for {key:?}")
+        }
+        if matches!(source, "[ssh]" | "--ssh")
+            && (value.starts_with('-') || value.contains(char::is_whitespace))
+        {
+            bail!("Invalid SSH host for {key}")
+        }
+    }
+    Ok(())
+}
+
+fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
+    // Validate each source against its own connection list before applying overrides.
+    let mut specs = connections(&config.backends)?;
+    validate_settings(&specs, "[ssh]", &config.ssh)?;
+    validate_settings(&specs, "[sockets]", &config.sockets)?;
+    if !cli.backend.is_empty() {
+        specs = connections(&cli.backend)?;
+    }
+    validate_settings(&specs, "--ssh", cli.ssh.iter().map(|(k, v)| (k, v)))?;
+    validate_settings(&specs, "--socket", cli.socket.iter().map(|(k, v)| (k, v)))?;
     let mut sockets = config.sockets.clone();
     sockets.extend(cli.socket.iter().cloned());
     let mut ssh = config.ssh.clone();
     ssh.extend(cli.ssh.iter().cloned());
-    let mut names = std::collections::HashSet::new();
     let mut adapters: Vec<Box<dyn Backend>> = Vec::new();
-    for spec in specs {
-        let (key, kind) = spec.split_once('=').unwrap_or((spec, spec));
-        if key.trim().is_empty() || key.chars().any(char::is_control) || !names.insert(key) {
-            bail!("Empty, invalid or duplicate connection name {key:?}")
-        }
+    for (key, kind) in specs {
         let name = key.to_owned();
         let address = match (ssh.get(key), sockets.get(key)) {
             (Some(host), path) => {
-                if host.is_empty()
-                    || host.starts_with('-')
-                    || host.contains(char::is_whitespace)
-                    || host.contains(char::is_control)
-                {
-                    bail!("Invalid SSH host for {key}")
-                }
                 let socket = path
                     .filter(|p| p.starts_with('/') && !p.contains(':'))
                     .with_context(|| {
@@ -425,19 +477,22 @@ fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
                     socket: socket.clone(),
                 }
             }
-            (None, Some(path)) => Address::Socket(path.into()),
+            (None, Some(path)) => Address::Socket(match path.strip_prefix("~/") {
+                Some(rest) => env::home_dir()
+                    .context("Cannot expand ~/ without a home directory")?
+                    .join(rest.trim_start_matches('/')),
+                None => path.into(),
+            }),
             (None, None) => Address::Local,
         };
         adapters.push(match kind {
             "herdr-core" => Box::new(herdr::Herdr { name, address }),
             "rex" => Box::new(rex::Rex { name, address }),
-            _ => bail!("Unknown backend {kind:?}, expected herdr-core or rex"),
+            _ => unreachable!("validated by connections"),
         });
     }
-    for (key, _) in cli.ssh.iter().chain(&cli.socket) {
-        if !names.contains(key.as_str()) {
-            bail!("No backend named {key:?}")
-        }
+    if cli.demo {
+        return Ok(vec![Box::new(Demo::default())]);
     }
     Ok(adapters)
 }
@@ -518,6 +573,7 @@ impl Backlog {
             Request::Input(id, b) | Request::Pointer(id, b) | Request::AutomaticInput(id, b) => {
                 Some((id, b.len()))
             }
+            Request::Paste(id, text) => Some((id, text.len())),
             Request::FocusReport(id, _) => Some((id, 3)),
             _ => None,
         }
@@ -697,7 +753,7 @@ async fn run() -> Result<std::process::ExitCode> {
     let config = Config::read()?;
     let prefix = config.key()?;
     let adapters = register(&cli, &config)?;
-    let mut log = (cli.log || config.log).then(log_file).and_then(Result::ok);
+    let log = (cli.log || config.log).then(log_file).transpose();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("corral requires an interactive terminal")
     }
@@ -749,6 +805,10 @@ async fn run() -> Result<std::process::ExitCode> {
     let mut painter = Painter::default();
 
     let mut app = App::for_backends(&adapters, prefix, config.sidebar_width);
+    let mut log = log.unwrap_or_else(|e| {
+        app.notice(&format!("Cannot open log · {e}"));
+        None
+    });
     if let Ok(home) = env::var("HOME") {
         app.set_local_home(&home, |id| {
             cli.demo
@@ -947,7 +1007,10 @@ async fn run() -> Result<std::process::ExitCode> {
                         Event::Error(msg)=>writeln!(file,"backend {i} error {}",corral::clean(msg)),
                         _=>Ok(())
                     };
-                    if result.is_err(){log=None;}
+                    if let Err(e) = result {
+                        log = None;
+                        app.notice(&format!("Cannot write log · {e}"));
+                    }
                 }
                 if app.sending {
                     app.delivery_failed |= drains[i].observe(&event);
@@ -1077,12 +1140,15 @@ async fn run() -> Result<std::process::ExitCode> {
     Guard::restore();
     app.save_position();
     if app.delivery_failed
+        || app.paste_aborted
         || app.paste_outstanding()
         || app.unsent_releases()
         || app.waiting_for_input()
         || !clean
     {
-        let what = if app.paste_outstanding() {
+        let what = if app.paste_aborted {
+            "incomplete paste was not sent"
+        } else if app.paste_outstanding() {
             "paste may be unfinished, subsequent input may be missing"
         } else if app.unsent_releases() {
             "some key or mouse releases were not sent"
@@ -1167,7 +1233,7 @@ mod registration {
                                 assert_eq!(dest, id(owner));
                                 bytes.extend(data);
                             }
-                            Request::Rename(_, name) => {
+                            Request::Rename(_, name) | Request::RenameTab(_, name, _) => {
                                 assert_eq!(name, "界é");
                                 renamed = true;
                             }
@@ -1198,6 +1264,21 @@ mod registration {
             }
         }
     }
+    #[test]
+    fn native_paste_uses_the_same_backlog_and_stale_destination_limits_as_keys() {
+        let mut queue = Backlog::default();
+        let id = Id::new("rex", 1);
+        queue.push(Request::Paste(id.clone(), "é".into())).unwrap();
+        assert_eq!(queue.usage[&id], (1, 2));
+        assert!(
+            queue
+                .push(Request::Paste(id.clone(), "A".repeat(INPUT_BYTES)))
+                .is_err()
+        );
+        assert!(queue.invalidate(&Event::Stale(id, Some("offline".into()))));
+        assert!(queue.requests.is_empty() && queue.usage.is_empty());
+    }
+
     #[test]
     fn detach_idle_timeout_ignores_pty_output_and_total_time_is_bounded() {
         let mut drain = Drain::default();

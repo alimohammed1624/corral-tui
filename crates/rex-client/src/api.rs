@@ -443,9 +443,13 @@ impl Client {
             .map(|_| ())
     }
     pub async fn write(&self, sid: &str, bid: &str, text: &str) -> Result<()> {
-        self.terminal_call(sid, bid, "write", json!({"data":text}))
-            .await
-            .map(|_| ())
+        let reply = self
+            .terminal_call(sid, bid, "write", json!({"data":text}))
+            .await?;
+        if reply["bytes_written"].as_u64() != Some(text.len() as u64) {
+            return Err(Error::Protocol("incomplete terminal write"));
+        }
+        Ok(())
     }
     pub async fn size(&self, sid: &str, bid: &str) -> Result<Size> {
         Ok(serde_json::from_value(

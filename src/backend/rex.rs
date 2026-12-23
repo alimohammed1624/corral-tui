@@ -25,6 +25,9 @@ impl Backend for Rex {
             capabilities: Capabilities::all(),
         }
     }
+    fn native_paste(&self) -> bool {
+        true
+    }
     fn rename_limits(&self) -> RenameLimits {
         RenameLimits {
             session: Some(128),
@@ -55,7 +58,13 @@ impl Driver for Rex {
             Address::Socket(path) => api::Transport::unix(path),
             Address::Ssh { host, socket } => api::Transport::ssh(host, socket)?,
         };
-        let client = api::Client::connect_once(transport).await?;
+        let path = match &self.address {
+            Address::Ssh { socket, .. } => socket.into(),
+            _ => transport.local_path().await?.to_owned(),
+        };
+        let client = api::Client::connect_once(transport)
+            .await
+            .map_err(|e| server::connect_error(e.into(), &path))?;
         Ok(Box::new(Control {
             colors,
             name: self.name.clone(),
@@ -101,6 +110,32 @@ struct Divider {
     after: String,
     direction: api::Direction,
 }
+fn active_block(model: &api::Model, id: &Id) -> bool {
+    model
+        .sessions
+        .iter()
+        .flat_map(|s| &s.windows)
+        .flat_map(|w| &w.layers)
+        .any(|layer| {
+            layer.state.as_deref() != Some("minimized")
+                && layer.blocks.iter().any(|b| b.block_id == id.local)
+        })
+}
+
+fn layer_window<'a>(
+    model: &'a api::Model,
+    id: &Id,
+) -> Option<(&'a api::Session, &'a api::Window, &'a api::Layer)> {
+    model.sessions.iter().find_map(|s| {
+        s.windows.iter().find_map(|w| {
+            w.layers
+                .iter()
+                .find(|l| l.layer_id == id.local)
+                .map(|l| (s, w, l))
+        })
+    })
+}
+
 fn focused(model: &api::Model, sid: &str, bid: &str) -> bool {
     model
         .sessions
@@ -278,9 +313,14 @@ impl Control {
             .map(|b| pane(&self.name, b, self.completions.unread(bid)))
     }
     async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
-        self.publish_checked(tx, None).await
+        self.publish_checked(tx, None, None).await
     }
-    async fn publish_checked(&mut self, tx: &Sender<Event>, created: Option<&Id>) -> Result<()> {
+    async fn publish_checked(
+        &mut self,
+        tx: &Sender<Event>,
+        created: Option<&Id>,
+        restoring: Option<Id>,
+    ) -> Result<()> {
         let model = self.model.borrow_and_update().clone();
         let mut sessions = vec![];
         let mut limits = HashMap::new();
@@ -289,7 +329,47 @@ impl Control {
             .retain(|key| model.find_block(key).is_some());
         for (i, s) in model.sessions.iter().enumerate() {
             let mut tabs = vec![];
+            let mut minimized = vec![];
             for w in &s.windows {
+                // A minimized layer is an action in the switcher, never a
+                // live pane. Keep it separate from this window's split tree.
+                for layer in w
+                    .layers
+                    .iter()
+                    .filter(|l| l.state.as_deref() == Some("minimized"))
+                {
+                    limits.insert(
+                        Id::new(&self.name, &s.session_id),
+                        Capabilities::all() - Capabilities::CLOSE_SESSION,
+                    );
+                    limits.insert(
+                        Id::new(&self.name, &w.window_id),
+                        Capabilities::all() - Capabilities::CLOSE_TAB,
+                    );
+                    let Some(block) = layer
+                        .blocks
+                        .iter()
+                        .find(|b| b.creator_name == "com.superlogical.terminal")
+                    else {
+                        continue;
+                    };
+                    let mut id = Id::new(&self.name, &layer.layer_id);
+                    id.restore = true;
+                    limits.insert(id.clone(), Capabilities::FOCUS);
+                    let label = title(&[&block.label, &block.title, &w.label, "layer"]);
+                    minimized.push(Tab {
+                        id: Id::new(&self.name, format!("restore:{}", layer.layer_id)),
+                        title: format!("Minimized · {label}"),
+                        root: Layout::Leaf(Pane {
+                            id: id.clone(),
+                            title: format!("Restore {label}"),
+                            cwd: None,
+                            status: Agent::Idle,
+                            attention: false,
+                        }),
+                        focused: Some(id),
+                    });
+                }
                 for b in w.layers.iter().flat_map(|l| &l.blocks) {
                     let done = b
                         .programs
@@ -302,6 +382,7 @@ impl Control {
                 let mut roots = w
                     .layers
                     .iter()
+                    .filter(|l| l.state.as_deref() != Some("minimized"))
                     .filter_map(|l| self.project(&s.session_id, l, l.layout.as_ref()?));
                 let Some(mut root) = roots.next() else {
                     continue;
@@ -336,6 +417,7 @@ impl Control {
                     focused,
                 });
             }
+            tabs.extend(minimized);
             sessions.push(Session {
                 id: Id::new(&self.name, &s.session_id),
                 title: if placeholder("Session ", &s.label, &s.session_id) {
@@ -373,8 +455,35 @@ impl Control {
             _ => None,
         };
         tx.send(Event::Preferred(preferred)).await?;
+        // Always publish this revision, even when the layer was closed
+        // or lost focus during the restore. Otherwise borrow_and_update()
+        // would consume the removal and leave an obsolete placeholder.
+        let restore_failed = if let Some(old) = restoring {
+            let target = layer_window(&model, &old).and_then(|(_, window, layer)| {
+                let bid = window.focused_block_id.as_ref()?;
+                let id = Id::new(&self.name, bid);
+                (layer.blocks.iter().any(|b| &b.block_id == bid)
+                    && sessions
+                        .iter()
+                        .flat_map(|s| &s.tabs)
+                        .any(|tab| tab.root.panes().iter().any(|p| p.id == id)))
+                .then_some(id)
+            });
+            if let Some(new) = target {
+                tx.send(Event::Restoring(old, new)).await?;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         tx.send(Event::Tree(sessions)).await?;
         self.publish_turns(tx).await?;
+        ensure!(
+            !restore_failed,
+            "Layer disappeared or lost focus during restore"
+        );
         ensure!(present, "Created terminal disappeared");
         Ok(())
     }
@@ -410,7 +519,36 @@ impl Control {
             .map(|s| s.session_id.clone())
             .context("Session disappeared")
     }
+    async fn restore(&mut self, id: Id, tx: &Sender<Event>) -> Result<()> {
+        let sid = layer_window(&self.model.borrow(), &id)
+            .filter(|(_, _, layer)| layer.state.as_deref() == Some("minimized"))
+            .map(|(s, _, _)| s.session_id.clone())
+            .context("Layer is no longer minimized")?;
+        self.client
+            .call(
+                "session.set_layer_state",
+                serde_json::json!({
+                    "session_id": sid, "layer_id": id.local, "state": "normal", "focus": true
+                }),
+            )
+            .await?;
+        let mut model = self.model.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            model.wait_for(|m| {
+                layer_window(m, &id)
+                    .is_none_or(|(_, _, layer)| layer.state.as_deref() != Some("minimized"))
+            }),
+        )
+        .await
+        .context("Timed out restoring layer")??;
+        self.publish_checked(tx, None, Some(id)).await
+    }
     async fn claim(&mut self, id: &Id, focus: bool) -> Result<()> {
+        ensure!(
+            active_block(&self.model.borrow(), id),
+            "Block hidden or removed"
+        );
         let s = self.streams.get_mut(id).context("Block not attached")?;
         ensure!(!s.data.interrupted(), "Stale pane, input not sent");
         if !s.visible {
@@ -515,16 +653,8 @@ impl Control {
         let new_session = matches!(kind, Creation::Session);
         let (session, blocks) = match kind {
             Creation::Session => {
-                let model = self.model.borrow().clone();
-                let mut n = model.sessions.len() + 1;
-                while model
-                    .sessions
-                    .iter()
-                    .any(|s| s.label == format!("session {n}"))
-                {
-                    n += 1;
-                }
-                let created = c.create(&format!("session {n}")).await?;
+                // Let Rex allocate its unique label in the creating transaction.
+                let created = c.create("").await?;
                 (
                     created.session_id,
                     created
@@ -592,7 +722,7 @@ impl Control {
         };
         let (seen, data) = tokio::join!(async { wait.await.map(|r| r.map(drop)) }, prepare);
         seen.context("Timed out waiting for created terminal")??;
-        self.publish_checked(tx, Some(&id)).await?;
+        self.publish_checked(tx, Some(&id), None).await?;
         if let Some(data) = data? {
             self.prepared = Some((
                 id.clone(),
@@ -626,7 +756,17 @@ impl Control {
                     self.publish(tx).await?;
                 }
             }
+            Attach(id, desired) | Visibility(id, Some(desired)) if id.restore => {
+                tx.send(Event::Terminal(id.clone(), Output::Reset(desired)))
+                    .await?;
+                server::bytes(tx, &id, b"Press Enter to restore this layer".to_vec(), true).await?;
+            }
+            Focus(id) if id.restore => self.restore(id, tx).await?,
             Attach(id, desired) => {
+                ensure!(
+                    active_block(&self.model.borrow(), &id),
+                    "Block hidden or removed"
+                );
                 let sid = self.session(&id)?;
                 if !self.streams.values().any(|stream| stream.sid == sid) {
                     c.attach(&sid).await?;
@@ -691,6 +831,10 @@ impl Control {
                 }
             }
             Visibility(id, Some(size)) | Resize(id, size) => {
+                ensure!(
+                    active_block(&self.model.borrow(), &id),
+                    "Block hidden or removed"
+                );
                 let s = self
                     .streams
                     .get_mut(&id)
@@ -730,10 +874,11 @@ impl Control {
                 self.claim(&id, true).await?;
             }
             FocusReport(id, gained) => {
-                if let Some(s) = self
-                    .streams
-                    .get_mut(&id)
-                    .filter(|s| s.visible && !s.data.interrupted())
+                if active_block(&self.model.borrow(), &id)
+                    && let Some(s) = self
+                        .streams
+                        .get_mut(&id)
+                        .filter(|s| s.visible && !s.data.interrupted())
                 {
                     // Rex's initial focus follows the session's active block.
                     // Owning a grid does not change it. The first Out on a
@@ -756,6 +901,36 @@ impl Control {
                     s.focus_known = true;
                 }
             }
+            Paste(id, text) => {
+                self.claim(&id, false).await?;
+                let stream = self
+                    .streams
+                    .get(&id)
+                    .filter(|s| s.visible)
+                    .context("Pane unavailable, paste not sent")?;
+                ensure!(!stream.data.interrupted(), "Stale pane, paste not sent");
+                ensure!(
+                    active_block(&self.model.borrow(), &id),
+                    "Block hidden, paste not sent"
+                );
+                requests.pasting = true;
+                match self
+                    .client
+                    .input(&stream.sid, &id.local, api::Input::Paste { text: &text })
+                    .await
+                {
+                    Err(e @ (api::Error::Timeout | api::Error::Disconnected)) => {
+                        return Err(e.into());
+                    }
+                    result => {
+                        requests.pasting = false;
+                        if matches!(result, Err(api::Error::TooLarge)) {
+                            anyhow::bail!("Paste exceeds Rex message limit · nothing pasted");
+                        }
+                        result?;
+                    }
+                }
+            }
             Input(id, data) | Pointer(id, data) => {
                 if typed {
                     self.claim(&id, false).await?;
@@ -764,26 +939,19 @@ impl Control {
                     anyhow::bail!("Pane unavailable, input not sent");
                 };
                 ensure!(!stream.data.interrupted(), "Stale pane, input not sent");
+                ensure!(
+                    active_block(&self.model.borrow(), &id),
+                    "Block hidden, input not sent"
+                );
                 let sid = &stream.sid;
                 if !typed && let Some(mouse) = legacy_mouse(&data) {
                     return Ok(self.client.input(sid, &id.local, mouse).await?);
                 }
-                let mut text = std::str::from_utf8(&data).context("Rex requires UTF-8 input")?;
+                let text = std::str::from_utf8(&data).context("Rex requires UTF-8 input")?;
                 if typed {
                     requests.writing(&id, &data);
                 }
-                while !text.is_empty() {
-                    let mut n = text.len().min(8192);
-                    while !text.is_char_boundary(n) {
-                        n -= 1
-                    }
-                    ensure!(!stream.data.interrupted(), "Stale pane, input interrupted");
-                    self.client.write(sid, &id.local, &text[..n]).await?;
-                    text = &text[n..];
-                    if !text.is_empty() {
-                        requests.progress(tx).await?;
-                    }
-                }
+                self.client.write(sid, &id.local, text).await?;
             }
             Create(..) => unreachable!("handled by serve"),
             Close {
@@ -829,17 +997,15 @@ impl Control {
                 }
                 result?;
             }
-            Rename(target, label) => match target {
-                Target::Session(id) => c.set_label(&id.local, &label).await?,
-                Target::Tab(id) => {
-                    c.set_window_label(&self.session(&id)?, &id.local, &label)
-                        .await?
-                }
-                Target::Pane(id) => {
-                    c.set_block_label(&self.session(&id)?, &id.local, &label)
-                        .await?
-                }
-            },
+            RenameTab(id, label, _) | Rename(Target::Tab(id), label) => {
+                c.set_window_label(&self.session(&id)?, &id.local, &label)
+                    .await?
+            }
+            Rename(Target::Session(id), label) => c.set_label(&id.local, &label).await?,
+            Rename(Target::Pane(id), label) => {
+                c.set_block_label(&self.session(&id)?, &id.local, &label)
+                    .await?
+            }
             Divider(id, ratio) => {
                 let d = self.dividers.get(&id).context("Divider disappeared")?;
                 let view = c.view(&d.sid).await?;
@@ -847,6 +1013,7 @@ impl Control {
                     view.windows
                         .iter()
                         .flat_map(|w| &w.layers)
+                        .filter(|l| l.state.as_deref() != Some("minimized"))
                         .filter_map(|l| l.layout.as_ref())
                         .any(|root| has_split(root, &d.split, &id.local)),
                     "Divider changed, review and try again"
@@ -905,7 +1072,7 @@ impl Live for Control {
         loop {
             rx.discard(tx, |id| {
                 self.streams.get(id).is_some_and(|s| !s.data.interrupted())
-                    && self.model.borrow().find_block(&id.local).is_some()
+                    && active_block(&self.model.borrow(), id)
             })
             .await?;
             tokio::select! {

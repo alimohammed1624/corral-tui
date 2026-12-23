@@ -2,6 +2,16 @@
 
 ## [0.1.1]
 
+- herdr-core panes close when their programs exit. A failed program shows
+  its exit code. Closing the last tab also closes its space, and the
+  confirmation names the session.
+- Concurrent session creations get distinct default names.
+- Restore a minimized Rex layer from Switch or press Enter on its tab.
+- Rex receives each paste as a single event, including on slow connections.
+- Misspelled connection names in settings now produce an error and suggest
+  a matching name when available.
+- Light themes mark the active pane more clearly. The tab bar counts hidden
+  tabs, and the server name stays visible with the sidebar hidden.
 - Typing stays out of other terminals when a pane disappears or a Switch search finds nothing.
 - Rename preserves changes made by someone else while the prompt is open.
 - Closing a tab returns to the previously used tab.

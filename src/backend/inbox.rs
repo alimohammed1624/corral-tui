@@ -36,6 +36,7 @@ pub(super) fn input(req: &Request) -> Option<(&Id, usize)> {
         Request::Input(id, b) | Request::Pointer(id, b) | Request::AutomaticInput(id, b) => {
             Some((id, b.len()))
         }
+        Request::Paste(id, text) => Some((id, text.len())),
         Request::FocusReport(id, _) => Some((id, 3)),
         _ => None,
     }

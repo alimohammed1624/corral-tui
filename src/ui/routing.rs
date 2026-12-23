@@ -5,6 +5,7 @@ use super::*;
 
 const OPEN: &[u8] = b"\x1b[200~";
 const CLOSE: &[u8] = b"\x1b[201~";
+const NATIVE_LIMIT: usize = 1024 * 1024 - 512;
 const MAX_DESTINATIONS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +21,7 @@ pub(super) enum Stroke {
     Start,
     Text(String),
     End,
+    Abort,
 }
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ pub(super) struct Routing {
     pub(super) discard_line: bool,
     held: HashMap<Destination, Queue>,
     pub(super) paste: Option<Destination>,
+    native: HashMap<Id, String>,
     bracketed: HashSet<Id>,
     // Sending a marker and knowing that the peer accepted it are separate
     // events. Never infer the latter from a successful channel send.
@@ -83,11 +86,12 @@ impl Routing {
             .chain(self.releases.keys())
     }
     fn discard(&mut self, dst: &Destination) -> bool {
+        let collecting = matches!(dst, Destination::Pane(id) if self.native.remove(id).is_some());
         if self.paste.as_ref() == Some(dst) {
             self.paste = None;
         }
         let Some(queue) = self.held.remove(dst) else {
-            return false;
+            return collecting;
         };
         for stroke in queue.strokes {
             if let Stroke::Then(token, _) = stroke {
@@ -150,6 +154,9 @@ impl Routing {
 }
 
 impl App {
+    pub(super) fn collecting_paste(&self) -> bool {
+        !self.route.native.is_empty()
+    }
     pub(super) fn uncertain_paste(&self) -> bool {
         self.focus
             .as_ref()
@@ -243,7 +250,7 @@ impl App {
             self.outbox.push((self.active, req));
         }
     }
-    fn reserve_creation(&mut self) -> Option<u64> {
+    pub(super) fn reserve_creation(&mut self) -> Option<u64> {
         if self.route.creations.len() >= MAX_DESTINATIONS {
             self.notice("Too many pending creations");
             return None;
@@ -338,7 +345,13 @@ impl App {
                     Target::Session(id) | Target::Tab(id) | Target::Pane(id) => id,
                 };
                 if server.allows(id, cap) && server.allows(target_id, cap) {
-                    self.outbox.push((i, Request::Rename(target, name)));
+                    let req = match target {
+                        Target::Tab(tab) => {
+                            Request::RenameTab(tab, name, HashSet::from([id.clone()]))
+                        }
+                        _ => Request::Rename(target, name),
+                    };
+                    self.outbox.push((i, req));
                 } else {
                     self.notice(server.restriction(cap));
                 }
@@ -772,13 +785,92 @@ impl App {
             self.command(KeyEvent::new(key, Mod::NONE));
         }
     }
+    // If the whole bracketed paste is still local, send it in a single
+    // stream frame. Only a start already flushed needs a separate ACK and
+    // the recovery prompt in case of interruption.
+    fn join_paste(&mut self, id: &Id) -> bool {
+        let Some(count) = self.route.pending_open.get_mut(id) else {
+            return false;
+        };
+        let [
+            ..,
+            (_, Request::Input(start, open)),
+            (_, Request::Input(target, body)),
+        ] = self.outbox.as_mut_slice()
+        else {
+            return false;
+        };
+        if start != id
+            || target != id
+            || open != OPEN
+            || body.len() + OPEN.len() + CLOSE.len() > 65536
+        {
+            return false;
+        }
+        open.append(body);
+        open.extend_from_slice(CLOSE);
+        self.outbox.pop();
+        *count -= 1;
+        if *count == 0 {
+            self.route.pending_open.remove(id);
+        }
+        true
+    }
+    fn refuse_paste(&mut self) {
+        self.delivery_failed |= self.sending;
+        self.notice("Paste exceeds Rex limit (about 1 MB encoded) · nothing pasted");
+    }
     fn deliver(&mut self, i: usize, id: &Id, stroke: Stroke) {
-        let screen = self.screens.get_mut(id).unwrap();
+        if self.servers[i].native_paste {
+            match stroke {
+                Stroke::Start => {
+                    self.route.native.insert(id.clone(), String::new());
+                    return;
+                }
+                Stroke::Text(chunk) => {
+                    if let Some(text) = self.route.native.get_mut(id) {
+                        if text.len() + chunk.len() <= NATIVE_LIMIT {
+                            text.push_str(&chunk);
+                        } else {
+                            self.route.native.remove(id);
+                            self.refuse_paste();
+                        }
+                    }
+                    return;
+                }
+                Stroke::End => {
+                    if let Some(text) = self.route.native.remove(id) {
+                        // Include JSON escaping. Reserve space for Rex's
+                        // envelope, session and block UUIDs and request ID.
+                        // The client also checks the actual negotiated limit.
+                        if serde_json::to_vec(&text).unwrap().len() > NATIVE_LIMIT {
+                            self.refuse_paste();
+                        } else if !text.is_empty() {
+                            self.screens.get_mut(id).unwrap().bottom();
+                            self.outbox.push((i, Request::Paste(id.clone(), text)));
+                        }
+                    }
+                    return;
+                }
+                Stroke::Abort => {
+                    self.route.native.remove(id);
+                    self.delivery_failed = true;
+                    self.notice("Interrupted paste · nothing pasted");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let screen = self.screens.get(id).unwrap();
         let modes = screen.modes();
+        let scroll = match &stroke {
+            Stroke::Key(k) => !k.modifier_only() && k.kind != KeyEventKind::Release,
+            Stroke::Text(_) => true,
+            _ => false,
+        };
         let bytes = match stroke {
             Stroke::Then(..) | Stroke::Rename(..) => return self.dependent(i, id, stroke),
             Stroke::Key(mut key) => {
-                screen.bottom();
                 if key.kind == KeyEventKind::Release
                     && let Some(held) = self.route.keys.get_mut(id)
                 {
@@ -815,8 +907,8 @@ impl App {
                     input::paste(&text, Modes::default())
                 }
             }
-            Stroke::End => {
-                if !self.route.bracketed.remove(id) {
+            Stroke::End | Stroke::Abort => {
+                if !self.route.bracketed.remove(id) || self.join_paste(id) {
                     return;
                 }
                 CLOSE.to_vec()
@@ -824,6 +916,9 @@ impl App {
         };
         if bytes.is_empty() {
             return;
+        }
+        if scroll {
+            self.screens.get_mut(id).unwrap().bottom();
         }
         if !matches!(bytes.as_slice(), OPEN | CLOSE)
             && let Some((j, Request::Input(target, data))) = self.outbox.last_mut()

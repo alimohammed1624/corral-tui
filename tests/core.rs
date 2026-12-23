@@ -572,11 +572,10 @@ fn prompt_tracks_contents_and_original_version() {
         assert!(render(&mut app).contains("Cancelled"));
         key(&mut app, 'y');
         app.input(Input::Key(KeyEvent::new(KeyCode::Enter, Mod::NONE)));
-        assert!(
-            !app.outbox
-                .iter()
-                .any(|(_, r)| matches!(r, Request::Close { .. } | Request::Rename(..)))
-        );
+        assert!(!app.outbox.iter().any(|(_, r)| matches!(
+            r,
+            Request::Close { .. } | Request::Rename(..) | Request::RenameTab(..)
+        )));
     }
     let mut app = tree_app(1);
     prefix(&mut app);
@@ -775,7 +774,7 @@ fn prompt_ignores_automatic_titles_focus_order_and_rename_edits() {
         if rename {
             app.input(Input::Key(KeyEvent::new(KeyCode::Enter, Mod::NONE)));
             assert!(
-                matches!(app.outbox.last(),Some((0,Request::Rename(_,text))) if text=="continuous")
+                matches!(app.outbox.last(),Some((0,Request::Rename(_,text) | Request::RenameTab(_,text,_))) if text=="continuous")
             );
         } else {
             key(&mut app, 'y');
@@ -1194,16 +1193,18 @@ fn confirmation_requires_visible_prompt_even_after_resize() {
                 answer(&mut app);
             }
         }
-        assert!(
-            !app.outbox
-                .iter()
-                .any(|(_, r)| matches!(r, Request::Rename(..) | Request::Close { .. }))
-        );
+        assert!(!app.outbox.iter().any(|(_, r)| matches!(
+            r,
+            Request::Rename(..) | Request::RenameTab(..) | Request::Close { .. }
+        )));
         render(&mut app);
         answer(&mut app);
         assert!(matches!(
             app.outbox.last(),
-            Some((0, Request::Close { .. } | Request::Rename(..)))
+            Some((
+                0,
+                Request::Close { .. } | Request::Rename(..) | Request::RenameTab(..)
+            ))
         ));
     }
 }
@@ -1262,7 +1263,7 @@ fn creation_follows_only_the_returned_id_and_preserves_input_across_navigation()
 }
 
 #[test]
-fn copy_tracks_history_reflow_and_reports_eviction() {
+fn paused_copy_survives_history_reflow_and_live_eviction() {
     let mut app = tree_app(1);
     let emit = |app: &mut App, text: &str| {
         app.event(
@@ -1294,13 +1295,17 @@ fn copy_tracks_history_reflow_and_reports_eviction() {
     );
     prefix(&mut app);
     key(&mut app, '[');
-    for k in ['g', 'V', 'j'] {
+    for k in ['g', 'V', 'j', 'j', 'j'] {
         key(&mut app, k)
     }
     emit(&mut app, &"new\r\n".repeat(5100));
-    assert!(render(&mut app).contains("evicted"));
+    assert!(render(&mut app).contains("paused"));
     key(&mut app, 'y');
-    assert!(app.clipboard.is_none());
+    let copied = STANDARD.decode(app.clipboard.take().unwrap()).unwrap();
+    assert_eq!(
+        String::from_utf8(copied).unwrap(),
+        format!("{}\nsecond", "x".repeat(60))
+    );
 }
 
 #[test]
@@ -1616,9 +1621,21 @@ fn incarnation(exited: bool, stamp: u64) -> Vec<Session> {
 }
 #[test]
 fn frozen_exit_preserves_zoom_copy_and_cancels_prompts_for_all_targets() {
+    let divided = |exited, stamp| {
+        let mut tree = incarnation(exited, stamp);
+        let tab = &mut tree[0].tabs[1];
+        tab.root = Layout::Split {
+            id: Id::new("demo", "divider"),
+            axis: Axis::Columns,
+            ratio: 500,
+            first: Box::new(tab.root.clone()),
+            second: Box::new(pane(4)),
+        };
+        tree
+    };
     for modal in *b"[x&Xr,$" {
         let mut app = tree_app(2);
-        app.event(0, Event::Tree(incarnation(false, 1)));
+        app.event(0, Event::Tree(divided(false, 1)));
         tty_bytes(&mut app, b"\x02n\x02z");
         render(&mut app);
         let live = app.focused_id().unwrap().clone();
@@ -1629,7 +1646,7 @@ fn frozen_exit_preserves_zoom_copy_and_cancels_prompts_for_all_targets() {
         tty_bytes(&mut app, &[2, modal]);
         render(&mut app);
         app.outbox.clear();
-        app.event(0, Event::Tree(incarnation(true, 1)));
+        app.event(0, Event::Tree(divided(true, 1)));
         assert!(app.focused_id().unwrap().exited);
         assert_eq!(app.focused_id().unwrap().local, "2");
         if modal == b'[' {
@@ -1647,13 +1664,16 @@ fn frozen_exit_preserves_zoom_copy_and_cancels_prompts_for_all_targets() {
         assert!(!app.waiting_for_input());
         tty_bytes(&mut app, &[2, modal]);
         render(&mut app);
-        app.event(0, Event::Tree(incarnation(false, 2)));
+        app.event(0, Event::Tree(divided(false, 2)));
         let view = render(&mut app);
         assert!(view.contains("Esc or Enter to dismiss"), "{modal}");
         assert!(!view.contains("last output"));
         assert!(!app.outbox.iter().any(|(_, r)| matches!(
             r,
-            Request::Input(..) | Request::Close { .. } | Request::Rename(..)
+            Request::Input(..)
+                | Request::Close { .. }
+                | Request::Rename(..)
+                | Request::RenameTab(..)
         )));
     }
 }
@@ -1971,7 +1991,10 @@ fn protected_pane_explains_refused_commands() {
         );
         assert!(!app.outbox.iter().any(|(_, r)| matches!(
             r,
-            Request::Create(..) | Request::Close { .. } | Request::Rename(..)
+            Request::Create(..)
+                | Request::Close { .. }
+                | Request::Rename(..)
+                | Request::RenameTab(..)
         )));
     }
 }
@@ -2047,7 +2070,7 @@ fn autocomplete_and_rename_treat_pasted_and_typed_unicode_equally() {
     assert!(!render(&mut app).contains("character limit"));
     tty_bytes(&mut app, b"\r");
     assert!(
-        matches!(app.outbox.last(),Some((_,Request::Rename(_,s))) if s.chars().count()==210 && s.contains("ABC"))
+        matches!(app.outbox.last(),Some((_,Request::RenameTab(_,s,_))) if s.chars().count()==210 && s.contains("ABC"))
     );
 }
 #[test]
@@ -2272,7 +2295,7 @@ fn dependent_creation_waits_for_prior_input_and_fails_as_a_chain() {
         app.event(0, Event::Created(1, Ok(Id::new("demo", 2))));
         render(&mut app);
         assert!(
-            matches!(&app.outbox[..],[..,(_,Request::Rename(Target::Tab(tab),name)),(_,Request::Input(dst,bytes)),(_,Request::Create(2,Creation::Split(parent,Axis::Columns)))] if tab.local=="tab2" && name=="build" && dst==parent && dst.local=="2" && bytes==b"A")
+            matches!(&app.outbox[..],[..,(_,Request::RenameTab(tab,name,_)),(_,Request::Input(dst,bytes)),(_,Request::Create(2,Creation::Split(parent,Axis::Columns)))] if tab.local=="tab2" && name=="build" && dst==parent && dst.local=="2" && bytes==b"A")
         );
         app.event(0, Event::Tree(sessions(3)));
         app.event(0, Event::Created(2, Ok(Id::new("demo", 3))));
@@ -2569,7 +2592,8 @@ fn explicit_reselection_claims_size_but_automatic_focus_and_noop_moves_do_not() 
         assert_eq!(claims(&app), 0);
         tty_bytes(&mut app, b"\x02z\x02\x1b[C\x02o\x02n\x029");
         app.event(0, Event::Tree(sessions(1)));
-        assert!(render(&mut app).contains("ZOOM"));
+        let status = render(&mut app);
+        assert!(status.contains("No tab 9") && !status.contains("ZOOM"));
         assert_eq!(claims(&app), 0);
         tty_bytes(&mut app, data.as_bytes());
         render(&mut app);
@@ -2604,7 +2628,7 @@ fn rename_and_switch_share_grapheme_and_word_editing() {
         tty_bytes(&mut app, keys.as_bytes());
         tty_bytes(&mut app, b"\r");
         assert!(
-            matches!(app.outbox.last(),Some((_,Request::Rename(_,s))) if s==expected),
+            matches!(app.outbox.last(),Some((_,Request::RenameTab(_,s,_))) if s==expected),
             "{keys:?} -> {:?}",
             app.outbox.last()
         );
@@ -2716,6 +2740,8 @@ fn remembered_position_matches_identity_then_tab_then_session_and_ignores_bad_st
     assert!(!raw.contains("work") && !raw.contains("shell"));
     for (case, n, expected) in [
         ("exact", 3, 2),
+        ("moved pane", 3, 2),
+        ("moved session", 3, 2),
         ("missing pane", 3, 8),
         ("missing tab", 1, 1),
         ("missing session", 3, 3),
@@ -2724,10 +2750,14 @@ fn remembered_position_matches_identity_then_tab_then_session_and_ignores_bad_st
         publish(&mut app, 0, sessions(3), "first", 3);
         assert!(app.focused_id().is_none());
         let mut tree = sessions(n);
-        if case == "missing pane" {
+        if case == "moved pane" {
+            tree[0].tabs[1].root = pane(8);
+            tree[0].tabs[2].root = pane(2);
+        }
+        if case == "missing pane" || case == "missing session" {
             tree[0].tabs[1].root = pane(8);
         }
-        if case == "missing session" {
+        if case == "missing session" || case == "moved session" {
             tree[0].id.local = "changed".into();
         }
         publish(&mut app, 1, tree, "demo", 3);
@@ -2991,7 +3021,7 @@ fn rename_is_noop_when_untouched_and_handles_external_changes_and_empty_defaults
         assert!(render(&mut app).contains("changed elsewhere"));
         tty_bytes(&mut app, b"\r");
         let renamed = app.outbox.iter().find_map(|(_, r)| {
-            if let Request::Rename(_, s) = r {
+            if let Request::Rename(_, s) | Request::RenameTab(_, s, _) = r {
                 Some(s.as_str())
             } else {
                 None
@@ -3037,4 +3067,414 @@ fn unreadable_layout_rejects_edits_and_narrow_switch_keeps_identifiers() {
         frame.contains("tab 1 · pane 1") && frame.contains("tab 1 · pane 2"),
         "{frame}"
     );
+}
+
+#[test]
+fn paused_selection_copies_the_text_seen_before_rewrite() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for mouse in [true, false] {
+        for change in [true, false] {
+            let mut app = tree_app(1);
+            let emit = |app: &mut App, data: &[u8]| {
+                app.event(
+                    0,
+                    Event::Terminal(Id::new("demo", 1), Output::Live(data.to_vec())),
+                )
+            };
+            emit(&mut app, b"before_token  stable\r");
+            app.clipboard = Some(STANDARD.encode("original"));
+            if mouse {
+                tty_bytes(&mut app, b"\x1b[<0;26;3M\x1b[<32;37;3M");
+            } else {
+                tty_bytes(&mut app, b"\x02igvlllllllllll");
+            }
+            assert!(render(&mut app).contains("COPY"));
+            emit(&mut app, b"\x1b[1;15H\x1b[Kother");
+            assert!(!render(&mut app).contains("cancelled"));
+            if change {
+                emit(&mut app, b"\x1b[Hafter__token");
+                assert!(render(&mut app).contains("before_token"));
+            } else {
+                app.input(Input::Resize(62, 22));
+                app.event(0, Event::Size(Id::new("demo", 1), Size::new(9, 15)));
+                emit(&mut app, b"\x1b[15;1H\r\nmore");
+                render(&mut app);
+            }
+            if mouse {
+                tty_bytes(&mut app, b"\x1b[<0;37;3m");
+            } else {
+                key(&mut app, 'y');
+            }
+            let data = STANDARD.decode(app.clipboard.take().unwrap()).unwrap();
+            assert_eq!(
+                String::from_utf8(data).unwrap(),
+                "before_token",
+                "mouse={mouse}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pending_prefix_does_not_split_fallback_pane() {
+    let mut app = tree_app(2);
+    prefix(&mut app);
+    assert!(render(&mut app).contains("PREFIX"));
+    let mut tree = sessions(2);
+    tree[0].tabs.remove(0);
+    app.event(0, Event::Tree(tree));
+    assert!(!render(&mut app).contains("PREFIX"));
+    app.outbox.clear();
+    std::thread::sleep(std::time::Duration::from_millis(510));
+    key(&mut app, 'v');
+    assert!(render(&mut app).contains("discarded typed input"));
+    assert!(
+        !app.outbox
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Input(..) | Request::Create(..)))
+    );
+}
+
+#[test]
+fn reused_tab_cancels_rename_even_if_replaced_in_steps() {
+    for staged in [false, true] {
+        let mut app = tree_app(1);
+        tty_bytes(&mut app, b"\x02told-name");
+        render(&mut app);
+        let mut tree = sessions(1);
+        if staged {
+            tree[0].tabs[0].root = split();
+            app.event(0, Event::Tree(tree.clone()));
+            assert!(render(&mut app).contains("Rename"));
+        }
+        tree[0].tabs[0].root = pane(2);
+        app.event(0, Event::Tree(tree));
+        assert!(render(&mut app).contains("Rename target disappeared"));
+        tty_bytes(&mut app, b"\r");
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Rename(..) | Request::RenameTab(..)))
+        );
+    }
+}
+
+#[test]
+fn duplicate_session_names_display_and_search_by_number() {
+    let mut tree = sessions(2);
+    let tab = tree[0].tabs.remove(1);
+    tree.push(Session {
+        id: Id::new("demo", "another"),
+        title: "work".into(),
+        tabs: vec![tab],
+    });
+    let mut app = tree_app(1);
+    app.event(0, Event::Tree(tree));
+    let frame = render(&mut app);
+    assert!(frame.contains("session 1 · work") && frame.contains("session 2 · work"));
+    tty_bytes(&mut app, b"\x02wsession 2");
+    let frame = render(&mut app);
+    assert!(frame.matches("session 2 · work").count() >= 2, "{frame}");
+    tty_bytes(&mut app, b"\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+    for k in b"$,rx&X" {
+        tty_bytes(&mut app, &[2, *k]);
+        let frame = render(&mut app);
+        assert!(frame.matches("session 2").count() >= 2, "{frame}");
+        app.input(Input::Key(KeyEvent::new(KeyCode::Esc, Mod::NONE)));
+    }
+}
+
+#[test]
+fn minimised_destinations_only_receive_input_after_explicit_restoration() {
+    for action in ["enter", "navigate", "error", "mouse", "switch"] {
+        let mut app = tree_app(1);
+        let mut tree = sessions(2);
+        let Layout::Leaf(p) = &mut tree[0].tabs[1].root else {
+            unreachable!()
+        };
+        p.id.restore = true;
+        let old = p.id.clone();
+        app.event(0, Event::Tree(tree.clone()));
+        app.event(
+            0,
+            Event::Limits([(old.clone(), Capabilities::FOCUS)].into()),
+        );
+        app.outbox.clear();
+        tty_bytes(&mut app, b"\x02n");
+        assert!(render(&mut app).contains("Minimised"));
+        tty_bytes(&mut app, b"x\x1b[200~bad\x1b[201~");
+        assert!(render(&mut app).contains("Enter to restore"));
+        assert!(!app.outbox.iter().any(|(_, r)| matches!(
+            r,
+            Request::Focus(_) | Request::Input(..) | Request::Paste(..)
+        )));
+        match action {
+            "switch" => {
+                tty_bytes(&mut app, b"\x02wshell2");
+                render(&mut app);
+                tty_bytes(&mut app, b"\r");
+            }
+            "mouse" => tty_bytes(&mut app, b"\x1b[<0;32;4M\x1b[<0;32;4m"),
+            _ => tty_bytes(&mut app, b"\r"),
+        }
+        assert!(render(&mut app).contains("Restoring pane"), "{action}");
+        assert_eq!(
+            app.outbox
+                .iter()
+                .filter(|(_, r)| matches!(r,Request::Focus(id) if *id==old))
+                .count(),
+            1
+        );
+        tty_bytes(&mut app, b"held");
+        if action == "error" {
+            app.event(0, Event::Error("denied".into()));
+            assert!(render(&mut app).contains("Restore failed"));
+            assert!(!app.waiting_for_input());
+            assert!(input_bytes(&app, 2).is_empty());
+            continue;
+        }
+        if action == "navigate" {
+            tty_bytes(&mut app, b"\x02p");
+        }
+        tree[0].tabs[1].root = pane(3);
+        app.event(0, Event::Restoring(old, Id::new("demo", 3)));
+        app.event(0, Event::Tree(tree));
+        render(&mut app);
+        render(&mut app);
+        assert_eq!(
+            app.focused_id(),
+            Some(&Id::new("demo", if action == "navigate" { 1 } else { 3 })),
+            "{action}"
+        );
+        assert_eq!(input_bytes(&app, 3), b"held", "{action}");
+        assert!(input_bytes(&app, 1).is_empty());
+    }
+}
+
+#[test]
+fn pane_numbers_resize_and_prefix_control_c_are_local_commands() {
+    let mut app = tree_app(1);
+    let mut tree = sessions(1);
+    tree[0].tabs[0].root = split();
+    app.event(0, Event::Tree(tree));
+    render(&mut app);
+    app.outbox.clear();
+    tty_bytes(&mut app, b"\x02\x03\x02q");
+    assert!(render(&mut app).contains("Select pane") && !app.quit);
+    tty_bytes(&mut app, b"2\x02\x1b[1;5D\x02\x1b[1;5C");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+    let cuts = app
+        .outbox
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Request::Divider(id, ratio) if id.local == "3" => Some(76 * u32::from(*ratio) / 1000),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(cuts, [37, 39]);
+    assert!(
+        !app.outbox
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Input(..) | Request::Create(..)))
+    );
+}
+
+#[test]
+fn switch_prioritises_an_exact_name_over_scattered_or_prefix_matches() {
+    let mut app = tree_app(1);
+    let mut tree = sessions(4);
+    for (t, title) in tree[0]
+        .tabs
+        .iter_mut()
+        .zip(["debug", "prefix db", "dbserver", "db"])
+    {
+        t.title = title.into();
+    }
+    app.event(0, Event::Tree(tree));
+    tty_bytes(&mut app, b"\x02wdb");
+    render(&mut app);
+    tty_bytes(&mut app, b"\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 4)));
+}
+
+#[test]
+fn copy_search_navigates_matches_and_honours_prefix_and_interrupt() {
+    let mut app = tree_app(1);
+    app.event(
+        0,
+        Event::Terminal(
+            Id::new("demo", 1),
+            Output::Live(b"first token\r\nsecond token\r\nlast".to_vec()),
+        ),
+    );
+    for (query, expected) in [
+        ("g/token\r", "first token"),
+        ("g/token\rn", "second token"),
+        ("g/token\rnN", "first token"),
+        ("G?token\r", "second token"),
+    ] {
+        tty_bytes(&mut app, b"\x02[");
+        render(&mut app);
+        tty_bytes(&mut app, query.as_bytes());
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .any(|cell| cell.bg == Color::Yellow)
+        );
+        assert!(render(&mut app).contains("2 matches"));
+        tty_bytes(&mut app, b"Vy");
+        assert_eq!(
+            STANDARD.decode(app.clipboard.take().unwrap()).unwrap(),
+            expected.as_bytes()
+        );
+    }
+    tty_bytes(&mut app, b"\x02[/partial\x03");
+    assert!(!render(&mut app).contains("COPY"));
+    tty_bytes(&mut app, b"\x02[\x02d");
+    assert!(app.quit);
+}
+
+#[test]
+fn wheel_offset_survives_modifiers_and_focus_until_typing() {
+    let mut app = tree_app(2);
+    let data = (1..80)
+        .map(|i| format!("row{i:02}\r\n"))
+        .collect::<String>();
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(data.into_bytes())),
+    );
+    tty_bytes(&mut app, b"\x1b[<64;40;8M");
+    assert!(!render(&mut app).contains("row79"));
+    tty_bytes(&mut app, b"\x1b[57442;5u\x1b[57442;1:3u");
+    assert!(!render(&mut app).contains("row79"));
+    tty_bytes(&mut app, b"\x02n");
+    render(&mut app);
+    tty_bytes(&mut app, b"\x02p");
+    assert!(!render(&mut app).contains("row79"));
+    tty_bytes(&mut app, b"x");
+    assert!(render(&mut app).contains("row79"));
+}
+
+#[test]
+fn remembered_zoom_returns_only_for_a_divided_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    for (first, divided) in [(true, true), (false, true), (false, false)] {
+        let mut app = hosts(&["demo"]);
+        app.restore_position(dir.path().into(), &["demo=rex".into()]);
+        let mut tree = sessions(1);
+        if divided {
+            tree[0].tabs[0].root = split();
+        }
+        publish(&mut app, 0, tree, "demo", 1);
+        render(&mut app);
+        if first {
+            tty_bytes(&mut app, b"\x02z");
+            app.save_position();
+        }
+        assert_eq!(render(&mut app).contains("ZOOM"), divided);
+    }
+}
+
+#[test]
+fn last_session_returns_to_the_last_visited_live_pane_or_stays_empty() {
+    for requested in [false, true] {
+        for visited in [false, true] {
+            let mut app = hosts(&["local", "other", "offline"]);
+            for (i, name) in ["local", "other", "offline"].into_iter().enumerate() {
+                publish(&mut app, i, sessions(2), name, 1);
+            }
+            render(&mut app);
+            if visited {
+                for target in ["other", "offline", "local"] {
+                    tty_bytes(&mut app, format!("\x02w{target} tab 2").as_bytes());
+                    render(&mut app);
+                    tty_bytes(&mut app, b"\r");
+                    render(&mut app);
+                    assert_eq!(app.focused_id(), Some(&Id::new(target, 2)));
+                }
+                app.event(2, Event::Connection(Connection::Reconnecting));
+            }
+            if requested {
+                tty_bytes(&mut app, b"\x02X");
+                assert!(render(&mut app).contains("Close session?"));
+                tty_bytes(&mut app, b"y");
+                assert!(
+                    app.outbox
+                        .iter()
+                        .any(|(_, r)| matches!(r, Request::Close { .. }))
+                );
+            }
+            app.event(0, Event::Tree(vec![]));
+            let frame = render(&mut app);
+            assert!(!app.quit);
+            if visited {
+                assert_eq!(app.focused_id(), Some(&Id::new("other", 2)));
+                if !requested {
+                    tty_bytes(&mut app, b"tail");
+                    assert!(render(&mut app).contains("discarded typed input"));
+                }
+            } else {
+                assert!(
+                    app.focused_id().is_none() && frame.contains("No sessions"),
+                    "{frame}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn close_warning_tracks_the_session_and_cancels_if_the_effect_changes() {
+    let session = Id::new("demo", "session");
+    for (key, id) in [(b'x', Id::new("demo", 1)), (b'&', Id::new("demo", "tab1"))] {
+        for change in ["unchanged", "removed", "added", "changed", "disconnect"] {
+            let mut app = tree_app(1);
+            let closing = || Event::ClosingSessions([(id.clone(), session.clone())].into());
+            if change != "added" {
+                app.event(0, closing());
+            }
+            app.event(0, Event::Tree(sessions(1)));
+            tty_bytes(&mut app, &[2, key]);
+            assert_eq!(
+                render(&mut app).contains("This also closes the session work"),
+                change != "added"
+            );
+            match change {
+                "removed" => (),
+                "changed" => app.event(
+                    0,
+                    Event::ClosingSessions([(id.clone(), Id::new("demo", "other"))].into()),
+                ),
+                "disconnect" => {
+                    app.event(0, closing());
+                    app.event(0, Event::Connection(Connection::Reconnecting));
+                    app.event(0, Event::Connection(Connection::Connected));
+                }
+                _ => app.event(0, closing()),
+            }
+            app.event(0, Event::Tree(sessions(1)));
+            assert_eq!(
+                render(&mut app).contains("Cancelled"),
+                change != "unchanged"
+            );
+            tty_bytes(&mut app, b"y");
+            assert_eq!(
+                app.outbox
+                    .iter()
+                    .any(|(_, r)| matches!(r, Request::Close { .. })),
+                change == "unchanged"
+            );
+            if change == "disconnect" {
+                tty_bytes(&mut app, &[13, 2, key]);
+                let frame = render(&mut app);
+                assert!(frame.contains("Close ") && !frame.contains("also closes"));
+            }
+        }
+    }
 }

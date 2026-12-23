@@ -26,9 +26,18 @@ struct Saved {
     session: Key,
     tab: Option<Key>,
     pane: Option<Key>,
+    #[serde(default)]
+    zoomed: bool,
 }
 impl Saved {
     fn find(&self, server: &Server) -> Option<Id> {
+        // A pane can move without changing identity. Its previous parent
+        // is only a fallback if the exact incarnation is no longer present.
+        if let Some(pane) = &self.pane
+            && let Some(p) = server.panes().find(|p| Key::from(&p.id) == *pane)
+        {
+            return Some(p.id.clone());
+        }
         let session = server
             .sessions
             .iter()
@@ -40,23 +49,22 @@ impl Saved {
         let Some(tab) = tab else {
             return Some(session_focus(session));
         };
-        tab.root
-            .panes()
-            .into_iter()
-            .find(|p| self.pane.as_ref() == Some(&Key::from(&p.id)))
-            .map(|p| p.id.clone())
-            .or_else(|| tab_focus(tab))
+        tab_focus(tab)
     }
 }
 
 #[derive(Default)]
 pub(super) struct PositionState {
+    // Newest first across all connections. IDs carry their namespace.
+    pub(super) recent: Vec<Id>,
     saved: Option<Saved>,
     kinds: Vec<String>,
     dir: Option<PathBuf>,
     deadline: Option<Instant>,
     checkpoint: Option<Instant>,
     acted: bool,
+    restore_by: Option<Instant>,
+    pub(super) user_position: bool,
 }
 const FILE: &str = "position.json";
 const MAX: u64 = 16384;
@@ -86,6 +94,18 @@ impl App {
         self.position.checkpoint = Some(Instant::now() + Duration::from_secs(15));
         if let Some(i) = self.saved_server() {
             self.active = i;
+            self.position.restore_by = Some(Instant::now() + Duration::from_secs(10));
+        }
+    }
+    fn restore_zoom(&mut self, i: usize, id: &Id) {
+        if let Some(saved) = &self.position.saved
+            && saved.zoomed
+            && let Some((_, tab)) = self.servers[i].locate(id)
+            && matches!(tab.root, Layout::Split { .. })
+            && (saved.pane.as_ref() == Some(&Key::from(id))
+                || saved.tab.as_ref() == Some(&Key::from(&tab.id)))
+        {
+            self.zoomed.insert(tab.id.clone());
         }
     }
     fn saved_server(&self) -> Option<usize> {
@@ -96,7 +116,11 @@ impl App {
             .position(|(server, kind)| server.host.id == saved.connection && kind == &saved.kind)
     }
     pub fn save_position(&mut self) {
-        if self.local_demo || self.initial_selection {
+        if self.local_demo
+            || self.initial_selection
+            || self.focus.as_ref().is_some_and(|id| id.restore)
+            || (!self.position.user_position && self.position.saved.is_some())
+        {
             return;
         }
         let Some(dir) = &self.position.dir else {
@@ -115,6 +139,7 @@ impl App {
             session: Key::from(&session.id),
             pane: tab.as_ref().and(self.focus.as_ref()).map(Key::from),
             tab,
+            zoomed: self.zoomed(),
         };
         if fs::create_dir_all(dir).is_err() {
             return;
@@ -125,7 +150,13 @@ impl App {
         if serde_json::to_writer(file.as_file_mut(), &saved).is_ok()
             && file.as_file().metadata().is_ok_and(|m| m.len() <= MAX)
         {
-            let _ = file.persist(dir.join(FILE));
+            if self.position.user_position {
+                let _ = file.persist(dir.join(FILE));
+            } else {
+                // A passive first visit may create a preference, but must
+                // never replace one written by another client.
+                let _ = file.persist_noclobber(dir.join(FILE));
+            }
         }
     }
     pub(super) fn position_tick(&mut self) {
@@ -142,7 +173,27 @@ impl App {
     // Wait only when a higher-priority candidate is still connecting.
     // A keystroke commits the current choice immediately. Never jump back.
     pub(super) fn choose_initial(&mut self, acted: bool) {
+        if acted {
+            self.position.restore_by = None;
+        }
         if !self.initial_selection {
+            if let Some(deadline) = self.position.restore_by {
+                if Instant::now() >= deadline {
+                    self.position.restore_by = None;
+                } else if let Some(i) = self.saved_server()
+                    && self.servers[i].loaded
+                    && let Some(id) = self
+                        .position
+                        .saved
+                        .as_ref()
+                        .and_then(|s| s.find(&self.servers[i]))
+                {
+                    self.position.restore_by = None;
+                    self.restore_zoom(i, &id);
+                    self.set_selection(i, Some(id), false);
+                    self.dirty = true;
+                }
+            }
             return;
         }
         let loaded = |s: &Server| s.loaded && matches!(s.connection, Connection::Connected);
@@ -177,6 +228,7 @@ impl App {
             return;
         }
         let (i, target) = if let Some((i, id)) = restored {
+            self.restore_zoom(i, &id);
             (i, Some(id))
         } else {
             let i = if self.position.acted && loaded(&self.servers[self.active]) {
@@ -199,6 +251,9 @@ impl App {
                 .or_else(|| server.sessions.first().map(session_focus));
             (i, target)
         };
+        if saved.is_some_and(|i| loaded(&self.servers[i])) {
+            self.position.restore_by = None;
+        }
         self.initial_selection = false;
         self.set_selection(i, target, false);
         self.dirty = true;
@@ -208,7 +263,12 @@ impl App {
 impl Server {
     /// Match the last visit at each level. With no history use the
     /// neighbouring item at the removed item's position, then the one before.
-    pub(super) fn fallback(&self, old: &[Session], focus: Option<&Id>) -> Option<Id> {
+    pub(super) fn fallback(
+        &self,
+        old: &[Session],
+        focus: Option<&Id>,
+        recent: &[Id],
+    ) -> Option<Id> {
         let si = old
             .iter()
             .position(|s| {
@@ -236,18 +296,14 @@ impl Server {
                     .iter()
                     .position(|p| Some(&p.id) == focus)
                     .unwrap_or(0);
-                if let Some(p) = self
-                    .recent
-                    .iter()
-                    .find(|id| panes.iter().any(|p| p.id == **id))
-                {
+                if let Some(p) = recent.iter().find(|id| panes.iter().any(|p| p.id == **id)) {
                     return Some(p.clone());
                 }
                 return panes
                     .get(pi.min(panes.len().saturating_sub(1)))
                     .map(|p| p.id.clone());
             }
-            if let Some(p) = self.recent.iter().find(|id| {
+            if let Some(p) = recent.iter().find(|id| {
                 s.tabs
                     .iter()
                     .any(|t| t.root.panes().iter().any(|p| p.id == **id))
@@ -260,10 +316,14 @@ impl Server {
                 .and_then(tab_focus)
                 .or_else(|| Some(s.id.clone()));
         }
-        self.recent.first().cloned().or_else(|| {
-            self.sessions
-                .get(si.min(self.sessions.len().saturating_sub(1)))
-                .map(session_focus)
-        })
+        recent
+            .iter()
+            .find(|id| id.backend == self.host.id)
+            .cloned()
+            .or_else(|| {
+                self.sessions
+                    .get(si.min(self.sessions.len().saturating_sub(1)))
+                    .map(session_focus)
+            })
     }
 }

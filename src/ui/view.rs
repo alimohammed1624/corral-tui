@@ -23,6 +23,36 @@ fn luminance(rgb: [u8; 3]) -> f64 {
     });
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
+fn contrast(rgb: [u8; 3], bg: f64) -> f64 {
+    let fg = luminance(rgb);
+    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+}
+
+// Keep the terminal's cyan. If necessary, shade or tint it just enough
+// to distinguish the focused outline, independently of the title text.
+fn focus_color(rgb: [u8; 3], bg: f64) -> Color {
+    if contrast(rgb, bg) >= 3.0 {
+        let [r, g, b] = rgb;
+        return Color::Rgb(r, g, b);
+    }
+    let end = if bg > 0.18 { 0.0 } else { 255.0 };
+    let mix = |n: u16| {
+        rgb.map(|v| (f64::from(v) + (end - f64::from(v)) * f64::from(n) / 255.).round() as u8)
+    };
+    let mut low = 0;
+    let mut high = 255;
+    while low < high {
+        let mid = (low + high) / 2;
+        if contrast(mix(mid), bg) < 3.0 {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    let [r, g, b] = mix(low);
+    Color::Rgb(r, g, b)
+}
+
 impl App {
     fn label_style(&self, style: Style) -> Style {
         let Some(bg) = self.palette.rgb(257).map(luminance) else {
@@ -35,10 +65,7 @@ impl App {
             Some(Color::DarkGray) => 8,
             _ => 256,
         };
-        let readable = |rgb: &[u8; 3]| {
-            let fg = luminance(*rgb);
-            (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5
-        };
+        let readable = |rgb: &[u8; 3]| contrast(*rgb, bg) >= 4.5;
         // Prefer the role's own colour, then its bright/dark counterpart,
         // then the configured text colour. An explicit RGB also avoids
         // terminals that silently map bold indexed colours to a brighter slot.
@@ -61,6 +88,39 @@ impl App {
         }
     }
 }
+fn hidden_width(count: usize) -> usize {
+    count
+        .checked_ilog10()
+        .map_or(0, |digits| digits as usize + 2)
+}
+
+// Grow a contiguous window from the selected tab, budgeting for both
+// hidden counts before adding a neighbour. Never show a partial neighbour.
+fn visible_tabs(widths: &[usize], selected: usize, budget: usize) -> std::ops::Range<usize> {
+    let mut range = selected..selected + 1;
+    let mut used = widths[selected];
+    loop {
+        let mut options = [
+            range.start.checked_sub(1),
+            (range.end < widths.len()).then_some(range.end),
+        ];
+        if selected - range.start > range.end - selected - 1 {
+            options.reverse();
+        }
+        let Some(next) = options.into_iter().flatten().find(|&n| {
+            used + widths[n]
+                + hidden_width(range.start.min(n))
+                + hidden_width(widths.len() - range.end.max(n + 1))
+                <= budget
+        }) else {
+            return range;
+        };
+        used += widths[next];
+        range.start = range.start.min(next);
+        range.end = range.end.max(next + 1);
+    }
+}
+
 fn tail(text: &str, width: usize) -> &str {
     let mut start = text.len();
     for (index, _) in text.grapheme_indices(true).rev() {
@@ -70,6 +130,22 @@ fn tail(text: &str, width: usize) -> &str {
         start = index;
     }
     &text[start..]
+}
+fn head(text: &str, width: usize) -> &str {
+    let mut used = 0;
+    for (i, g) in text.grapheme_indices(true) {
+        used += g.width();
+        if used > width {
+            return &text[..i];
+        }
+    }
+    text
+}
+fn abbreviate(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    format!("{}…", head(text, width.saturating_sub(1)))
 }
 fn directory(path: &str, width: usize) -> String {
     if width < 2 || path.is_empty() {
@@ -91,8 +167,12 @@ fn muted() -> Style {
 impl App {
     fn border(&self, f: &mut Frame, area: Rect, title: &str, focused: bool) {
         let style = self.label_style(if focused { accent() } else { muted() });
+        let border = match (focused, self.palette.rgb(6), self.palette.rgb(257)) {
+            (true, Some(cyan), Some(bg)) => style.fg(focus_color(cyan, luminance(bg))),
+            _ => style,
+        };
         let block = Block::bordered()
-            .border_style(style)
+            .border_style(border)
             .title(format!(" {} ", clean(title)).set_style(style));
         f.render_widget(block, area);
     }
@@ -313,22 +393,53 @@ impl App {
                 |s| format!("corral · {}", s.host.title),
             );
             self.border(f, body, &title, true);
-            self.line(f, inner(body), &info, Style::default());
-            if body.height > 3 {
+            // Long socket paths should still be visible in a narrow terminal.
+            // Reserve the last available line for the quit/switch hint.
+            let mut row = inner(body);
+            let info = clean(&info);
+            let mut rest = info.as_str();
+            while !rest.is_empty() {
+                let mut line = head(rest, usize::from(row.width));
+                if line.len() < rest.len()
+                    && row.height > 2
+                    && let Some(end) = line.rfind([' ', '/'])
+                    && end > 0
+                {
+                    // Prefer whole words and path components when wrapping.
+                    let split = if line[..end].ends_with(' ') {
+                        end
+                    } else {
+                        end + 1
+                    };
+                    line = &line[..split];
+                }
+                self.line(f, row, line, Style::default());
+                row.y += 1;
+                row.height -= 1;
+                if row.height <= 1 {
+                    break;
+                }
+                rest = &rest[line.len()..];
+            }
+            if row.height > 0 {
                 self.quit_hint = self.can_quit_empty() && body.width >= 11;
                 self.line(
                     f,
-                    Rect::new(body.x + 1, body.y + 2, body.width - 2, 1),
-                    if self.quit_hint {
-                        "q to quit · Run corral --demo for a local shell"
-                    } else {
-                        "Use prefix w to switch · prefix d to detach"
+                    row,
+                    match (self.quit_hint, row.width) {
+                        (true, 46..) => "q to quit · Run corral --demo for a local shell",
+                        (true, _) => "q to quit",
+                        (false, 42..) => "Use prefix w to switch · prefix d to detach",
+                        (false, _) => "Prefix w to switch",
                     },
                     muted(),
                 )
             }
         } else {
             self.panes(f);
+            if self.numbered.is_some() {
+                self.draws.clear();
+            }
             if matches!(self.overlay, Overlay::Copy(..)) {
                 self.presented = true;
             }
@@ -413,7 +524,7 @@ impl App {
                     selected = lines.len();
                 }
                 lines.push((
-                    format!("   {}", s.title),
+                    format!("   {}", host.session_label(s)),
                     Style::default().bold(),
                     i,
                     Some(session_focus(s)),
@@ -560,20 +671,40 @@ impl App {
             let title = format!(" {} {} ", n + 1, clean(&t.title));
             items.push((title, tab_focus(t)));
         }
-        let cap = bar.width.min(32);
-        let width = |s: &str| (s.width() as u16).min(cap);
-        let mut start = selected;
-        let mut total = width(&items[selected].0);
-        while start > 0 && total + width(&items[start - 1].0) < bar.width {
-            start -= 1;
-            total += width(&items[start].0)
-        }
+        let widths: Vec<_> = items.iter().map(|(s, _)| s.width().min(32)).collect();
+        let range = visible_tabs(&widths, selected, usize::from(bar.width));
+        let left = range.start;
+        let right = items.len() - range.end;
+        // On an exceptionally narrow bar, the current tab number wins.
+        let number = (selected + 1).to_string();
+        let room = bar.width.saturating_sub(number.len() as u16 + 1);
+        let marker = |n| hidden_width(n) as u16;
         let mut x = bar.x;
-        for (n, (title, id)) in items.into_iter().enumerate().skip(start) {
-            if x >= bar.right() {
-                break;
+        if marker(left) + marker(right) <= room {
+            if left > 0 {
+                let r = Rect::new(x, 0, marker(left), 1);
+                self.line(f, r, &format!("‹{left}"), muted());
+                self.links.push((r, self.active, items[left - 1].1.clone()));
+                x += r.width;
             }
-            let r = Rect::new(x, 0, width(&title).min(bar.right() - x), 1);
+            if right > 0 {
+                bar.width -= marker(right);
+                let r = Rect::new(bar.right(), 0, marker(right), 1);
+                self.line(f, r, &format!("{right}›"), muted());
+                self.links
+                    .push((r, self.active, items[range.end].1.clone()));
+            }
+        }
+        for n in range {
+            let (title, id) = &items[n];
+            let r = Rect::new(x, 0, (widths[n] as u16).min(bar.right() - x), 1);
+            let title = if usize::from(r.width) <= number.len() + 1 && selected == n {
+                number.clone()
+            } else if title.width() == usize::from(r.width) + 1 {
+                title.trim_end().to_owned()
+            } else {
+                abbreviate(title, usize::from(r.width))
+            };
             self.line(
                 f,
                 r,
@@ -584,13 +715,19 @@ impl App {
                     Style::default()
                 },
             );
-            self.links.push((r, self.active, id));
+            self.links.push((r, self.active, id.clone()));
             x += r.width;
         }
     }
     fn panes(&mut self, f: &mut Frame) {
         for (id, rect) in &self.tiles.panes {
-            let Some(s) = self.screens.get(id) else {
+            let paused =
+                self.focus.as_ref() == Some(id) && matches!(self.overlay, Overlay::Copy(_));
+            let Some(s) = (if paused {
+                self.frozen.as_ref()
+            } else {
+                self.screens.get(id)
+            }) else {
                 continue;
             };
             let Some(p) = self.servers[self.active].panes().find(|p| p.id == *id) else {
@@ -603,7 +740,8 @@ impl App {
                 if panes.len() > 1
                     && let Some(index) = panes.iter().position(|pane| pane.id == *id)
                 {
-                    name = format!("{}  {name}", index + 1);
+                    let mark = if focused { "▶ " } else { "" };
+                    name = format!("{mark}{}  {name}", index + 1);
                 }
             }
             if !s.title.is_empty() && s.title != p.title {
@@ -674,8 +812,51 @@ impl App {
                     )
                 }
             }
-            if focused {
+            if self.numbered.is_some() {
+                if let Some(index) = self
+                    .current()
+                    .and_then(|(_, tab)| tab.root.panes().iter().position(|p| p.id == *id))
+                {
+                    let label = format!(" {} ", index + 1);
+                    let center = Rect::new(
+                        r.x + r.width.saturating_sub(label.len() as u16) / 2,
+                        r.y + r.height / 2,
+                        r.width.min(label.len() as u16),
+                        r.height.min(1),
+                    );
+                    self.line(f, center, &label, accent().reversed());
+                }
+            } else if focused {
                 if let Overlay::Copy(view) = self.overlay {
+                    let top = i32::from(oy) - s.offset() as i32;
+                    let bottom = top + i32::from(r.height);
+                    let hits = &self.search.hits;
+                    for &((a, left), (b, right)) in hits[hits.partition_point(|h| h.1.0 < top)..]
+                        .iter()
+                        .take_while(|h| h.0.0 < bottom)
+                    {
+                        for y in a.max(top)..=b.min(bottom - 1) {
+                            let x = if y == a {
+                                left.saturating_sub(ox).min(r.width)
+                            } else {
+                                0
+                            };
+                            let end = if y == b {
+                                (right + 1).saturating_sub(ox).min(r.width)
+                            } else {
+                                r.width
+                            };
+                            f.buffer_mut().set_style(
+                                Rect::new(
+                                    r.x + x,
+                                    r.y + (y - top) as u16,
+                                    end.saturating_sub(x),
+                                    1,
+                                ),
+                                Style::default().black().on_yellow().bold(),
+                            );
+                        }
+                    }
                     let CopyView {
                         row,
                         anchor,
@@ -811,8 +992,19 @@ impl App {
         }
     }
     fn status(&self, f: &mut Frame, r: Rect) {
+        let width = usize::from(r.width);
+        let server = self.servers.get(self.active).filter(|_| self.body.x == 0);
+        let host = server.map_or_else(String::new, |s| {
+            let title = abbreviate(&clean(&s.host.title), (width / 3).max(10).min(width - 9));
+            format!(" {title} ·")
+        });
+        let available = width.saturating_sub(host.width());
         let mut text = if self.show_sending {
             format!(" Sending… · Ctrl-{} d again to force detach", self.prefix)
+        } else if self.numbered.is_some() {
+            " Select pane · press a number · Esc cancel".into()
+        } else if self.collecting_paste() {
+            " Collecting paste… · waiting for the end before sending".to_owned()
         } else if self.uncertain_paste() {
             format!(
                 " Paste may be unfinished · Ctrl-{} ] close it · Ctrl-{} ! continue",
@@ -831,10 +1023,8 @@ impl App {
             };
             format!(" PREFIX{split}{tab}  w switch  ? help  d detach")
         } else if let Overlay::Copy(..) = self.overlay {
-            format!(
-                " COPY ↑{}  Arrows move  b/w word  Space mark  V lines  y copy  q exit",
-                self.screen().map_or(0, Screen::offset)
-            )
+            self.search
+                .status(available, self.frozen.as_ref().map_or(0, Screen::offset))
         } else if self
             .focus
             .as_ref()
@@ -849,6 +1039,12 @@ impl App {
             .is_some_and(|id| self.route.blocked.contains(id))
         {
             " Input paused · waiting for backend".to_owned()
+        } else if self.focus.as_ref().is_some_and(|id| id.restore) {
+            if self.route.follow.is_some() {
+                " Restoring pane… · input queued".to_owned()
+            } else {
+                " Minimised · Enter to restore".to_owned()
+            }
         } else if self.route.follow.is_some() {
             " Creating pane · input queued".to_owned()
         } else if let Some(reason) = self.focus.as_ref().and_then(|id| self.route.stale.get(id)) {
@@ -866,14 +1062,35 @@ impl App {
         {
             format!(" Offline · {reason}  Ctrl-{} ? help", self.prefix)
         } else {
-            format!(
-                " {}Ctrl-{}  ? help  w switch  d detach",
-                if self.zoomed() { "ZOOM  " } else { "" },
-                self.prefix
-            )
+            let zoom = if self.zoomed() { "ZOOM  " } else { "" };
+            let mut hints = format!(" {zoom}Ctrl-{}", self.prefix);
+            if hints.width() > available && !host.is_empty() {
+                hints.clear();
+            } else {
+                for hint in ["  ? help", "  w switch", "  d detach"] {
+                    if hints.width() + hint.len() > available {
+                        break;
+                    }
+                    hints.push_str(hint);
+                }
+            }
+            hints
         };
+        if !host.is_empty() {
+            if text.is_empty()
+                && let Some(s) = server
+            {
+                text = format!(" {}", abbreviate(&clean(&s.host.title), width - 1));
+            } else {
+                text.insert_str(0, &host);
+            }
+        }
         if let Some((session, tab)) = self.current() {
-            let suffix = format!(" {} / {} ", clean(&session.title), clean(&tab.title));
+            let suffix = format!(
+                " {} / {} ",
+                clean(&self.servers[self.active].session_label(session)),
+                clean(&tab.title)
+            );
             let len = text.width() + suffix.width();
             if len + 2 < r.width as usize {
                 text.push_str(&" ".repeat(r.width as usize - len));
@@ -906,13 +1123,18 @@ impl App {
                     ("x  Close pane", Cap::CLOSE_PANE),
                     ("& or T  Close tab", Cap::CLOSE_TAB),
                     ("X  Close session", Cap::CLOSE_SESSION),
-                    ("Drag a divider to resize", Cap::DIVIDER),
+                    ("q  Show pane numbers · digit to select", Cap::empty()),
+                    ("Ctrl-arrows or drag a divider to resize", Cap::DIVIDER),
                     (
                         "Copy · arrows, Home/End, b/w words, g/G top/bottom",
                         Cap::empty(),
                     ),
                     (
                         "Space mark · V logical lines · y copy · q leave",
+                        Cap::empty(),
+                    ),
+                    (
+                        "Copy · / or ? find · n/N repeat · Ctrl-C exit",
                         Cap::empty(),
                     ),
                     ("Drag to copy · Shift-drag in mouse apps", Cap::empty()),
@@ -961,16 +1183,29 @@ impl App {
                     let mut name = item.name;
                     if name.width() > available
                         && (n != *index || self.popup_offset == 0)
-                        && let Some((tab, pane)) = item.numbers
+                        && let Some((si, ti, pi, pane_title)) = item.location
                     {
-                        let numbers = format!("tab {tab} · pane {pane}");
-                        let compact = if numbers.width() <= available {
-                            numbers.clone()
+                        let server = &self.servers[item.server];
+                        let session = &server.sessions[si];
+                        let tab = &session.tabs[ti];
+                        let duplicate = server.duplicate_sessions.get(&session.id);
+                        let (t, p) = (ti + 1, pi + 1);
+                        let numbers = format!("tab {t} · pane {p}");
+                        name = if let Some(n) = duplicate {
+                            format!("s{n} t{t} p{p}")
+                        } else if available < 20 && numbers.width() <= available {
+                            numbers
                         } else {
-                            format!("t{tab} p{pane}")
+                            format!("t{t} p{p}")
                         };
-                        name =
-                            format!("{compact} · {}", name.replace(&format!(" / {numbers}"), ""));
+                        for field in [&tab.title, &server.host.title, &session.title, &pane_title] {
+                            let room = available.saturating_sub(name.width() + 2);
+                            if room < 2 {
+                                break;
+                            }
+                            name.push_str("  ");
+                            name.push_str(&abbreviate(&clean(field), room));
+                        }
                     }
                     let path = directory(&item.cwd, room);
                     if !path.is_empty() {
@@ -1001,12 +1236,12 @@ impl App {
                     index + 1,
                 )
             }
-            Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name) => (
+            Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name, _) => (
                 if let Some(limit) = name.reached_limit() {
                     format!("Rename · {limit} character limit")
                 } else {
                     match &self.overlay {
-                        Overlay::Rename(target, _) => {
+                        Overlay::Rename(target, _, _) => {
                             format!("Rename {}", self.target_label(target))
                         }
                         Overlay::PendingRename(key, Destination::Pane(id), _) => self.servers
@@ -1036,7 +1271,7 @@ impl App {
                         },
                     ),
                     (
-                        if let Overlay::Rename(target, _) = &self.overlay
+                        if let Overlay::Rename(target, _, _) = &self.overlay
                             && name.external_change(target_name(
                                 target,
                                 &self.servers[self.active].sessions,
@@ -1080,6 +1315,21 @@ impl App {
                     format!("{count} terminal{} · {}", plural(count), prompt.label),
                     Style::default(),
                 )];
+                if let Some(id) = &prompt.closing_session {
+                    let server = &self.servers[self.active];
+                    let session = server.sessions.iter().find(|s| &s.id == id);
+                    let label = match session {
+                        Some(s) if server.duplicate_sessions.contains_key(id) => {
+                            server.session_label(s)
+                        }
+                        Some(s) => format!("the session {}", s.title),
+                        None => "the session".into(),
+                    };
+                    rows.push((
+                        format!("This also closes {label}"),
+                        Style::default().yellow().bold(),
+                    ));
+                }
                 if prompt.desktop > 0 {
                     rows.push((
                         format!(
@@ -1143,7 +1393,7 @@ impl App {
                     title = "Switch ↵".into();
                 }
             }
-            Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name)
+            Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name, _)
                 if title.width() > available =>
             {
                 title = if name.reached_limit().is_some() {
@@ -1209,6 +1459,44 @@ impl App {
                 &text,
                 style,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_window_accounts_for_markers_even_when_counts_change_digits() {
+        let widths: Vec<_> = (0..125).map(|i| 4 + (i * 7) % 29).collect();
+        for selected in 0..widths.len() {
+            for budget in 9..180 {
+                let tabs = visible_tabs(&widths, selected, budget);
+                assert!(tabs.contains(&selected));
+                let total = widths[tabs.clone()].iter().sum::<usize>()
+                    + hidden_width(tabs.start)
+                    + hidden_width(widths.len() - tabs.end);
+                assert!(total <= budget || tabs.len() == 1);
+            }
+        }
+        assert_eq!(visible_tabs(&[6; 4], 2, 24), 0..4);
+        assert_eq!(visible_tabs(&[6; 9], 4, 22), 3..6);
+    }
+
+    #[test]
+    fn focus_border_keeps_readable_colors_and_adjusts_low_contrast_ones() {
+        for shade in 0..=255 {
+            let bg = luminance([shade; 3]);
+            for cyan in [[42, 161, 152], [9, 151, 179], [0; 3], [255; 3], [shade; 3]] {
+                let Color::Rgb(r, g, b) = focus_color(cyan, bg) else {
+                    unreachable!()
+                };
+                assert!(contrast([r, g, b], bg) >= 3.0);
+                if contrast(cyan, bg) >= 3.0 {
+                    assert_eq!([r, g, b], cyan);
+                }
+            }
         }
     }
 }

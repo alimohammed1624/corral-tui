@@ -29,18 +29,36 @@ tabs and splits inherit the current pane's directory when the server
 reports it. On herdr-core, before a foreground process is visible, Corral
 uses the directory it requested for the shell or the launch directory the
 server reports. Stacks and Rex layers appear side by side. You can drag
-real split dividers.
+real split dividers. Minimized Rex layers appear as separate **Minimized**
+entries. Browsing with **Ctrl-b n** or **Ctrl-b p** leaves them minimized.
+Press **Enter**, click inside the entry or choose it in Switch to restore
+the layer. You cannot type into a minimized layer or close its window or
+session until you restore it.
 
 Rex limits session, tab and pane names to 128 Unicode scalar values after
 trimming whitespace. A joined emoji can count as several values. Rex
 rejects control characters inside a name.
 
-Closing the last block in a herdr-core tab removes the tab and keeps the
-space. Exited tabs remain closable. Unplaced terminals appear separately.
-Close prompts count hidden desktop items. Corral preserves unknown fields
-and refuses edits that would move, change or remove an unknown block or
-container. Other panes and spaces remain editable. Terminals referenced
-only inside an unknown item appear under **Unplaced** with Close disabled.
+When a herdr-core program exits, Corral removes its pane and shows the
+exit code if it failed. Closing the last block removes the tab. Closing
+the last tab removes the space unless it contains unfamiliar data. The
+confirmation prompt names any session that will also close. After the
+last session closes, you can keep working on another server or create
+a new session with **Ctrl-b C**.
+
+Before removing an exited pane, Corral checks its block, terminal address
+and process on each write attempt. On connect it removes confirmed past
+exits. If the address is missing and Corral has never seen the terminal
+live, you can close the pane manually.
+Losing a stream or waiting for a kept shell to restart does not close a
+pane. Corral leaves the desktop's private history alone and updates a
+legacy recent list only if the shared document already has one.
+
+Unplaced terminals appear separately. Close prompts count hidden desktop
+items. Corral preserves unknown fields and refuses edits that would move,
+change or remove an unknown block or container. Other panes and spaces
+remain editable. Terminals referenced only inside an unknown item appear
+under **Unplaced** with Close disabled.
 If the layout becomes unreadable, Corral keeps the last good view with a
 warning.
 
@@ -58,6 +76,18 @@ Neither server can combine the last check and removal in one operation.
 Another client can still place a terminal between the final layout read
 and stop, or add a block between the empty check and removal of a Rex
 session or empty window. Rex divider edits also have no version check.
+
+## Pasting
+
+Rex receives a paste as one event and adds brackets only if the program
+has enabled them. Its limit is about 1 MB including JSON escaping. Larger
+pastes are refused before sending. Rex replaces escape characters with
+spaces. If the connection drops before Rex replies, the whole paste may
+have arrived or none of it. Corral never retries it.
+
+herdr-core streams large pastes. If delivery of an opening marker is
+uncertain, **Ctrl-b ]** sends a closing marker and **Ctrl-b !** resumes
+without one.
 
 ## Size, output and attention
 

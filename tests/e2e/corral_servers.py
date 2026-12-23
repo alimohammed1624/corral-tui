@@ -325,11 +325,18 @@ def shot(t, name):
     return path
 
 
+def send_stdin(t, data):
+    subprocess.run(["kitten", "@", "--to", t.address, "send-text",
+                    "--bracketed-paste=disable", "--stdin"], env=t.env,
+                   input=data, timeout=15, check=True)
+
+
 def paste(t, command):
     # A separate X11 key event can overtake kitty remote control. Deliver the
     # bracketed paste and Return as adjacent bytes in a single PTY write.
-    t._remote("send-text", "--bracketed-paste=disable", "--",
-              "\x1b[200~" + command + "\x1b[201~\r")
+    # send-text argv interprets backslash escapes (even a shell printf
+    # format). stdin preserves them until the shell executes the command.
+    send_stdin(t, b"\x1b[200~" + command.encode() + b"\x1b[201~\r")
 
 
 def line(t, command):
@@ -483,11 +490,13 @@ def operations(t, s, rex):
         fresh_prompt(t, s, blocks()[0]["content"]["terminal"], False)
         until(lambda: len(tabs()) == 1, "last pane removes tab")
         switch(t, "Hwork")
-        close(t, "x")
-        until(lambda: not tabs(), "space retained without tabs")
-        prefix(t, "c")
-        until(lambda: len(tabs()) == 1, "reuse empty space")
-        t.wait_for("1 shell")
+        prefix(t, "x")
+        t.wait_for("This also closes the session Hwork")
+        t.key("y")
+        until(lambda: len(sessions()) == 1, "last pane removes its space")
+        prefix(t, "shift+c")
+        until(lambda: len(sessions()) == 2, "new session after last pane")
+        t.wait_for("space 2")
     close(t, "shift+x")
     until(lambda: len(sessions()) == 1, "close session")
     if not rex:
@@ -694,7 +703,8 @@ def recovery(s):
         t.wait_for("● rex", timeout=16)
         switch(t, "rex")
         prefix(t, "shift+c")
-        t.wait_for("session 1")
+        created = until(lambda: s.api("session.list").get("sessions"), "Rex default label")
+        t.wait_for(created[0]["label"])
         s.stop_rex()
         t.wait_for("○ rex")
         switch(t, "Hseed")
@@ -1035,6 +1045,9 @@ def desktop_changes(t, s):
     assert hc_doc(s) == changed
     shot(t, "H-rebound")
     replace(original)
+    # Rebinding the focused pane cancels a prefix in progress. Wait for
+    # the original tree before testing a fresh navigation command.
+    t.wait_for("HISTORYEND")
     switch(t, "Hseed")
     t.wait_for("HISTORYEND")
     replace({"future_schema": []})
@@ -1130,6 +1143,172 @@ def frozen(s):
             detach(t)
         worker.join(2)
         assert not worker.is_alive()
+
+
+def minimized(s):
+    """A minimised layer is inert until an explicit restore."""
+    def window():
+        return s.api("session.view", session_id=s.sid)["windows"][0]
+
+    def layer():
+        return next(l for l in window()["layers"] if l["kind"] == "floating")
+
+    def text(bid):
+        return s.api("com.superlogical.terminal.format", session_id=s.sid,
+                     block_id=bid, args={"format": "text"})["content"]
+
+    shell = dict(flavor="com.superlogical.terminal.shell", label="Floating",
+                 options={"shell": "none", "command": ["/bin/sh"]})
+    floating = s.api("session.new_layer", session_id=s.sid, window_id=window()["window_id"],
+                     bounds=[.1, .1, .6, .6], layout={"block": shell})["block_ids"][0]
+    with Terminal(s.corral("--backend", "rex"), cols=130, rows=32) as t, \
+         Terminal(s.corral("--backend", "rex", state="other"), cols=130, rows=32) as other:
+        t.wait_for("HISTORYEND")
+        other.wait_for("HISTORYEND")
+        switch(t, "Floating")
+        until(lambda: window()["focused_block_id"] == floating, "floating focus")
+        s.api("session.set_layer_state", session_id=s.sid, layer_id=layer()["layer_id"],
+              state="minimized")
+        t.wait_for("Minimized")
+        other.wait_for("Minimized")
+        time.sleep(.65)
+        line(t, "echo TILED-$((6*7))")
+        t.wait_for("│TILED-42")
+        assert "TILED-42" in text(s.bid) and "TILED-42" not in text(floating)
+        assert window()["focused_block_id"] == s.bid
+        shot(t, "R-minimized")
+        prefix(t, "p")
+        t.wait_for("Press Enter to restore this layer")
+        t.type("NOLEAK")
+        prefix(t, "n")
+        t.wait_for("HISTORYEND")
+        prefix(t, "p")
+        t.wait_for("Press Enter to restore this layer")
+        shot(t, "R-restore-entry")
+        assert layer().get("state") == "minimized" and window()["focused_block_id"] == s.bid
+        assert "NOLEAK" not in text(floating)
+        assert "Minimized" in other.screen()
+        t._remote("send-text", "--bracketed-paste=disable", "--", "\recho RESTORED-$((7*7))\r")
+        t.wait_for("│RESTORED-49")
+        assert layer().get("state") != "minimized" and window()["focused_block_id"] == floating
+        assert "RESTORED-49" in text(floating) and "RESTORED-49" not in text(s.bid)
+        other.wait_for("│RESTORED-49")
+        shot(t, "R-layer-restored")
+        detach(other)
+        detach(t)
+
+
+def distinct_sessions(s):
+    for tag in "HR":
+        with latency(s, 200) as paths:
+            name = backend(tag)
+            args = ["--backend", name, "--socket", f"{name}={paths[tag]}"]
+            with Terminal(s.corral(*args), cols=125, rows=30) as left, \
+                 Terminal(s.corral(*args, state="second"), cols=125, rows=30) as right:
+                for t in (left, right):
+                    t.wait_for("HISTORYEND")
+                with ThreadPoolExecutor(2) as pool:
+                    list(pool.map(lambda t: prefix(t, "shift+c"), (left, right)))
+                def labels():
+                    if tag == "H":
+                        return [space["name"] for space in hc_doc(s)["spaces"]]
+                    return [session["label"] for session in s.api("session.list")["sessions"]]
+                until(lambda: len(labels()) == 3, "both clients created a session")
+                names = labels()
+                assert len(set(names)) == 3, names
+                for t in (left, right):
+                    for name in names[1:]:
+                        t.wait_for(name)
+                    detach(t)
+
+
+def rename_replaced(s):
+    with Terminal(s.corral("--backend", "herdr-core"), cols=125, rows=30) as t:
+        t.wait_for("HISTORYEND")
+        prefix(t, "t")
+        t.wait_for("Rename")
+        t.type("StaleEdit")
+        doc = s.hc("doc.get", name="herdr-app")
+        old, replacement = doc["value"]["spaces"][0]["tabs"]
+        replacement.update(id=old["id"], name=old["name"])
+        doc["value"]["spaces"][0]["tabs"] = [replacement]
+        s.hc("doc.set", name="herdr-app", **doc)
+        t.wait_for("Cancelled")
+        t.key("enter")
+        assert hc_doc(s) == doc["value"]
+        shot(t, "H-tab-rebound")
+        detach(t)
+
+
+def paste_matrix(tag, ms, app):
+    def check(s):
+        name = backend(tag)
+        with latency(s, ms) as paths, Terminal(
+                s.corral("--backend", name, "--socket", f"{name}={paths[tag]}"),
+                cols=110, rows=26, timeout=35) as t:
+            t.wait_for("HISTORYEND")
+            if app == "vim":
+                line(t, "exec vim -Nu NONE -n -i NONE -c 'set nowrap' -c 'echo 42*99001'")
+                t.wait_for("4158042")
+            else:
+                shell = "/bin/zsh -f" if app == "zsh" else "/bin/bash --noprofile --norc -i"
+                line(t, f"PS1=PASTE-$((6*7)) exec {shell}")
+                t.wait_for("PASTE-42")
+            for n in (10, 10_000, 1_000_000):
+                result = s.root / f"bytes{n}"
+                body = b"01234567ab" * (n // 10)
+                if app == "vim" and n >= 100:
+                    body = (b"v" * 99 + b"\n") * (n // 100)
+                before, after = (("iA", f"B\x1b:w! {result}\r:%delete _\r") if app == "vim"
+                                 else ("printf %s A", f"B > {result}\r"))
+                send_stdin(t, before.encode() + b"\x1b[200~" + body + b"\x1b[201~" + after.encode())
+                expected = b"A" + body + b"B" + (b"\n" if app == "vim" else b"")
+                until(lambda: result.exists() and result.stat().st_size >= len(expected),
+                      f"{tag} {app} {ms} ms {n} bytes", 40)
+                data = result.read_bytes()
+                assert data == expected, (len(data), data[:40], data[-40:])
+                print(tag, ms, app, n, "bytes matched", flush=True)
+            detach(t)
+    check.__name__ = f"{tag}-{app}-{ms}"
+    return check
+
+
+def rex_paste_limit(s):
+    result = s.root / "paste"
+    probe = s.root / "paste.py"
+    probe.write_text(r"""import os, sys, tty
+tty.setraw(0)
+with open(sys.argv[1], "wb", buffering=0) as f:
+    os.write(1, b"\033[?2004lNO-BRACKETS\r\n")
+    while data := os.read(0,65536):
+        f.write(data)
+""")
+    with Terminal(s.corral("--backend", "rex"), cols=130, rows=28) as t:
+        t.wait_for("HISTORYEND")
+        paste(t, f"exec python3 {probe} {result}")
+        t.wait_for("NO-BRACKETS")
+        send_stdin(t, b"\x1b[200~" + b'"' * 600000 + b"\x1b[201~")
+        t.wait_for("Paste exceeds Rex limit")
+        shot(t, "R-paste-limit")
+        assert result.read_bytes() == b""
+        send_stdin(t, b"A\x1b[200~Hello\x1bWorld\n" + "🐈".encode() + b"\x1b[201~B")
+        until(lambda: result.read_bytes() == "AHello World\r🐈B".encode(), "native mode off")
+        detach(t)
+
+
+def paste_detach(s):
+    for tag in "HR":
+        name = backend(tag)
+        out = s.root / f"drain{tag}"
+        with latency(s, 800) as paths:
+            cmd = s.corral("--backend", name, "--socket", f"{name}={paths[tag]}")
+            with Terminal(["/bin/sh", "-c", '"$@"; echo EXIT=$?; sleep 50', "qa", *cmd],
+                          cols=110, rows=26, timeout=40) as t:
+                t.wait_for("HISTORYEND")
+                send_stdin(t, f"\x02c\x1b[200~printf NEW-DST > {out}\x1b[201~\r\x02d".encode())
+                t.wait_for("EXIT=0")
+                until(lambda: out.exists() and out.read_bytes() == b"NEW-DST", "exact path")
+                assert not Path(str(out) + "~").exists()
 
 
 def layered(s):
@@ -1324,8 +1503,9 @@ with open(sys.argv[1], "ab", buffering=0) as f:
                 count = s.log().count("Connected")
                 start, end = "\x1b[200~", "\x1b[201~"
                 t._remote("send-text", "--bracketed-paste=disable", "--", start + "HEAD")
-                until(lambda: raw.read_bytes() == start.encode(), "open paste")
-                expected = (start + end).encode()
+                t.wait_for("Collecting paste")
+                assert raw.read_bytes() == b""
+                expected = b""
                 for case in ("resume", "replace"):
                     connected.clear()
                     allow.clear()
@@ -1828,7 +2008,11 @@ def resume_actions(s, tag):
         t.wait_for("GRID=")
         start, end = "\x1b[200~", "\x1b[201~"
         t._remote("send-text", "--bracketed-paste=disable", "--", start + "HEAD")
-        until(lambda: raw.read_bytes().startswith(start.encode()), "application entered paste")
+        if tag == "R":
+            t.wait_for("Collecting paste")
+            assert raw.read_bytes() == b""
+        else:
+            until(lambda: raw.read_bytes().startswith(start.encode()), "application entered paste")
         body = "abcdef" * 7800
         with paused(s, tag):
             t._remote("send-text", "--bracketed-paste=disable", "--", body + end)
@@ -1899,7 +2083,11 @@ def restart_actions(s, tag):
         t.wait_for("GRID=")
         assert first.read_bytes() == b""
         t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[200~START")
-        until(lambda: first.read_bytes().startswith(b"\x1b[200~"), "partial paste")
+        if tag == "R":
+            t.wait_for("Collecting paste")
+            assert first.read_bytes() == b""
+        else:
+            until(lambda: first.read_bytes().startswith(b"\x1b[200~"), "partial paste")
         notices = s.log().count("check pending input")
         second = restart_target(s, tag, "AfterPaste")
         until(lambda: s.log().count("check pending input") > notices, "interruption notice")
@@ -1979,6 +2167,90 @@ def mutations(s):
         for rex in (False, True):
             operations(t, s, rex)
     ui_case(s, exercise, 114)
+
+
+def exit_race(s):
+    """Two viewers see the exit, but only one removes the desktop entry."""
+    print("H simultaneous exit and last tab confirmation", flush=True)
+    s.hc("terminal.kill", terminal="t3")
+    doc = s.hc("doc.get", name="herdr-app")
+    doc["value"].update(active="work", recent=[dict(name="Hseed", folder="/old", extra=1)]
+                        + [dict(name=str(i), folder="") for i in range(20)])
+    doc["value"]["spaces"][0].update(active="tab0", folder="/new")
+    s.hc("doc.set", name="herdr-app", **doc)
+    version = s.hc("doc.get", name="herdr-app")["version"]
+    with (Terminal(s.corral("--backend", "herdr-core"), cols=126, rows=32) as t,
+          Terminal(s.corral("--backend", "herdr-core", state="other"), cols=126, rows=32) as other):
+        for viewer in (t, other):
+            viewer.wait_for("HISTORYEND")
+        line(t, "exit 17")
+        for viewer in (t, other):
+            viewer.wait_for("ALTERNATE")
+            viewer.wait_for("exit 17")
+        shot(t, "H-failed-exit")
+        after = s.hc("doc.get", name="herdr-app")
+        assert after["version"] == version + 1
+        space = after["value"]["spaces"][0]
+        assert space["active"] == "tab1" and len(space["tabs"]) == 1
+        for key in ("x", "shift+7"):
+            prefix(t, key)
+            t.wait_for("This also closes the session Hseed")
+            if key == "x":
+                t.key("esc")
+        shot(t, "H-last-tab")
+        t.key("y")
+        for viewer in (t, other):
+            viewer.wait_for("No sessions")
+            detach(viewer)
+        doc = hc_doc(s)
+        assert not doc["spaces"] and doc["active"] is None and doc["extra"] == 42
+        assert len(doc["recent"]) == 20
+        assert doc["recent"][0] == dict(name="Hseed", folder="/new", extra=1)
+        assert [r["name"] for r in doc["recent"][1:]] == [str(i) for i in range(19)]
+
+
+def exit_record(s):
+    """A verified live process may disappear from the registry on exit (--rm)."""
+    shell = s.hc("terminal.run", argv=["/bin/sh", "-c", "echo SHORTLIVED; exec /bin/sh"], rm=True)
+    address = shell["address"]
+    doc = s.hc("doc.get", name="herdr-app")
+    tab = doc["value"]["spaces"][0]["tabs"][0]
+    tab.update(focused="short", zoomed="short", before=["pane0"])
+    tab["root"]["children"].append(dict(id="short", type="block", content=dict(terminal=address)))
+    doc["value"].update(active="work")
+    doc["value"]["spaces"][0].update(active="tab0")
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral("--backend", "herdr-core"), cols=126, rows=32) as t:
+        t.wait_for("SHORTLIVED")
+        line(t, "exit 13")
+        t.wait_for("exit 13")
+        t.wait_for("HISTORYEND")
+        now = hc_doc(s)["spaces"][0]["tabs"][0]
+        assert now["focused"] == "pane0" and now["zoomed"] is None and now["before"] == []
+        assert [p["id"] for p in now["root"]["children"]] == ["pane0"]
+        assert all(term["address"] != address for term in s.hc("terminal.list", all=True)["terminals"])
+        shot(t, "H-removed-record")
+        detach(t)
+
+
+def exit_last(s):
+    """Clean up a confirmed prior exit and the final pane without private view writes."""
+    print("H startup cleanup and last shell exit", flush=True)
+    s.hc("terminal.kill", terminal="t3")
+    s.hc("terminal.kill", terminal="t2")
+    until(lambda: s.hc("terminal.get", terminal="t2")["state"] == "finished", "killed tab")
+    with Terminal(s.corral("--backend", "herdr-core"), cols=126, rows=32) as t:
+        t.wait_for("HISTORYEND")
+        until(lambda: len(hc_doc(s)["spaces"][0]["tabs"]) == 1, "hidden tab removed")
+        line(t, "exit")
+        t.wait_for("No sessions")
+        shot(t, "H-empty-after-exit")
+        assert hc_doc(s) == dict(extra=42, spaces=[])
+        prefix(t, "shift+c")
+        t.wait_for("space 1")
+        line(t, "echo FRESH")
+        t.wait_for("│FRESH")
+        detach(t)
 
 
 def incarnations(s):
@@ -2125,8 +2397,9 @@ with open(sys.argv[1], "wb", buffering=0) as f:
         t.wait_for("HISTORYEND")
         paste(t, f"exec python3 {probe} {data}")
         t.wait_for("PRESSURE-READY")
-        text = b"abc12345" * (384 * 1024)
-        payload = b"\x1b[200~" + text + b"\x1b[201~"
+        parts = 4 if tag == "R" else 1
+        text = b"abc12345" * (384 * 1024 // parts)
+        payload = (b"\x1b[200~" + text + b"\x1b[201~") * parts
         moves = b"\x1b[<35;40;6M\x1b[<35;41;6M" * 3200
         with paused(s, tag):
             subprocess.run(["kitten", "@", "--to", t.address, "send-text",
@@ -2643,6 +2916,7 @@ def main():
     parser.add_argument("--ssh", action="store_true", help="also test forwarding via throwaway localhost sshd")
     parser.add_argument("--regressions", action="store_true", help="run the independent close, size, input and freeze checks")
     parser.add_argument("--latency", action="store_true", help="run ordinary flows at 50 and 200 ms RTT, optionally via --ssh")
+    parser.add_argument("--pastes", action="store_true", help="zsh, bash and Vim at 0, 200 and 800 ms RTT")
     args = parser.parse_args()
     if not HC or not REX:
         print("SKIP corral_servers requires both herdr-core and rex on PATH")
@@ -2650,6 +2924,7 @@ def main():
     OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     cases = [
+        exit_race, exit_last, exit_record, minimized, distinct_sessions, rename_replaced, rex_paste_limit,
         desktop_focus, desktop_tab_without_focus, desktop_space_without_tab,
         outer_effects, agent_h, agent_r,
         frozen_rex, frozen, owner_redraw, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
@@ -2658,7 +2933,11 @@ def main():
         nvim_focus, first_focus_loss, close_churn, unknown_containers, rex_close_tab, rex_close_session, named_agents,
         incarnations, colors, snapshot_links_and_crop, stream_loss, creation_tokens, layered, two_creators,
     ] if args.regressions else [live, mutations, recovery]
-    if args.latency:
+    if args.pastes:
+        cases = [paste_detach] + [paste_matrix(tag, ms, app)
+                                for ms in [800, 200, 0] for tag in "RH"
+                                for app in ["zsh", "bash", "vim"]]
+    elif args.latency:
         if args.ssh and (not shutil.which("sshd") or os.getuid() == 0):
             print("SKIP --latency --ssh requires sshd and an ordinary user")
             return

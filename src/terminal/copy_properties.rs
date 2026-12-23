@@ -3,16 +3,14 @@
 //! own identity and points at the tab that generated it. Unwritten cells
 //! and padding before a wrapped wide glyph have no identity.
 //!
-//! Copy either half once, keep combining/ZWJ sequences intact. Trim unused
-//! cells and trailing blanks at hard line ends. Preserve spaces inside a
-//! line. A selected tab head copies HT, filler alone copies spaces. Join
-//! soft wraps without a separator, hard breaks with LF (including blank
-//! lines). Losing any selected row cancels the selection.
+//! Copy either half once, keep combining/ZWJ sequences intact. A selected
+//! tab head copies HT, filler alone copies spaces. Join soft wraps without
+//! a separator and hard breaks with LF. A character selection preserves
+//! printed spaces, while line mode trims trailing spaces like tmux.
 //!
-//! Compared against Kitty mouse selections and tmux select-line. Kitty
-//! can preserve explicitly written spaces at the hard end of a line.
-//! Corral follows tmux there, and Kitty on the empty padding before a
-//! wrapped wide glyph. Increase CORRAL_COPY_CASES for longer local runs.
+//! All content mutations target the live grid. Only a resize or an
+//! explicit scroll affects the snapshot. Increase CORRAL_COPY_CASES for
+//! longer local runs.
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -24,6 +22,7 @@ enum Op {
     Clear,
     History,
     Alternate,
+    Overwrite(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +74,7 @@ fn generate(seed: u64) -> Case {
                 Op::History
             });
         }
-        4 => (),
+        4 => ops.push(Op::Overwrite(rng.pick(65536))),
         _ => {
             ops.push(Op::Append(rng.pick(5)));
             ops.push(Op::Scroll(rng.pick(11) as i32));
@@ -185,17 +184,18 @@ fn selected(rows: &[Row], cols: usize, a: usize, b: usize) -> Vec<usize> {
     result
 }
 
-fn contents(tape: &[Glyph], ids: &[usize]) -> String {
+fn contents(tape: &[Glyph], ids: &[usize], line: bool) -> String {
     let mut result = String::new();
     for &id in ids {
         match tape[id] {
             Glyph::Text(" ")
-                if matches!(
-                    tape[id + 1..]
-                        .iter()
-                        .find(|g| !matches!(g, Glyph::Text(" "))),
-                    Some(Glyph::Break)
-                ) => {}
+                if line
+                    && matches!(
+                        tape[id + 1..]
+                            .iter()
+                            .find(|g| !matches!(g, Glyph::Text(" "))),
+                        Some(Glyph::Break)
+                    ) => {}
             Glyph::Text(s) => result.push_str(s),
             Glyph::TabFill(head) if head < ids[0] => result.push(' '),
             Glyph::TabFill(_) => (),
@@ -231,7 +231,7 @@ impl Case {
             hi = (last + 1) * self.width - 1;
         }
         let ids = selected(&rows, self.width, lo, hi);
-        let mut expected = contents(&tape, &ids);
+        let expected = contents(&tape, &ids, self.line);
         let mut screen = Screen::new(Size::new(self.width as u16, n as u16));
         let mut bytes = String::new();
         for line in &self.lines {
@@ -240,6 +240,8 @@ impl Case {
         }
         bytes.push_str("#\r");
         screen.apply(Output::Live(bytes.into_bytes()));
+        let mut live = screen;
+        let mut screen = live.freeze();
         // Exercise the same endpoint transitions as keyboard and mouse.
         // Only the independent tape above decides what should be copied.
         let mut view = CopyView {
@@ -252,90 +254,44 @@ impl Case {
         view.column = (b % self.width) as u16;
         view.extend(0);
         view = screen.selection_extent(view);
-        let final_source_row = hi / self.width;
-        let mut lo = (lo / self.width) as i32;
-        let mut hi = (hi / self.width) as i32;
-        // If a clear or a downward scroll erases an unselected
-        // continuation, the retained prefix now ends at a hard break.
-        // A space which was internal can become a trailing blank.
-        let truncate_at = |row: usize| {
-            let mut remaining = tape.clone();
-            if let Some(&last) = rows[row].cells.last() {
-                remaining[last + 1] = Glyph::Break;
-            }
-            contents(&remaining, &ids)
-        };
         for op in std::iter::once(None).chain(self.ops.iter().copied().map(Some)) {
-            let mut alive = true;
-            let mut valid = true;
             if let Some(op) = op {
                 let mut send = |data: String| {
-                    screen
-                        .track_copy(&mut view, |s| s.apply(Output::Live(data.into_bytes())))
-                        .1
+                    live.apply(Output::Live(data.into_bytes()));
                 };
                 match op {
-                    Op::Append(lines) => {
-                        lo -= lines as i32;
-                        hi -= lines as i32;
-                        alive = lo >= -(HISTORY as i32);
-                        valid = send("\r\nx".repeat(lines));
+                    Op::Overwrite(index) => {
+                        // Both the initial anchor and another arbitrary cell.
+                        for pos in [a, index % (self.width * n)] {
+                            send(format!(
+                                "\x1b[{};{}H!",
+                                pos / self.width + 1,
+                                pos % self.width + 1
+                            ));
+                        }
                     }
+                    Op::Append(lines) => send("\r\nx".repeat(lines)),
                     Op::Resize(w, h) => {
-                        valid = screen.resize_copy(Size::new(w, h), &mut view);
+                        let size = Size::new(w, h);
+                        live.resize(size);
+                        if !screen.resize_copy(size, &mut view) {
+                            return Err(format!("{op:?}: snapshot lost its selection"));
+                        }
                     }
                     Op::Scroll(delta) => {
                         let prev = screen.offset() as i32;
                         screen.scroll(delta);
                         view.offscreen += screen.offset() as i32 - prev;
                     }
-                    Op::Clear => {
-                        alive = hi < 0;
-                        if alive && hi == -1 {
-                            expected = truncate_at(final_source_row);
-                        }
-                        valid = send("\x1b[2J".into());
-                    }
-                    Op::History => {
-                        alive = lo >= 0;
-                        valid = send("\x1b[3J".into());
-                    }
-                    Op::Alternate => {
-                        alive = false;
-                        valid = send("\x1b[?1049hother\x1b[?1049l".into());
-                    }
-                    Op::Region(up) => {
-                        // Rotate identities inside the margins. Either all
-                        // selected rows move together or some are lost.
-                        let mut order: Vec<_> = (0..n as i32).collect();
-                        let region = &mut order[1..n - 1];
-                        if up {
-                            region.rotate_left(1);
-                            *region.last_mut().unwrap() = -1;
-                        } else {
-                            region.rotate_right(1);
-                            region[0] = -1;
-                        }
-                        let original: Vec<_> = (lo..=hi).collect();
-                        alive = order.windows(original.len()).any(|slice| slice == original);
-                        if alive && !up && hi == n as i32 - 3 {
-                            expected = truncate_at(hi as usize);
-                        }
-                        valid = send(format!(
-                            "\x1b[2;{}r\x1b[{}",
-                            n - 1,
-                            if up { 'S' } else { 'T' }
-                        ));
-                    }
+                    Op::Clear => send("\x1b[2J".into()),
+                    Op::History => send("\x1b[3J".into()),
+                    Op::Alternate => send("\x1b[?1049hother\x1b[?1049l".into()),
+                    Op::Region(up) => send(format!(
+                        "\x1b[2;{}r\x1b[{}",
+                        n - 1,
+                        if up { 'S' } else { 'T' }
+                    )),
                 }
-            }
-            if valid != alive {
-                return Err(format!(
-                    "{op:?}: valid={valid}, expected {alive} ({a}..{b})"
-                ));
-            }
-            if !valid {
-                break;
             }
             let y = i32::from(view.row) + view.offscreen - screen.offset() as i32;
             if (a / self.width != b / self.width || !self.line) && view.reverse != (a > b) {
@@ -344,7 +300,7 @@ impl Case {
             if view.anchor != Some(y) && (y < view.anchor.unwrap()) != view.reverse {
                 return Err(format!("{op:?}: anchor and cursor swapped {a}..{b}"));
             }
-            let got = screen.copy_text(view.anchor.unwrap(), y, view.columns);
+            let got = screen.selected_text(view);
             if got != expected {
                 return Err(format!("{op:?}: {a}..{b} {got:?} != {expected:?}"));
             }

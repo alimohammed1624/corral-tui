@@ -474,7 +474,9 @@ def command_layout(layout, nested):
             for i in range(1, 10):
                 command(str(i))
                 focus(i, 1)
-            for name, tab in [("0", 1), ("n", 2), ("p", 1)]:
+            command("0")
+            t.wait_for("No tab 0")
+            for name, tab in [("n", 1), ("n", 2), ("p", 1)]:
                 command(name)
                 focus(tab, 1)
             for name, pane in [
@@ -515,6 +517,10 @@ def command_layout(layout, nested):
             # Wait for the first alternate screen to close before quitting the second client.
             t._wait(lambda _: "local 2" not in t.screen() and "@demo" in t.screen(), "second demo", 5)
             command("q")
+            t.wait_for("Select pane")
+            dismiss()
+            t._wait(lambda _: "Select pane" not in t.screen(), "dismiss pane numbers", 3)
+            command("d")
             t.wait_for("QUITDONE")
             print("Prefix commands", tag, "passed", flush=True)
         except Exception as error:

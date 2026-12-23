@@ -62,7 +62,12 @@ impl Driver for Herdr {
             Ok::<_, hc::Error>((client, model, changes))
         })
         .await
-        .context("Core stopped responding")??;
+        .context("Core stopped responding")?
+        .map_err(|e| match (&self.address, &endpoint) {
+            (Address::Ssh { socket, .. }, _) => server::connect_error(e.into(), socket.as_ref()),
+            (_, hc::Endpoint::Unix(path)) => server::connect_error(e.into(), path),
+            _ => e.into(),
+        })?;
         Ok(Box::new(Core {
             colors,
             name: self.name.clone(),
@@ -79,6 +84,9 @@ impl Driver for Herdr {
             history: hc::CloseHistory::default(),
             closing: HashSet::new(),
             cleanup: FuturesUnordered::new(),
+            exits: tokio::task::JoinSet::new(),
+            exit_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            failures: HashMap::new(),
             projection: Projection::default(),
             completions: server::Completions::default(),
             _tunnel: tunnel,
@@ -87,6 +95,8 @@ impl Driver for Herdr {
 }
 
 type Cleanup = tokio::task::JoinHandle<(HashSet<String>, hc::Result<u64>)>;
+
+type ExitCheck = (String, hc::Result<Option<(u64, Option<i32>)>>);
 
 struct Core {
     colors: server::Colors,
@@ -105,6 +115,9 @@ struct Core {
     history: hc::CloseHistory,
     closing: HashSet<String>,
     cleanup: FuturesUnordered<Cleanup>,
+    exits: tokio::task::JoinSet<ExitCheck>,
+    exit_slots: Arc<tokio::sync::Semaphore>,
+    failures: HashMap<String, i32>,
     projection: Projection,
     completions: server::Completions,
     _tunnel: Option<corral_rex::Transport>,
@@ -119,6 +132,7 @@ fn display(colors: &server::Colors) -> hc::Display {
 }
 struct Stream {
     io: hc::Attachment,
+    paste_open: bool,
     legacy: Option<LegacyGrid>,
     pending_turn: bool,
 }
@@ -466,7 +480,10 @@ impl Core {
         let stream = self.streams.get(id).context("Pane disconnected")?;
         // Non-kept children cannot restart. Input and focus are addressed
         // to the verified attachment channel, never by reusable address.
-        if stream.io.terminal.keep {
+        // Check a kept child's identity before opening a paste. Subsequent
+        // chunks use the same attachment, which dies with that child even
+        // on restart. A separate RPC between chunks can time out zsh's ZLE.
+        if stream.io.terminal.keep && !stream.paste_open {
             self.verify_live(id).await?;
         }
         ensure!(!stream.io.is_closed(), "Terminal closed, request not sent");
@@ -499,7 +516,12 @@ impl Core {
                     break;
                 };
                 match frame? {
-                    hc::Output::Closed(_) => break,
+                    hc::Output::Closed(exit) => {
+                        if let Some(exit) = exit {
+                            self.record_exit(&s.io.terminal.address, &exit);
+                        }
+                        break;
+                    }
                     hc::Output::Data(data) => server::bytes(tx, &id, data, false).await?,
                     hc::Output::Resize(size) | hc::Output::SizeControl { size, .. } => {
                         let actual = Size {
@@ -568,6 +590,59 @@ impl Core {
         Some(selected.unwrap_or(first).id.clone())
     }
 
+    fn record_exit(&mut self, address: &str, exit: &hc::Exit) -> bool {
+        if !matches!(exit.reason.as_str(), "exited" | "killed" | "finished") {
+            return false;
+        }
+        if let Some(code) = exit.exit_code.filter(|c| *c != 0) {
+            self.failures.insert(address.into(), code);
+        }
+        true
+    }
+
+    // Check a newly missing binding once, including at startup and for
+    // hidden tabs. Keep the lookups on this connection and out of the
+    // actor's input path. Dropping the actor cancels outstanding checks.
+    fn reconcile_exits(&mut self, next: &Projection) {
+        if self.model.layout_error.is_some() {
+            return;
+        }
+        for (id, (address, block, tab)) in &next.panes {
+            let Some(block) = block else { continue };
+            if !id.exited
+                || self.projection.panes.contains_key(id)
+                || self.model.terminals.get(address).is_some_and(|t| {
+                    t.state == "live" || !matches!(t.reason.as_deref(), Some("exited" | "killed"))
+                })
+            {
+                // A kept shell awaiting restart has no PID but is live.
+                // A shutdown or host loss is inconclusive even if the
+                // record is subsequently forgotten.
+                continue;
+            }
+            let child = self
+                .projection
+                .panes
+                .iter()
+                .find(|(key, (_, _, old_tab))| key.local == id.local && old_tab == tab)
+                .and_then(|(key, _)| key.incarnation);
+            let ended = hc::EndedPane {
+                tab: tab.clone(),
+                pane: block.clone(),
+                address: address.clone(),
+                child,
+                exit_code: self.failures.get(address).copied(),
+            };
+            let client = self.client.clone();
+            let slots = self.exit_slots.clone();
+            let addr = address.clone();
+            self.exits.spawn(async move {
+                let _permit = slots.acquire().await.expect("exit semaphore never closed");
+                (addr, client.prune_ended(ended).await)
+            });
+        }
+    }
+
     async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
         self.drain_ended(tx).await?;
         self.observe_agents();
@@ -575,6 +650,7 @@ impl Core {
         let id = |s: &str| Id::new(&self.name, s);
         let mut sessions = vec![];
         let mut desktop = HashMap::new();
+        let mut closing_sessions = HashMap::new();
         for s in &self.model.layout.spaces {
             let mut tabs = vec![];
             let mut protected = false;
@@ -593,6 +669,19 @@ impl Core {
                     *desktop.entry(id(&s.id)).or_default() += count;
                 }
                 if let Some(root) = projection.node(self, &t.id, &t.root) {
+                    if !opaque
+                        && s.tabs.len() == 1
+                        && self.model.document.as_ref().is_some_and(|doc| {
+                            self.model.layout.closing_space(&doc.value, &t.id).is_some()
+                        })
+                    {
+                        closing_sessions.insert(id(&t.id), id(&s.id));
+                        if count == 0
+                            && let Layout::Leaf(pane) = &root
+                        {
+                            closing_sessions.insert(pane.id.clone(), id(&s.id));
+                        }
+                    }
                     if opaque {
                         for p in root.panes() {
                             projection
@@ -687,18 +776,42 @@ impl Core {
             .retain(|key, _| projection.panes.contains_key(key));
         tx.send(Event::Limits(std::mem::take(&mut projection.limits)))
             .await?;
+        self.reconcile_exits(&projection);
         self.projection = projection;
         self.hidden.retain(|key| self.desired.contains_key(key));
         tx.send(Event::TreeProblem(self.model.layout_error.clone()))
             .await?;
         tx.send(Event::Preferred(self.preferred(&sessions))).await?;
         tx.send(Event::DesktopContent(desktop)).await?;
+        tx.send(Event::ClosingSessions(closing_sessions)).await?;
         if let Some(doc) = &self.model.document {
             self.history.observe(doc, &self.model.layout)?;
             self.document = Some(doc.clone());
             tx.send(Event::TreeVersion(doc.version)).await?;
         }
         tx.send(Event::Tree(sessions)).await?;
+        // Report after the focus transition, including when another
+        // desktop or Corral won the CAS and removed this pane first.
+        for (address, code) in std::mem::take(&mut self.failures) {
+            if self
+                .projection
+                .panes
+                .values()
+                .any(|(addr, _, _)| addr == &address)
+            {
+                if !self
+                    .model
+                    .terminals
+                    .get(&address)
+                    .is_some_and(|t| t.incarnation().is_some())
+                {
+                    self.failures.insert(address, code);
+                }
+            } else {
+                tx.send(Event::Error(format!("Pane {address} closed · exit {code}")))
+                    .await?;
+            }
+        }
         self.publish_turns(tx).await
     }
 
@@ -822,6 +935,7 @@ impl Core {
             .then(|| LegacyGrid::new(actual, changed && actual == size));
         let mut stream = Stream {
             io: attachment,
+            paste_open: false,
             pending_turn: false,
             legacy,
         };
@@ -954,9 +1068,29 @@ impl Core {
             }
         }
         ensure!(actual == expected, REVIEW);
+        let tab_target = |tab: &str| -> Result<Option<String>> {
+            let space = layout.closing_space(&edit.base().value, tab);
+            ensure!(
+                space == hc::Layout::project(&shown.value)?.closing_space(&shown.value, tab),
+                REVIEW
+            );
+            if let Some(space) = space {
+                verify(&edit, hc::Target::Space(space))?;
+            }
+            Ok(space.map(str::to_owned))
+        };
         let removal = match &target {
             Target::Session(id) => edit.remove_group(hc::Target::Space(&id.local)).await?,
-            Target::Tab(id) => edit.remove_group(hc::Target::Tab(&id.local)).await?,
+            Target::Tab(id) => {
+                let space = tab_target(&id.local)?;
+                edit.remove_group(
+                    space
+                        .as_deref()
+                        .map(hc::Target::Space)
+                        .unwrap_or(hc::Target::Tab(&id.local)),
+                )
+                .await?
+            }
             Target::Pane(id) => {
                 let (address, block, tab) = self.binding(id)?;
 
@@ -977,7 +1111,14 @@ impl Core {
                     ensure!(found, "Pane replaced");
                     if count == 1 {
                         verify(&edit, hc::Target::Tab(tab))?;
-                        edit.remove_group(hc::Target::Tab(tab)).await?
+                        let space = tab_target(tab)?;
+                        edit.remove_group(
+                            space
+                                .as_deref()
+                                .map(hc::Target::Space)
+                                .unwrap_or(hc::Target::Tab(tab)),
+                        )
+                        .await?
                     } else {
                         edit.remove(block).await?
                     }
@@ -1030,6 +1171,16 @@ impl Core {
             hc::Event::Change(e) if e.kind == "size" => e.terminal.clone(),
             _ => None,
         };
+        if let hc::Event::Change(e) = &event
+            && e.kind == "finished"
+            && e.seq > self.model.seq
+            && matches!(e.data["reason"].as_str(), Some("exited" | "killed"))
+            && let Some(address) = &e.terminal
+            && let Some(code) = e.data["exit_code"].as_i64().filter(|c| *c != 0)
+            && self.projection.panes.values().any(|(a, _, _)| a == address)
+        {
+            self.failures.insert(address.clone(), code as i32);
+        }
         let missed = matches!(event, hc::Event::Missed(_));
         if !self.model.apply_event(&self.client, event).await? {
             return Ok(false);
@@ -1073,11 +1224,10 @@ impl Core {
     async fn create(&mut self, kind: Creation, tx: &Sender<Event>) -> Result<Id> {
         let created = match kind {
             Creation::Session => {
-                let name = format!("space {}", self.model.layout.spaces.len() + 1);
                 self.client
                     .edit()
                     .await?
-                    .create_space_with_tab(&name, hc::Run::default())
+                    .create_numbered_space(hc::Run::default())
                     .await?
             }
             Creation::Tab(id, source) => {
@@ -1203,6 +1353,7 @@ impl Core {
                     s.io.focus(on).await?;
                 }
             }
+            Paste(..) => anyhow::bail!("Native paste unavailable"),
             Input(id, data) | Pointer(id, data) => {
                 ensure!(!self.hidden.contains(&id), "Pane hidden, input not sent");
                 self.verify_stream(&id).await?;
@@ -1216,9 +1367,15 @@ impl Core {
                 if typed {
                     requests.writing(&id, &data);
                 }
-                for part in data.chunks(65536) {
-                    s.io.input(part).await?;
-                    requests.progress(tx).await?;
+                // The UI batches complete key reports and UTF-8 chunks.
+                // Await only the local stream write, never an RPC per chunk.
+                s.io.input(&data).await?;
+                if typed {
+                    match data.as_slice() {
+                        b"\x1b[200~" => s.paste_open = true,
+                        b"\x1b[201~" => s.paste_open = false,
+                        _ => {}
+                    }
                 }
             }
             AutomaticInput(id, data) => {
@@ -1230,10 +1387,25 @@ impl Core {
             }
             Resize(id, size) => self.resize(&id, size).await?,
             Create(..) => unreachable!("handled by process"),
+            RenameTab(id, label, original) => {
+                let target = hc::Target::Tab(&id.local);
+                let mut edit = self.editor(target).await?;
+                // The projection may already be newer than the prompt. Bind
+                // one surviving block, address and child from the prompt.
+                // Editor::rename rechecks membership and the child on every CAS.
+                let (pane, (addr, _, _)) = self
+                    .projection
+                    .panes
+                    .iter()
+                    .find(|(pane, (_, _, tab))| tab == &id.local && original.contains(*pane))
+                    .context("Tab replaced, rename not sent")?;
+                edit.expect_terminal(addr, pane.incarnation);
+                edit.rename(target, &label).await?;
+            }
             Rename(target, label) => {
                 let target = match &target {
                     Target::Session(id) => hc::Target::Space(&id.local),
-                    Target::Tab(id) => hc::Target::Tab(&id.local),
+                    Target::Tab(_) => anyhow::bail!("Tab rename requires the original selection"),
                     Target::Pane(id) => {
                         hc::Target::Pane(self.binding(id)?.1.as_deref().context("No layout block")?)
                     }
@@ -1344,7 +1516,7 @@ impl Core {
                         requests.progress(tx).await?;
                         continue;
                     }
-                    let edit=matches!(req, Request::Close{..} | Request::Rename(..) | Request::Divider(..));
+                    let edit=matches!(req, Request::Close{..} | Request::Rename(..) | Request::RenameTab(..) | Request::Divider(..));
                     let result=self.request(req,tx,requests).await;
                     let edited=edit && result.is_ok();
                     requests.finish(tx,result).await?;
@@ -1352,6 +1524,25 @@ impl Core {
                     requests.progress(tx).await?;
                     if edited {
                         self.model.reload(&self.client).await?;
+                        self.publish(tx).await?;
+                        publish=None;
+                    }
+                }
+                Some(done)=self.exits.join_next(), if !self.exits.is_empty()=>{
+                    let (address, result) = done?;
+                    // A failed lookup (including transport errors) is not
+                    // evidence of an exit. Keep the manual-close placeholder.
+                    if let Ok(Some((version, code))) = result
+                        && self.document.as_ref().is_none_or(|d| version > d.version)
+                    {
+                        // The document event can arrive before the RPC reply.
+                        // Queue the notice until we publish that revision.
+                        if let Some(code) = code.filter(|c| *c != 0) {
+                            self.failures.insert(address, code);
+                        }
+                        if version > self.model.version {
+                            self.model.reload(&self.client).await?;
+                        }
                         self.publish(tx).await?;
                         publish=None;
                     }
@@ -1400,8 +1591,17 @@ impl Core {
                             let actual=Size{cols:size.cols,rows:size.rows,..self.desired[&id]};
                             tx.send(Event::Size(id.clone(),actual)).await?;
                         }
-                        hc::Output::Closed(_)=>{
-                            self.streams.remove(&id);
+                        hc::Output::Closed(exit)=>{
+                            let stream=self.streams.remove(&id).expect("attached stream");
+                            let address = stream.io.terminal.address;
+                            if let Some(exit) = exit && self.record_exit(&address, &exit) {
+                                // The lifecycle event normally precedes CLOSE.
+                                // A resync can skip it, so refresh if needed.
+                                if self.model.terminals.get(&address).is_some_and(|t| t.incarnation() == id.incarnation) {
+                                    self.model.reload(&self.client).await?;
+                                }
+                                publish.get_or_insert(Instant::now()+Duration::from_millis(30));
+                            }
                             requests.freeze(tx,&id,"Terminal stream closed".into()).await?;
                         }
                     }

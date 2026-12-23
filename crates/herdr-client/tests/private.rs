@@ -1401,3 +1401,109 @@ async fn non_kept_attachment_ends_on_exit_and_on_core_restart() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn prune_checks_binding_and_child_then_repairs_stack_exactly_once() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let mut run = program("exit 23");
+    run.keep = true;
+    let shell = a.run(&run).await.unwrap();
+    let alive = b.run(&program("cat")).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while a.get(&shell.address).await.unwrap().state == "live" {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let spaces = json!({"spaces":[{"id":"s","tabs":[
+        {"id":"t","focused":"p","zoomed":"p","before":["p","gone","q"],
+         "root":{"type":"stack","id":"t","active":"p","children":[
+            {"id":"p","type":"block","content":{"terminal":shell.address}},
+            {"id":"q","type":"block","extra":17,"content":{"terminal":alive.address}}
+         ]}}
+    ]}]});
+    let version = a.doc_set(LAYOUT, &spaces, 0).await.unwrap();
+    let ended = || EndedPane {
+        tab: "t".into(),
+        pane: "p".into(),
+        address: shell.address.clone(),
+        child: Some((shell.created_ms, shell.pid)),
+        exit_code: None,
+    };
+    for stale in [
+        EndedPane {
+            child: Some((shell.created_ms, Some(0))),
+            ..ended()
+        },
+        EndedPane {
+            tab: "other".into(),
+            ..ended()
+        },
+        EndedPane {
+            pane: "q".into(),
+            ..ended()
+        },
+        EndedPane {
+            address: alive.address.clone(),
+            ..ended()
+        },
+        EndedPane {
+            pane: "q".into(),
+            address: alive.address.clone(),
+            child: None,
+            ..ended()
+        },
+    ] {
+        assert!(a.prune_ended(stale).await.unwrap().is_none());
+    }
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().version, version);
+    let (first, second) = tokio::join!(a.prune_ended(ended()), b.prune_ended(ended()));
+    let commits: Vec<_> = [first.unwrap(), second.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(commits, [(version + 1, Some(23))]);
+    let doc = a.doc_get(LAYOUT).await.unwrap();
+    let tab = &doc.value["spaces"][0]["tabs"][0];
+    assert_eq!(tab["focused"], "q");
+    assert_eq!(tab["before"], json!([]));
+    assert!(tab["zoomed"].is_null());
+    assert_eq!(tab["root"]["active"], "q");
+    assert_eq!(tab["root"]["children"][0]["extra"], 17);
+    assert_eq!(
+        b.get(&alive.address).await.unwrap().incarnation(),
+        alive.incarnation()
+    );
+}
+
+#[tokio::test]
+async fn missing_requires_previous_child_and_unknown_space_content_survives() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let spaces = json!({"active":"s","spaces":[{"id":"s","active":"t","future":{"ids":[1,2]},"tabs":[
+        {"id":"t","root":{"id":"p","type":"block","content":{"terminal":"t9999"}}}
+    ]}]});
+    let version = a.doc_set(LAYOUT, &spaces, 0).await.unwrap();
+    let ended = |child| EndedPane {
+        tab: "t".into(),
+        pane: "p".into(),
+        address: "t9999".into(),
+        child,
+        exit_code: None,
+    };
+    assert!(a.prune_ended(ended(None)).await.unwrap().is_none());
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, spaces);
+    assert_eq!(
+        a.prune_ended(ended(Some((1, Some(2))))).await.unwrap(),
+        Some((version + 1, None))
+    );
+    assert_eq!(
+        a.doc_get(LAYOUT).await.unwrap().value,
+        json!({
+            "active":"s","spaces":[{"id":"s","active":null,"future":{"ids":[1,2]},"tabs":[]}]
+        })
+    );
+}

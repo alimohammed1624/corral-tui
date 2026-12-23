@@ -294,6 +294,7 @@ impl Demo {
                 }
                 return Ok(vec![]);
             }
+            Paste(..) => anyhow::bail!("Native paste unavailable"),
             FocusReport(..) | Input(..) | Pointer(..) | AutomaticInput(..) => {
                 unreachable!("handled asynchronously")
             }
@@ -321,6 +322,7 @@ impl Demo {
                     }
                 }
             }
+            RenameTab(id, title, _) => return self.request(Rename(Target::Tab(id), title), output),
             Rename(target, title) => match target {
                 Target::Session(id) => {
                     if let Some((n, s)) = self
