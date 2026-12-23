@@ -569,6 +569,7 @@ fn prompt_tracks_contents_and_original_version() {
     let mut app = tree_app(1);
     prefix(&mut app);
     key(&mut app, '&');
+    render(&mut app);
     app.event(0, Event::TreeVersion(6));
     app.event(0, Event::Tree(sessions(2)));
     key(&mut app, 'y');
@@ -785,7 +786,7 @@ fn prompt_ignores_automatic_titles_focus_order_and_rename_edits() {
 #[test]
 fn cancellation_is_modal_until_explicitly_dismissed() {
     for disconnect in [false, true] {
-        for hotkey in ['r', ',', '$', 'x', '&', 'X', 'w', '?', '['] {
+        for hotkey in ['r', ',', '$', 'x', '&', 'X', '?', '['] {
             let mut app = tree_app(1);
             prefix(&mut app);
             key(&mut app, hotkey);
@@ -1091,4 +1092,321 @@ fn cluster_advance_matches_kitty_even_for_multiple_spacing_marks() {
         assert_eq!(s.line(0), text);
         assert_eq!(s.cursor().unwrap().x, columns, "{text}");
     }
+}
+
+#[test]
+fn legacy_projection_bounds_clusters_without_rewriting_pane_text() {
+    // A standalone Hangul trailing jamo is zero width in the VT. Kitty
+    // gives it its own column after a Latin letter, even through tmux.
+    let text = "A\u{d7e2}\u{301}ZZ e\u{301} क्षि";
+    for chunk in [1, 4, text.len()] {
+        let mut app = tree_app(1);
+        let pane = Id::new("demo", 1);
+        for data in text.as_bytes().chunks(chunk) {
+            app.event(
+                0,
+                Event::Terminal(pane.clone(), Output::Live(data.to_vec())),
+            );
+        }
+        for widths in [false, true] {
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    app.draw(frame);
+                    app.encode_frame(frame, widths);
+                })
+                .unwrap();
+            let grid = terminal.backend().buffer();
+            assert_eq!(grid[(26, 2)].symbol(), "Z");
+            assert_eq!(grid[(27, 2)].symbol(), "Z");
+            assert!(grid[(29, 2)].symbol().contains("e\u{301}"));
+            if widths {
+                assert!(grid[(25, 2)].symbol().contains("A\u{d7e2}\u{301}"));
+                assert!(grid[(31, 2)].symbol().contains("क्षि"));
+            } else {
+                assert!(grid[(25, 2)].symbol().starts_with('�'));
+                assert!(grid[(31, 2)].symbol().starts_with('�'));
+            }
+        }
+        assert!(render(&mut app).contains(text));
+        app.event(
+            0,
+            Event::Terminal(pane, Output::Live(b"\x1bc\x1b[2J\x1b[Hclean".to_vec())),
+        );
+        assert!(render(&mut app).contains("│clean        "));
+    }
+}
+
+#[test]
+fn confirmation_requires_visible_prompt_even_after_resize() {
+    for action in ['x', '&', 'X', ',', 'r', '$'] {
+        let mut app = tree_app(1);
+        app.enhanced_keyboard = true;
+        app.outbox.clear();
+        prefix(&mut app);
+        key(&mut app, action);
+        let rename = matches!(action, ',' | 'r' | '$');
+        if rename {
+            key(&mut app, 'z');
+        }
+        let answer = |app: &mut App| {
+            app.input(Input::Key(KeyEvent::new(
+                if rename {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char('y')
+                },
+                Mod::NONE,
+            )))
+        };
+        answer(&mut app);
+        render(&mut app);
+        for (w, h) in [(20, 4), (12, 5)] {
+            app.input(Input::Resize(w, h));
+            answer(&mut app);
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            if !rename || h < 5 {
+                answer(&mut app);
+            }
+        }
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Rename(..) | Request::Close { .. }))
+        );
+        render(&mut app);
+        answer(&mut app);
+        assert!(matches!(
+            app.outbox.last(),
+            Some((0, Request::Close { .. } | Request::Rename(..)))
+        ));
+    }
+}
+
+#[test]
+fn later_user_input_revokes_pending_focus() {
+    for action in ['C', 'c', '%'] {
+        for typed in [false, true] {
+            let mut app = tree_app(1);
+            prefix(&mut app);
+            key(&mut app, action);
+            if typed {
+                key(&mut app, 'a');
+            }
+            let mut next = sessions(1);
+            match action {
+                'C' => {
+                    let mut extra = sessions(2).remove(0);
+                    extra.id = Id::new("demo", "extra");
+                    extra.tabs.remove(0);
+                    next.push(extra);
+                }
+                'c' => next = sessions(2),
+                _ => next[0].tabs[0].root = split(),
+            }
+            app.event(0, Event::Tree(next));
+            render(&mut app);
+            key(&mut app, 'q');
+            let expected = if typed { "1" } else { "2" };
+            assert!(
+                matches!(app.outbox.last(),Some((0,Request::Input(id,_))) if id.local==expected),
+                "{action}"
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_tracks_history_reflow_and_reports_eviction() {
+    let mut app = tree_app(1);
+    let emit = |app: &mut App, text: &str| {
+        app.event(
+            0,
+            Event::Terminal(Id::new("demo", 1), Output::Live(text.as_bytes().to_owned())),
+        )
+    };
+    emit(
+        &mut app,
+        &format!(
+            "{}\r\nsecond\r\nthird\r\n{}",
+            "x".repeat(60),
+            "tail\r\n".repeat(50)
+        ),
+    );
+    prefix(&mut app);
+    key(&mut app, '[');
+    for k in ['g', ' ', 'j', 'j'] {
+        key(&mut app, k)
+    }
+    emit(&mut app, &"added\r\n".repeat(7));
+    app.event(0, Event::Size(Id::new("demo", 1), Size::new(28, 5)));
+    assert!(render(&mut app).contains("third"));
+    key(&mut app, 'y');
+    let copied = STANDARD.decode(app.clipboard.take().unwrap()).unwrap();
+    assert_eq!(
+        String::from_utf8(copied).unwrap(),
+        format!("{}\nsecond\nthird", "x".repeat(60))
+    );
+    prefix(&mut app);
+    key(&mut app, '[');
+    for k in ['g', ' ', 'j'] {
+        key(&mut app, k)
+    }
+    emit(&mut app, &"new\r\n".repeat(5100));
+    assert!(render(&mut app).contains("evicted"));
+    key(&mut app, 'y');
+    assert!(app.clipboard.is_none());
+}
+
+#[test]
+fn palette_is_outer_default_with_ordered_pane_overrides() {
+    let mut palette = corral::terminal::Palette::default();
+    palette.record(b"4;1;rgb:1234/5678/9abc").unwrap();
+    palette.record(b"10;rgb:a/b/c").unwrap();
+    assert!(palette.record(b"11;rgb:ff/ff/ff;bad").is_none());
+    let mut first = Screen::with_palette(size(), palette.clone());
+    let mut other = Screen::with_palette(size(), palette);
+    let query = "\x1b]4;1;?\x07";
+    let default = b"\x1b]4;1;rgb:1212/5656/9a9a\x07";
+    assert_eq!(
+        live(&mut first, "\x1b]10;?\x07"),
+        b"\x1b]10;rgb:aaaa/bbbb/cccc\x07"
+    );
+    let combined = live(&mut first, &format!("{query}\x1b]4;1;#aabbcc\x07{query}"));
+    assert_eq!(
+        combined,
+        [&default[..], b"\x1b]4;1;rgb:aaaa/bbbb/cccc\x07"].concat()
+    );
+    assert_eq!(live(&mut other, query), default);
+    first.apply(Output::Reset(size()));
+    assert_eq!(live(&mut first, query), default);
+}
+
+#[test]
+fn dec_screen_reverse_and_soft_reset() {
+    use ratatui::style::Modifier;
+    let mut s = Screen::new(size());
+    let response = live(
+        &mut s,
+        "A\x1b[31;7mB\x1b[?1;5;1002;1004;1006;2004h\x1b[?7;25l\x1b[?5$p",
+    );
+    assert_eq!(response, b"\x1b[?5;1$y");
+    let inverse = |s: &Screen, x| {
+        s.cell(x, 0, false)
+            .style
+            .add_modifier
+            .contains(Modifier::REVERSED)
+    };
+    assert!(inverse(&s, 0) && !inverse(&s, 1) && inverse(&s, 2));
+    assert_eq!(live(&mut s, "\x1b[!pC\x1b[?5$p"), b"\x1b[?5;2$y");
+    assert_eq!(s.line(0), "ABC");
+    assert!(!inverse(&s, 0) && inverse(&s, 1) && !inverse(&s, 2));
+    assert_eq!(s.cell(2, 0, false).style.fg, Some(Color::Reset));
+    let m = s.modes();
+    assert!(
+        !m.application_cursor
+            && !m.bracketed_paste
+            && !m.focus
+            && !m.sgr_mouse
+            && m.mouse == Mouse::Off
+    );
+    assert!(s.cursor().is_some());
+}
+
+#[test]
+fn hyperlink_is_encoded_per_cell_with_no_untrusted_parameters() {
+    let mut app = tree_app(1);
+    let good = "https://example.org/docs#section";
+    let mut text = String::new();
+    for link in [
+        good,
+        "file:///etc/passwd",
+        "javascript:foo",
+        "https://u@example.org",
+        "https://x/\u{202e}",
+        "https://x/ bad",
+        &format!("https://x/{}", "a".repeat(2100)),
+    ] {
+        text.push_str(&format!("\x1b]8;id=untrusted;{link}\x1b\\A\x1b]8;;\x1b\\"));
+    }
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(text.into_bytes())),
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| {
+        app.draw(f);
+        app.encode_frame(f, false);
+        assert_eq!(
+            f.buffer_mut()[(25, 2)].symbol(),
+            format!("\x1b]8;;{good}\x1b\\A\x1b]8;;\x1b\\")
+        );
+        for x in 26..32 {
+            assert_eq!(f.buffer_mut()[(x, 2)].symbol(), "A");
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn reflow_preserves_partial_logical_line() {
+    let mut app = tree_app(1);
+    let id = Id::new("demo", 1);
+    app.event(0, Event::Size(id.clone(), Size::new(6, 5)));
+    app.event(
+        0,
+        Event::Terminal(id.clone(), Output::Live(b"111111222222333333".to_vec())),
+    );
+    prefix(&mut app);
+    key(&mut app, '[');
+    for c in ['g', 'j', ' '] {
+        key(&mut app, c);
+    }
+    for width in [12, 4, 20] {
+        app.event(0, Event::Size(id.clone(), Size::new(width, 5)));
+        render(&mut app);
+    }
+    key(&mut app, 'y');
+    assert_eq!(
+        STANDARD.decode(app.clipboard.take().unwrap()).unwrap(),
+        b"222222"
+    );
+}
+
+#[test]
+fn switcher_preserves_query_and_target_when_active_server_drops() {
+    let mut app = App::new(
+        ["first", "demo"]
+            .map(|id| Host {
+                id: id.into(),
+                title: id.into(),
+                capabilities: Capabilities::all(),
+            })
+            .to_vec(),
+        'b',
+        24,
+    );
+    for i in 0..2 {
+        app.event(i, Event::Connection(Connection::Connected));
+    }
+    app.event(0, Event::Tree(vec![]));
+    app.event(1, Event::Tree(sessions(2)));
+    render(&mut app);
+    prefix(&mut app);
+    key(&mut app, 'w');
+    for c in "demo".chars() {
+        key(&mut app, c)
+    }
+    app.input(Input::Key(KeyEvent::new(KeyCode::Down, Mod::NONE)));
+    assert!(render(&mut app).contains("› demo"));
+    app.event(
+        1,
+        Event::Connection(Connection::Disconnected("down".into())),
+    );
+    assert!(render(&mut app).contains("› demo"));
+    assert!(!render(&mut app).contains(" / shell2"));
+    app.event(1, Event::Connection(Connection::Connected));
+    app.event(1, Event::Tree(sessions(2)));
+    assert!(render(&mut app).contains(" / shell2"));
 }

@@ -6,6 +6,7 @@ also runs directly in Kitty to provide a reference for offsets and cropping.
 
 import argparse
 import base64
+import concurrent.futures
 import os
 import shlex
 import signal
@@ -183,7 +184,6 @@ def launch():
 
 
 def run(binary, out):
-    os.chdir(ROOT)
     left, right = 25, 78
     # Keep the outer shell open after detach so stale graphics are observable.
     cmd = ["sh", "-c", f"{shlex.quote(str(binary))} --demo; echo CORRAL_EXITED; exec sleep 60"]
@@ -382,7 +382,8 @@ if __name__ == "__main__":
         args.out.mkdir(parents=True, exist_ok=True)
         binary = args.binary.resolve()
         out = args.out.resolve()
-        run(binary, out)
-        controls(binary, out)
-        delayed(binary, out)
-        fallback(binary, out)
+        os.chdir(ROOT)
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            jobs = [pool.submit(check, binary, out) for check in (run, controls, delayed, fallback)]
+            for job in jobs:
+                job.result()

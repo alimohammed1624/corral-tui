@@ -341,9 +341,10 @@ impl Backend for Demo {
         events
             .send(Event::Connection(Connection::Connected))
             .await?;
-        let (tx, mut rx) = mpsc::channel::<PtyOutput>(64);
+        let (tx, mut rx) = mpsc::channel::<PtyOutput>(2);
         loop {
             tokio::select! {
+                biased;
                 req=requests.recv()=>{
                     let Some(req)=req else{break};
                     let updates=self.request(req,&tx).unwrap_or_else(|e|vec![Event::Error(e.to_string())]);

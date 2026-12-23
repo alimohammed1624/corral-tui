@@ -15,7 +15,7 @@ pub enum Address {
 }
 
 #[async_trait]
-pub(super) trait Driver: Send + Sync {
+pub(super) trait Driver: Backend + Sync {
     async fn connect(&self) -> Result<Box<dyn Live>>;
 }
 
@@ -52,8 +52,14 @@ pub(super) async fn run(
                 req = rx.recv() => if req.is_none() { return Ok(()) },
             }
         };
+        let mut interrupted = false;
         let error = match attempt {
             Ok(live) => {
+                // Commands still queued before Connected belong to the
+                // previous generation, even if this server reuses its IDs.
+                for _ in 0..rx.len() {
+                    let _ = rx.try_recv();
+                }
                 offline = false;
                 delay = 1;
                 tx.send(Event::Connection(Connection::Connected)).await?;
@@ -66,7 +72,10 @@ pub(super) async fn run(
                         tx.send(Event::Connection(Connection::Reconnecting)).await?;
                         continue;
                     }
-                    Err(e) => e,
+                    Err(e) => {
+                        interrupted = true;
+                        e
+                    }
                 }
             }
             Err(e) => e,
@@ -89,6 +98,15 @@ pub(super) async fn run(
             };
             tx.send(Event::Connection(Connection::Disconnected(reason)))
                 .await?;
+            if interrupted {
+                // A completed write is not an acknowledgement that the
+                // program received it. Never replay ambiguous input or edits.
+                tx.send(Event::Error(format!(
+                    "{} disconnected · check pending input or edits before retrying",
+                    driver.host().title
+                )))
+                .await?;
+            }
             offline = true;
         }
         let pause = sleep(Duration::from_secs(delay));

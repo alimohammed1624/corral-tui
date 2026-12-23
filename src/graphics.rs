@@ -600,9 +600,7 @@ impl Painter {
         if self.refresh_due() || wanted.is_empty() {
             self.refresh = None;
         }
-        if !wanted.is_subset(&uploaded) {
-            self.refresh = Some(Instant::now() + Duration::from_millis(60));
-        }
+        let transmitting = !wanted.is_subset(&uploaded);
         write!(out, "\x1b7")?;
         for id in &uploaded {
             let code = if wanted.contains(id) { 'i' } else { 'I' };
@@ -653,6 +651,12 @@ impl Painter {
         }
         write!(out, "\x1b8")?;
         self.last = draws;
-        out.flush()
+        out.flush()?;
+        // Writing a large upload to a busy tty can take longer than the
+        // whole refresh interval. Count from delivery of the last chunk.
+        if transmitting {
+            self.refresh = Some(Instant::now() + Duration::from_millis(60));
+        }
+        Ok(())
     }
 }

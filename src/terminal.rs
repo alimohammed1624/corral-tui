@@ -8,7 +8,8 @@ use alacritty_terminal::{
     Term,
     event::{Event as VtEvent, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    index::{Column, Line, Point},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
     term::{Config, Osc52, TermMode as Mode, cell::Flags},
     vte,
     vte::ansi::{Color as VtColor, CursorShape, Processor, Rgb},
@@ -37,7 +38,7 @@ pub(crate) fn cell_width(text: &str) -> usize {
 }
 // Some spacing marks (notably Myanmar vowel signs) have a UAX #29
 // boundary but still occupy the preceding cell in Kitty.
-fn single_cluster(text: &str) -> bool {
+pub(crate) fn single_cluster(text: &str) -> bool {
     Span::raw(text)
         .styled_graphemes(Style::default())
         .skip(1)
@@ -70,6 +71,10 @@ impl EventListener for Listener {
 // clears or individual scroll operations. Stop at those VT boundaries so we
 // can use the real cursor immediately before dispatching the final byte.
 enum Effect {
+    Modes { reverse: Option<bool>, switch: bool },
+    ReverseQuery,
+    SoftReset,
+    Color,
     CellPixels,
     Intensity(Flags),
     Index,
@@ -80,7 +85,6 @@ enum Effect {
     Clear,
     ClearHistory,
     Reset,
-    Switch,
 }
 #[derive(Default)]
 struct Observe(Option<Effect>, Option<char>);
@@ -107,16 +111,24 @@ impl vte::Perform for Observe {
             _ => None,
         };
     }
+    fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if matches!(params.first().copied(), Some(b"4" | b"10" | b"11" | b"12")) {
+            self.0 = Some(Effect::Color);
+        }
+    }
     fn csi_dispatch(&mut self, params: &vte::Params, intermediate: &[u8], ignore: bool, c: char) {
         if ignore {
             return;
         }
-        if intermediate == b"?"
-            && matches!(c, 'h' | 'l')
-            && params.iter().any(|n| matches!(n, [47 | 1047 | 1049]))
-        {
-            self.0 = Some(Effect::Switch);
-            return;
+        if intermediate == b"!" && c == 'p' {
+            self.0 = Some(Effect::SoftReset);
+        } else if intermediate == b"?$" && c == 'p' && params.iter().next() == Some(&[5][..]) {
+            self.0 = Some(Effect::ReverseQuery);
+        } else if intermediate == b"?" && matches!(c, 'h' | 'l') {
+            self.0 = Some(Effect::Modes {
+                reverse: params.iter().any(|n| n == [5]).then_some(c == 'h'),
+                switch: params.iter().any(|n| matches!(n, [47 | 1047 | 1049])),
+            });
         }
         if !intermediate.is_empty() {
             return;
@@ -194,7 +206,58 @@ struct Snapshot {
     cursor: Option<Cursor>,
     modes: Modes,
 }
+/// Startup replies are shared defaults. Pane-local OSC palette changes
+/// remain in the individual VT, including across alternate-screen changes.
+#[derive(Clone)]
+pub struct Palette([Option<Rgb>; 259]);
+impl Default for Palette {
+    fn default() -> Self {
+        Self([None; 259])
+    }
+}
+impl Palette {
+    pub fn record(&mut self, response: &[u8]) -> Option<()> {
+        let mut fields = std::str::from_utf8(response).ok()?.split(';');
+        let index = match fields.next()? {
+            "4" => fields.next()?.parse::<u8>().ok()? as usize,
+            "10" => 256,
+            "11" => 257,
+            "12" => 258,
+            _ => return None,
+        };
+        let mut components = fields.next()?.strip_prefix("rgb:")?.split('/');
+        let mut channel = || {
+            let value = components.next()?;
+            if !(1..=4).contains(&value.len()) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let n = u32::from_str_radix(value, 16).ok()?;
+            let max = (1u32 << (4 * value.len())) - 1;
+            Some(((n * 255 + max / 2) / max) as u8)
+        };
+        let color = Rgb {
+            r: channel()?,
+            g: channel()?,
+            b: channel()?,
+        };
+        if fields.next().is_some() || components.next().is_some() {
+            return None;
+        }
+        self.0[index] = Some(color);
+        Some(())
+    }
+}
+const HISTORY: usize = 5000;
+#[derive(Default, Clone, Copy)]
+pub(crate) struct CopyView {
+    pub row: u16,
+    pub anchor: Option<i32>,
+    // A previously whole row can occupy part of a row after reflow.
+    pub columns: Option<(u16, u16)>,
+}
 pub struct Screen {
+    palette: Palette,
+    reverse: bool,
     term: Term<Listener>,
     parser: Processor,
     events: Listener,
@@ -218,15 +281,20 @@ fn bounded(mut s: Size) -> Size {
 }
 impl Screen {
     pub fn new(size: Size) -> Self {
+        Self::with_palette(size, Palette::default())
+    }
+    pub fn with_palette(size: Size, palette: Palette) -> Self {
         let size = bounded(size);
         let events = Listener::default();
         let config = Config {
             kitty_keyboard: true,
             osc52: Osc52::Disabled,
-            scrolling_history: 5000,
+            scrolling_history: HISTORY,
             ..Default::default()
         };
         Self {
+            palette,
+            reverse: false,
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
             events,
@@ -261,6 +329,139 @@ impl Screen {
         self.margins = 0..i32::from(size.rows);
         self.graphics.scroll(shift, self.modes().alternate);
         self.size = size;
+    }
+    // Alacritty rotates its selection on every scroll (including at the
+    // history limit, where neither cursor position nor history length moves).
+    // Keep it installed only across a mutation. An erased or partially evicted
+    // range must not be clamped to unrelated text.
+    pub(crate) fn track_copy<T>(
+        &mut self,
+        view: &mut CopyView,
+        update: impl FnOnce(&mut Self) -> T,
+    ) -> (T, bool) {
+        let CopyView {
+            row,
+            anchor,
+            columns,
+        } = view;
+        let cursor = i32::from(*row) - self.offset() as i32;
+        let mark = anchor.unwrap_or(cursor);
+        let start = cursor.min(mark);
+        let end = cursor.max(mark);
+        let mut span = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(start), Column(columns.map_or(0, |c| c.0.into()))),
+            Side::Left,
+        );
+        span.update(
+            Point::new(
+                Line(end),
+                Column(columns.map_or(self.term.columns() - 1, |c| c.1.into())),
+            ),
+            Side::Right,
+        );
+        self.term.selection = Some(span);
+        let result = update(self);
+        let Some(range) = self
+            .term
+            .selection
+            .take()
+            .and_then(|s| s.to_range(&self.term))
+        else {
+            return (result, false);
+        };
+        let (a, b) = (range.start.line.0, range.end.line.0);
+        if b - a != end - start {
+            return (result, false);
+        }
+        let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
+        *anchor = anchor.map(|_| other);
+        self.show_row(target, row);
+        (result, true)
+    }
+    fn show_row(&mut self, target: i32, row: &mut u16) {
+        let desired = i32::from((*row).min(self.size.rows - 1)) - target;
+        let delta = desired - self.offset() as i32;
+        if delta != 0 {
+            self.scroll(delta);
+        }
+        *row = (target + self.offset() as i32).clamp(0, i32::from(self.size.rows - 1)) as u16;
+    }
+    // Logical line and cell offset at the beginning of each physical row.
+    // Wide-character padding at a wrap boundary consumes no source cell.
+    fn reflow_map(&self) -> Vec<(usize, usize)> {
+        let mut pos = (0, 0);
+        (self.term.topmost_line().0..=self.term.bottommost_line().0)
+            .map(|y| {
+                let current = pos;
+                let flags = self.term.grid()[Line(y)][self.term.last_column()].flags;
+                if flags.contains(Flags::WRAPLINE) {
+                    pos.1 += self.term.columns()
+                        - usize::from(flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+                } else {
+                    pos = (pos.0 + 1, 0);
+                }
+                current
+            })
+            .collect()
+    }
+    pub(crate) fn resize_copy(&mut self, size: Size, view: &mut CopyView) -> bool {
+        if bounded(size).cols == self.size.cols {
+            return self.track_copy(view, |s| s.resize(size)).1;
+        }
+        let before = self.reflow_map();
+        let CopyView {
+            row,
+            anchor,
+            columns,
+        } = view;
+        let cursor = i32::from(*row) - self.offset() as i32;
+        let top = self.term.topmost_line().0;
+        let mark = anchor.unwrap_or(cursor);
+        let (Some(mut from), Some(mut to)) = (
+            before.get((cursor.min(mark) - top) as usize).copied(),
+            before.get((cursor.max(mark) - top) as usize).copied(),
+        ) else {
+            self.resize(size);
+            return false;
+        };
+
+        // A selection covers entire rows, including any new wrap at the end.
+        if anchor.is_some() {
+            let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
+            from.1 += usize::from(left);
+            to.1 += usize::from(right);
+        }
+        self.resize(size);
+        let after = self.reflow_map();
+        let lost = if self.term.history_size() == HISTORY {
+            before
+                .last()
+                .unwrap()
+                .0
+                .saturating_sub(after.last().unwrap().0)
+        } else {
+            0
+        };
+        let project = |(n, offset): (usize, usize)| -> Option<(i32, u16)> {
+            let line = n.checked_sub(lost)?;
+            let index = after
+                .partition_point(|&p| p <= (line, offset))
+                .checked_sub(1)?;
+            if after[index].0 != line {
+                return None;
+            }
+            let col = (offset - after[index].1).min(self.term.columns() - 1) as u16;
+            Some((index as i32 + self.term.topmost_line().0, col))
+        };
+        let (Some((a, left)), Some((b, right))) = (project(from), project(to)) else {
+            return false;
+        };
+        *columns = anchor.map(|_| (left, right));
+        let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
+        *anchor = anchor.map(|_| other);
+        self.show_row(target, row);
+        true
     }
     pub fn scroll(&mut self, lines: i32) {
         self.term.scroll_display(Scroll::Delta(lines))
@@ -496,6 +697,51 @@ impl Screen {
         let top = self.margins.start;
         let rows = i32::from(self.size.rows);
         match effect {
+            Effect::Modes { reverse, switch } => {
+                if let Some(value) = reverse {
+                    self.reverse = value;
+                }
+                if switch && alt != self.modes().alternate {
+                    if alt {
+                        self.graphics = self.primary.take().unwrap_or_default()
+                    } else {
+                        self.primary = Some(std::mem::take(&mut self.graphics))
+                    }
+                }
+            }
+            Effect::Color => {
+                // Resolve before a later OSC in this same PTY read changes it.
+                let mut queue = self.events.0.borrow_mut();
+                for event in queue.iter_mut().rev() {
+                    let VtEvent::ColorRequest(i, reply) = event else {
+                        break;
+                    };
+                    *event = VtEvent::PtyWrite(reply(self.query_color(*i)));
+                }
+            }
+            Effect::ReverseQuery => {
+                if let Some(VtEvent::PtyWrite(reply)) = self.events.0.borrow_mut().last_mut()
+                    && reply == "\x1b[?5;0$y"
+                {
+                    *reply = if self.reverse {
+                        "\x1b[?5;1$y"
+                    } else {
+                        "\x1b[?5;2$y"
+                    }
+                    .into()
+                }
+            }
+            Effect::SoftReset => {
+                // DECSTR preserves the page and physical cursor position.
+                let point = self.term.grid().cursor.point;
+                self.reverse = false;
+                self.margins = 0..rows;
+                self.parser.advance(&mut self.term,b"\x1b[?1;6;1000;1002;1003;1004;1005;1006;2004l\x1b[?7;25h\x1b[4;20l\x1b>\x1b[r\x1b[0 q\x1b(B\x0f");
+                let grid = self.term.grid_mut();
+                grid.cursor.template = Default::default();
+                grid.cursor.point = point;
+                grid.saved_cursor = Default::default();
+            }
             Effect::CellPixels => self.events.send_event(VtEvent::PtyWrite(format!(
                 "\x1b[6;{};{}t",
                 self.size.cell_height, self.size.cell_width
@@ -514,16 +760,10 @@ impl Screen {
             Effect::Clear => self.graphics.clear_screen(alt),
             Effect::ClearHistory => self.graphics.clear_history(),
             Effect::Reset => {
+                self.reverse = false;
                 self.graphics = Graphics::default();
                 self.primary = None;
                 self.margins = 0..rows;
-            }
-            Effect::Switch if alt != self.modes().alternate => {
-                if alt {
-                    self.graphics = self.primary.take().unwrap_or_default()
-                } else {
-                    self.primary = Some(std::mem::take(&mut self.graphics))
-                }
             }
             _ => {}
         }
@@ -548,6 +788,11 @@ impl Screen {
             None
         }
     }
+    fn query_color(&self, i: usize) -> Rgb {
+        self.term.colors()[i]
+            .or_else(|| self.palette.0.get(i).copied().flatten())
+            .unwrap_or_else(|| default_color(i))
+    }
     fn drain(&mut self) -> Vec<u8> {
         let mut bytes = vec![];
         for event in self.events.0.borrow_mut().drain(..) {
@@ -565,7 +810,7 @@ impl Screen {
                     .into_bytes(),
                 ),
                 VtEvent::ColorRequest(i, reply) if i < 269 => {
-                    let color = self.term.colors()[i].unwrap_or_else(|| default_color(i));
+                    let color = self.query_color(i);
                     bytes.extend(reply(color).into_bytes())
                 }
                 VtEvent::Title(title) => self.title = clean(&title),
@@ -581,7 +826,7 @@ impl Screen {
         let live = matches!(output, Output::Live(_));
         let mut reply = vec![];
         match output {
-            Output::Reset(size) => *self = Self::new(size),
+            Output::Reset(size) => *self = Self::with_palette(size, self.palette.clone()),
             Output::Grid(grid) => self.patch(grid),
             Output::Replay(bytes) | Output::Live(bytes) => {
                 self.snapshot = None;
@@ -703,6 +948,40 @@ impl Screen {
             }
         }
     }
+    pub(crate) fn hyperlink(
+        &self,
+        x: u16,
+        y: u16,
+    ) -> Option<alacritty_terminal::term::cell::Hyperlink> {
+        if self.snapshot.is_some() || x >= self.size.cols || y >= self.size.rows {
+            return None;
+        }
+        let line = Line(i32::from(y) - self.offset() as i32);
+        let cell = &self.term.grid()[line][Column(x as usize)];
+        let link = cell.hyperlink()?;
+        let uri = link.uri();
+        if uri.len() > 2048
+            || uri.chars().any(|c| {
+                !crate::printable(c) || c.is_whitespace() || matches!(c, '\\' | '\u{10eeee}')
+            })
+        {
+            return None;
+        }
+        let authority = uri
+            .strip_prefix("https://")
+            .or_else(|| uri.strip_prefix("http://"))?
+            .split(['/', '?', '#'])
+            .next()?;
+        if authority.is_empty()
+            || authority.contains('@')
+            || !authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        {
+            return None;
+        }
+        Some(link)
+    }
     pub fn underline(&self, x: u16, y: u16) -> u8 {
         if self.snapshot.is_some() || x >= self.size.cols || y >= self.size.rows {
             return 0;
@@ -745,12 +1024,14 @@ impl Screen {
             (Flags::DIM, Modifier::DIM),
             (Flags::ITALIC, Modifier::ITALIC),
             (Flags::ALL_UNDERLINES, Modifier::UNDERLINED),
-            (Flags::INVERSE, Modifier::REVERSED),
             (Flags::STRIKEOUT, Modifier::CROSSED_OUT),
         ] {
             if c.flags.intersects(flag) {
                 style = style.add_modifier(modifier)
             }
+        }
+        if self.reverse ^ c.flags.contains(Flags::INVERSE) {
+            style = style.add_modifier(Modifier::REVERSED);
         }
         let mut text = if !crate::printable(c.c) || c.flags.contains(Flags::HIDDEN) {
             " ".to_string()
@@ -811,6 +1092,9 @@ impl Screen {
     /// Selection endpoints are rows relative to the bottom viewport. Negative
     /// values address history even after the selection has moved off-screen.
     pub fn selection(&self, a: i32, b: i32) -> String {
+        self.copy_text(a, b, None)
+    }
+    pub(crate) fn copy_text(&self, a: i32, b: i32, columns: Option<(u16, u16)>) -> String {
         let min = -(self.term.history_size() as i32);
         let max = i32::from(self.size.rows - 1);
         let start = a.min(b).clamp(min, max);
@@ -821,9 +1105,10 @@ impl Screen {
                 .collect::<Vec<_>>()
                 .join("\n");
         }
+        let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
         self.term.bounds_to_string(
-            Point::new(Line(start), Column(0)),
-            Point::new(Line(end), self.term.last_column()),
+            Point::new(Line(start), Column(left.into())),
+            Point::new(Line(end), Column(right.into())),
         )
     }
     pub fn line(&self, y: u16) -> String {

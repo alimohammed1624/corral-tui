@@ -37,7 +37,7 @@ impl Driver for Rex {
             Address::Socket(path) => api::Transport::unix(path),
             Address::Ssh { host, socket } => api::Transport::ssh(host, socket)?,
         };
-        let client = api::Client::connect(transport).await?;
+        let client = api::Client::connect_once(transport).await?;
         Ok(Box::new(Control {
             name: self.name.clone(),
             model: client.model(),
@@ -418,6 +418,7 @@ impl Control {
                     self.claim(&id).await?;
                 }
                 let Some(stream) = self.streams.get(&id).filter(|s| s.visible) else {
+                    ensure!(!typed, "Pane unavailable, input not sent");
                     return Ok(());
                 };
                 let sid = &stream.sid;

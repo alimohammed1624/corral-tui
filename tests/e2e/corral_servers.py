@@ -984,6 +984,309 @@ def close_on_exit(s):
     until(lambda: len(s.hc("terminal.list")["terminals"]) == 3, "all pending stops dispatched")
 
 
+def backend(tag):
+    return "herdr-core" if tag == "H" else "rex"
+
+
+def server_grid(s, tag, alt=False):
+    if tag == "R":
+        record = size(s, s.ralt if alt else s.bid)
+        return record["columns"], record["rows"]
+    addr = "t2" if alt else "t1"
+    record = next(t for t in s.hc("terminal.list")["terminals"] if t["address"] == addr)
+    return record["cols"], record["rows"]
+
+
+@contextmanager
+def paused(s, tag):
+    """Pause only the child we spawned or the authenticated private socket peer."""
+    import signal
+    import struct
+    if tag == "R":
+        pid = s.child.pid
+    else:
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect(str(s.core))
+            pid = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+    fd = os.pidfd_open(pid)
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        assert os.fsencode("HOME=" + str(s.root / "HOME")) in env
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            yield
+            time.sleep(.14)
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+    finally:
+        os.close(fd)
+
+
+def nvim_case(s):
+    if not shutil.which("nvim"):
+        print("SKIP nvim resize requires Neovim")
+        return
+    print("Neovim insert mode", flush=True)
+    home = s.root / "HOME"
+    shutil.copyfile(HERE.parents[1] / "README.md", home / "notes")
+    (home / "resize.vim").write_text("""set noswapfile
+autocmd VimResized * call writefile([printf('%dx%d', &columns, &lines)], expand('~/dimensions'))
+doautocmd VimResized
+""")
+    for tag in "HR":
+        with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=38) as t:
+            t.wait_for("HISTORYEND")
+            paste(t, 'TERM=xterm-256color nvim -u NONE -i NONE -n -S "$HOME/resize.vim" "$HOME/notes"')
+            t.wait_for("Get started")
+            t.key("shift+g", "o")
+            t.type("NVIM-EDITED")
+            t.wait_for("-- INSERT --")
+            # An equally sized passive viewer is ambiguous on legacy Core.
+            with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=38) as viewer:
+                viewer.wait_for("NVIM-EDITED")
+                viewer.resize(106, 28)
+                time.sleep(.35)
+                assert server_grid(s, tag) == (104, 34)
+                assert (home / "dimensions").read_text().strip() == "104x34"
+                detach(viewer)
+            for cols, rows in [(99, 24), (130, 38), (106, 27), (130, 38)]:
+                t.resize(cols, rows)
+                expected = cols-26, rows-4
+                until(lambda: server_grid(s, tag) == expected, "Neovim server grid")
+                until(lambda: (home / "dimensions").read_text().strip() == "%dx%d" % expected,
+                      "Neovim VimResized")
+                t.wait_for("NVIM-EDITED")
+                t.wait_for("-- INSERT --")
+                if cols == 99 or cols == 130:
+                    shot(t, f"{tag}-nvim-{expected[0]}")
+            w, h = t.cell
+            args = []
+            for cols in range(129, 99, -1):
+                args.extend(["windowsize", t.window, cols*w, (cols//4)*h, "sleep", ".02"])
+            t._x(*args)
+            t.resize(105, 29)
+            until(lambda: server_grid(s, tag) == (79, 25), "Neovim final server grid")
+            until(lambda: (home / "dimensions").read_text().strip() == "79x25", "Neovim drag")
+            t.wait_for("NVIM-EDITED")
+            t.wait_for("-- INSERT --")
+            shot(t, tag + "-nvim-drag")
+            t.key("esc")
+            line(t, ":q!")
+            detach(t)
+
+
+def drawing_probe(s):
+    script = s.root / "paint.py"
+    script.write_text(r"""import os, select, sys, tty
+tty.setraw(0)
+os.write(1, b"\033[?1049h\033[?25l\033[?2004h")
+i = 0
+last = None
+with open(sys.argv[1], 'ab', buffering=0) as f:
+    while True:
+        if select.select([0], [], [], .024)[0]:
+            data = os.read(0, 65536)
+            if not data:
+                break
+            f.write(data)
+        w, h = os.get_terminal_size()
+        if (w, h) != last:
+            os.write(1, b"\033[2J")
+            open(sys.argv[1]+'.size','w').write(f"{w}x{h}")
+            last = w,h
+        i += 1
+        os.write(1, f"\033[HGRID={w}x{h} {i%10}\033[K\033[{h};{w-1}H@".encode())
+""")
+    return script
+
+
+def check_grid(s, tag, t, output, alt=False, expected=None):
+    grid = expected or (t.cols - 26, t.rows - 4)
+    dims = Path(str(output) + ".size")
+    until(lambda: server_grid(s, tag, alt) == grid, f"{tag} server grid {grid}")
+    until(lambda: dims.exists() and dims.read_text() == "%dx%d" % grid, f"{tag} PTY grid {grid}")
+    if expected is None:
+        t.wait_for("GRID=%dx%d" % grid)
+        until(lambda: t.screen().splitlines()[-3][t.cols-3:t.cols-2] == "@", "bottom right cell")
+
+
+def resize_cases(s, tag):
+    print(tag, "resize on attach, continuous drawing and size ownership", flush=True)
+    probe = drawing_probe(s)
+    output = s.root / "resizes"
+    command = f"exec python3 {probe} {output}"
+    if tag == "H":
+        s.hc("terminal.send", terminal="t2", text="")
+        s.hc("terminal.send", terminal="t2", text=command)
+    else:
+        s.api("com.superlogical.terminal.write", session_id=s.sid, block_id=s.ralt,
+              args={"data": "\r" + command + "\r"})
+    until(output.exists, "second pane program started")
+    with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=38) as t:
+        t.wait_for("HISTORYEND")
+        with paused(s, tag):
+            prefix(t, "n")
+            time.sleep(.13)
+            t.resize(104, 29)
+        check_grid(s, tag, t, output, True)
+        w, h = t.cell
+        args = []
+        for i in range(27):
+            args.extend(["windowsize", t.window, (130-i)*w, (27+i%11)*h, "sleep", ".017"])
+        t._x(*args)
+        t.resize(112, 31)
+        check_grid(s, tag, t, output, True)
+        prefix(t, "p")
+        t.wait_for("HISTORYEND")
+        for cols, rows in [(130, 38), (90, 25), (120, 31)]:
+            t.resize(cols, rows)
+        check_grid(s, tag, t, output, True, (86, 27))
+        prefix(t, "n")
+        check_grid(s, tag, t, output, True)
+        # This viewer remains passive until it explicitly selects the second tab.
+        with Terminal(s.corral("--backend", backend(tag)), cols=95, rows=22) as other:
+            other.wait_for(tag + "seed")
+            if "GRID=" not in other.screen():
+                prefix(other, "n")
+            other.wait_for("GRID=")
+            other.type("k")
+            check_grid(s, tag, other, output, True)
+            t.resize(117, 35)
+            time.sleep(.32)
+            check_grid(s, tag, t, output, True, (69, 18))
+            t.wait_for("GRID=69x18")
+            t.type("q")
+            check_grid(s, tag, t, output, True)
+            detach(other)
+        t.screenshot(OUT / f"{tag}-resize.png")
+        detach(t)
+
+
+def resize_h(s):
+    resize_cases(s, "H")
+
+
+def resize_r(s):
+    resize_cases(s, "R")
+
+
+def resume_actions(s, tag):
+    print(tag, "paused paste, rename, split and drag", flush=True)
+    probe = drawing_probe(s)
+    raw = s.root / "received"
+    def blocks():
+        if tag == "H":
+            return hc_doc(s)["spaces"][0]["tabs"][0]["root"]["children"]
+        return s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["blocks"]
+
+    def ratio():
+        if tag == "R":
+            return s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["layout"]["split"]["ratio"]
+        weights = [item["size"]["weight"] for item in blocks()]
+        return weights[0] / sum(weights)
+
+    with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=38) as t:
+        t.wait_for("HISTORYEND")
+        paste(t, f"exec python3 {probe} {raw}")
+        t.wait_for("GRID=")
+        start, end = "\x1b[200~", "\x1b[201~"
+        t._remote("send-text", "--bracketed-paste=disable", "--", start + "HEAD")
+        until(lambda: raw.read_bytes().startswith(start.encode()), "application entered paste")
+        body = "abcdef" * 7800
+        with paused(s, tag):
+            t._remote("send-text", "--bracketed-paste=disable", "--", body + end)
+        expected = (start + "HEAD" + body + end).encode()
+        until(lambda: len(raw.read_bytes()) >= len(expected), "paused paste completed")
+        assert raw.read_bytes() == expected, len(raw.read_bytes())
+        prefix(t, "r")
+        t.wait_for("Rename")
+        t.type("Correct")
+        with paused(s, tag):
+            t.key("enter")
+        field = "title" if tag == "H" else "label"
+        until(lambda: blocks()[0].get(field) == "Correct", "paused rename")
+        with paused(s, tag):
+            prefix(t, "shift+5")
+        until(lambda: len(blocks()) == 2, "paused split")
+        until(lambda: "┐┌" in t.screen().splitlines()[1], "split displayed")
+        w, h = t.cell
+        start = t.screen().splitlines()[1].index("┐┌") + 1
+        t._x("mousemove", "--window", t.window, start*w, 6*h, "mousedown", 1)
+        with paused(s, tag):
+            t._x("mousemove", "--window", t.window, 89*w, 6*h, "mouseup", 1)
+        until(lambda: .59 < ratio() < .64, "paused drag")
+        # A committed ratio precedes the new tree, PTY resize and redraw.
+        until(lambda: t.screen().splitlines()[1].find("┐┌") > start + 6, "drag displayed")
+        left = t.screen().splitlines()[1].index("┐┌") + 1
+        check_grid(s, tag, t, raw, expected=(left - 26, t.rows - 4))
+        t.wait_for(f"GRID={left - 26}x{t.rows - 4}")
+        assert len(blocks()) == 2 and blocks()[0].get(field) == "Correct"
+        assert raw.read_bytes() == expected
+        t.screenshot(OUT / (tag + "-paused.png"))
+        detach(t)
+
+
+def restart_target(s, tag, name):
+    raw = s.root / name
+    argv = ["/usr/bin/python3", str(drawing_probe(s)), str(raw)]
+    if tag == "H":
+        s.command(HC, "server", "stop")
+        s.command(HC, "server", "start")
+        addr = s.hc("terminal.run", argv=argv)["address"]
+        old = s.hc("doc.get", name="herdr-app")
+        # Reuse the desktop block identity, with a different terminal.
+        tab = dict(id="tab0", name="History", root=dict(id="tab0", type="row", children=[
+            dict(id="pane0", type="block", content=dict(terminal=addr))]))
+        s.hc("doc.set", name="herdr-app", version=old["version"],
+             value=dict(spaces=[dict(id="work", name=name, tabs=[tab])]))
+    else:
+        s.stop_rex()
+        s.start_rex()
+        window = dict(layout=dict(block=dict(flavor="com.superlogical.terminal.shell",
+                                             options=dict(shell="none", command=argv))))
+        s.api("session.create", label=name, initial_windows=[window])
+    return raw
+
+
+def restart_actions(s, tag):
+    print(tag, "restart during confirmation and paste", flush=True)
+    with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=38) as t:
+        t.wait_for("Correct")
+        prefix(t, "x")
+        t.wait_for("Close")
+        first = restart_target(s, tag, "Replacement")
+        t.wait_for("Cancelled")
+        t.wait_for("Replacement", timeout=16)
+        t.key("y")
+        t.key("esc")
+        t.wait_for("GRID=")
+        assert first.read_bytes() == b""
+        t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[200~START")
+        until(lambda: first.read_bytes().startswith(b"\x1b[200~"), "partial paste")
+        notices = s.log().count("check pending input")
+        second = restart_target(s, tag, "AfterPaste")
+        until(lambda: s.log().count("check pending input") > notices, "interruption notice")
+        t.wait_for("AfterPaste", timeout=16)
+        t.wait_for("GRID=")
+        t._remote("send-text", "--bracketed-paste=disable", "--", "LEAKED-TAIL\x1b[201~")
+        time.sleep(.15)
+        assert second.read_bytes() == b"", second.read_bytes()
+        t.type("z")
+        until(lambda: second.read_bytes() == b"z", "only new input reached replacement")
+        t.screenshot(OUT / (tag + "-restart.png"))
+        detach(t)
+
+
+def interrupt_h(s):
+    resume_actions(s, "H")
+    restart_actions(s, "H")
+
+
+def interrupt_r(s):
+    resume_actions(s, "R")
+    restart_actions(s, "R")
+
+
 def ui_case(s, check, cols=150):
     with Terminal(s.corral(), cols=cols, rows=32) as t:
         try:
@@ -1061,8 +1364,10 @@ def main():
         return
     OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
-    cases = [frozen_rex, frozen, focus_cases, rapid_cases, input_cases, edits, close_on_exit] if args.regressions else [
-        live, mutations, recovery]
+    cases = [
+        frozen_rex, frozen, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
+        focus_cases, rapid_cases, input_cases, edits, close_on_exit
+    ] if args.regressions else [live, mutations, recovery]
     if args.ssh:
         cases.append(localhost_ssh)
     with ThreadPoolExecutor(max_workers=4) as pool:

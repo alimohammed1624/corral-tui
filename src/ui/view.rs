@@ -1,5 +1,5 @@
 use super::*;
-use crate::terminal::cell_width;
+use crate::terminal::{cell_width, single_cluster};
 use ratatui::{
     Frame,
     buffer::CellDiffOption,
@@ -14,6 +14,16 @@ fn line(f: &mut Frame, r: Rect, text: &str, style: Style) {
         f.buffer_mut()
             .set_stringn(r.x, r.y, clean(text), r.width as usize, style);
     }
+}
+fn tail(text: &str, width: usize) -> &str {
+    let mut start = text.len();
+    for (index, _) in text.char_indices().rev() {
+        if text[index..].width() > width {
+            break;
+        }
+        start = index;
+    }
+    &text[start..]
 }
 fn accent() -> Style {
     Style::default().cyan().bold()
@@ -97,7 +107,7 @@ impl App {
             let size = viewport_size(*rect, self.cell);
             self.screens
                 .entry(id.clone())
-                .or_insert_with(|| Screen::new(size));
+                .or_insert_with(|| Screen::with_palette(size, self.palette.clone()));
             if let Some(old) = self.attached.get_mut(id) {
                 if size != *old && s.supports(Cap::RESIZE) {
                     *old = size;
@@ -118,9 +128,11 @@ impl App {
         }
     }
     pub fn draw(&mut self, f: &mut Frame) {
+        self.presented = false;
         self.quit_hint = false;
         self.draws.clear();
         self.underlines.clear();
+        self.hyperlinks.clear();
         self.links.clear();
         self.tree_area = Rect::default();
         self.cursor = None;
@@ -182,7 +194,10 @@ impl App {
                 )
             }
         } else {
-            self.panes(f)
+            self.panes(f);
+            if matches!(self.overlay, Overlay::Copy(..)) {
+                self.presented = true;
+            }
         }
         self.status(f, Rect::new(0, area.height - 1, area.width, 1));
         if !matches!(self.overlay, Overlay::None | Overlay::Copy(..)) {
@@ -405,7 +420,7 @@ impl App {
             border(f, *rect, &name, focused);
             let r = inner(*rect);
             let (ox, mut oy) = origin(s, r.width, r.height);
-            if focused && let Overlay::Copy(row, _) = self.overlay {
+            if focused && let Overlay::Copy(CopyView { row, .. }) = self.overlay {
                 oy = row.saturating_add(1).saturating_sub(r.height)
             }
             for y in 0..r.height.min(s.size.rows) {
@@ -416,6 +431,9 @@ impl App {
                     if width == 0 {
                         f.buffer_mut()[(r.x + x, r.y + y)].set_style(cell.style);
                     } else if x + width as u16 <= r.width {
+                        if let Some(link) = s.hyperlink(x + ox, y + oy) {
+                            self.hyperlinks.insert((r.x + x, r.y + y), link);
+                        }
                         let underline = s.underline(x + ox, y + oy);
                         if underline > 0 {
                             self.underlines.insert((r.x + x, r.y + y), underline);
@@ -449,17 +467,32 @@ impl App {
                 }
             }
             if focused {
-                if let Overlay::Copy(row, anchor) = self.overlay {
-                    let end = row.saturating_sub(oy).min(r.height.saturating_sub(1));
-                    let start = anchor.map_or(end, |a| {
-                        (a + s.offset() as i32 - i32::from(oy))
-                            .clamp(0, i32::from(r.height.saturating_sub(1)))
-                            as u16
-                    });
-                    f.buffer_mut().set_style(
-                        Rect::new(r.x, r.y + start.min(end), r.width, start.abs_diff(end) + 1),
-                        Style::default().reversed(),
-                    );
+                if let Overlay::Copy(CopyView {
+                    row,
+                    anchor,
+                    columns,
+                }) = self.overlay
+                {
+                    let end = i32::from(row) - i32::from(oy);
+                    let start = anchor.map_or(end, |a| a + s.offset() as i32 - i32::from(oy));
+                    let (first, last) = (start.min(end), start.max(end));
+                    let (left, right) = columns.unwrap_or((0, s.size.cols - 1));
+                    for y in first.max(0)..=last.min(i32::from(r.height) - 1) {
+                        let x = if y == first {
+                            left.saturating_sub(ox).min(r.width)
+                        } else {
+                            0
+                        };
+                        let limit = if y == last {
+                            (right + 1).saturating_sub(ox).min(r.width)
+                        } else {
+                            r.width
+                        };
+                        f.buffer_mut().set_style(
+                            Rect::new(r.x + x, r.y + y as u16, limit.saturating_sub(x), 1),
+                            Style::default().reversed(),
+                        );
+                    }
                 } else if let Some(mut cursor) = s.cursor()
                     && cursor.x - ox < r.width
                     && cursor.y - oy < r.height
@@ -478,13 +511,18 @@ impl App {
     pub fn encode_frame(&self, f: &mut Frame, widths: bool) {
         let area = f.area();
         let buffer = f.buffer_mut();
+        let mut link_budget = 1024 * 1024;
         for y in area.top()..area.bottom() {
             let mut x = area.left();
             while x < area.right() {
                 let cell = &mut buffer[(x, y)];
                 let text = cell.symbol();
                 let underline = self.underlines.get(&(x, y)).copied().unwrap_or_default();
-                if text.is_ascii() && underline == 0 {
+                let link = self
+                    .hyperlinks
+                    .get(&(x, y))
+                    .filter(|l| l.uri().len() <= link_budget);
+                if text.is_ascii() && underline == 0 && link.is_none() {
                     x += 1;
                     continue;
                 }
@@ -504,11 +542,28 @@ impl App {
                 if underline != 0 {
                     encoded.push_str(&format!("\x1b[4:{underline}m"));
                 }
+                if let Some(link) = link {
+                    link_budget -= link.uri().len();
+                    encoded.push_str("\x1b]8;;");
+                    encoded.push_str(link.uri());
+                    encoded.push_str("\x1b\\");
+                }
                 let placeholder = text.starts_with('\u{10eeee}');
                 if widths && !text.is_ascii() && !placeholder {
                     encoded.push_str(&format!("\x1b]66;w={w};{text}\x07"));
+                } else if !placeholder && (text.width() != usize::from(w) || !single_cluster(text))
+                {
+                    // Legacy multiplexers can combine nominally zero-width
+                    // letters with a preceding glyph, then omit the cursor
+                    // move that would contain them on a grapheme-aware tty.
+                    // Keep the original in the grid and copy buffer. Mark
+                    // unrepresentable clusters explicitly in the projection.
+                    encoded.push_str(if w == 2 { "� " } else { "�" });
                 } else {
                     encoded.push_str(text);
+                }
+                if link.is_some() {
+                    encoded.push_str("\x1b]8;;\x1b\\");
                 }
                 if underline != 0 {
                     encoded.push_str("\x1b[4:1m");
@@ -577,8 +632,10 @@ impl App {
     }
     fn popup(&mut self, f: &mut Frame) {
         let area = f.area();
-        let (title, mut lines, selected) = match &self.overlay {
-            Overlay::Help => {
+        let width = area.width.min(62);
+        let available = usize::from(width - 4);
+        let (mut title, mut lines, selected) = match &self.overlay {
+            Overlay::Help(_) => {
                 let actions = [
                     ("?  Help              d  Detach", Cap::empty()),
                     ("w  Switch            b  Toggle sidebar", Cap::empty()),
@@ -599,7 +656,7 @@ impl App {
                     ("Repeat prefix to send it · Esc to return", Cap::empty()),
                 ];
                 (
-                    format!("Help · Ctrl-{} then", self.prefix),
+                    format!("Help · Ctrl-{} then · ↑↓ scroll", self.prefix),
                     actions
                         .into_iter()
                         .filter(|(_, c)| c.is_empty() || self.supports(*c))
@@ -609,12 +666,17 @@ impl App {
                 )
             }
             Overlay::Switch(query, index) => {
-                let mut lines = vec![(format!("› {query}▏"), accent())];
+                let mut lines = vec![(format!("› {}▏", tail(query, available - 3)), accent())];
                 let items = self.matches(query);
                 if items.is_empty() {
                     lines.push(("No matches".into(), muted()))
                 }
-                for (n, (_, _, _, name)) in items.into_iter().enumerate() {
+                for (n, (_, _, _, mut name)) in items.into_iter().enumerate() {
+                    if n == *index {
+                        let last = name.len() - tail(&name, available).len();
+                        self.popup_offset = self.popup_offset.min(name[..last].chars().count());
+                        name = name.chars().skip(self.popup_offset).collect();
+                    }
                     lines.push((
                         name,
                         if n == *index {
@@ -628,7 +690,7 @@ impl App {
             }
             Overlay::Rename(_, name) => (
                 "Rename · Enter to save".into(),
-                vec![(format!("› {name}▏"), accent())],
+                vec![(format!("› {}▏", tail(name, available - 3)), accent())],
                 0,
             ),
             Overlay::Cancelled(reason) => (
@@ -669,7 +731,60 @@ impl App {
             }
             _ => return,
         };
-        let width = area.width.min(62);
+        if matches!(
+            self.overlay,
+            Overlay::Help(_) | Overlay::Confirm(_) | Overlay::Cancelled(_)
+        ) {
+            lines = lines
+                .into_iter()
+                .flat_map(|(s, style)| {
+                    let mut rows = vec![String::new()];
+                    for ch in clean(&s).chars() {
+                        if rows.last().unwrap().width()
+                            + unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+                            > available
+                        {
+                            rows.push(String::new());
+                        }
+                        rows.last_mut().unwrap().push(ch);
+                    }
+                    rows.into_iter().map(move |row| (row, style))
+                })
+                .collect();
+        }
+        let count = usize::from(area.height - 2).min(18);
+        let mut selected = selected;
+        match &mut self.overlay {
+            Overlay::Help(offset) => {
+                *offset = (*offset).min(lines.len().saturating_sub(count));
+                lines.drain(..*offset);
+                if title.width() > available {
+                    title = "Help ↑↓".into();
+                }
+            }
+            Overlay::Cancelled(_) => {
+                self.popup_offset = self.popup_offset.min(lines.len().saturating_sub(count));
+                lines.drain(..self.popup_offset);
+                if title.width() > available {
+                    title = "Esc ↑↓".into();
+                }
+            }
+            Overlay::Switch(_, index) => {
+                *index = (*index).min(lines.len().saturating_sub(2));
+                selected = *index + 1;
+                if title.width() > available {
+                    title = "Switch ↵".into();
+                }
+            }
+            Overlay::Rename(..) if title.width() > available => title = "Rename ↵".into(),
+            _ => {}
+        }
+        self.presented = title.width() <= available
+            && (!matches!(self.overlay, Overlay::Confirm(_)) || lines.len() <= count);
+        if !self.presented {
+            title = "Enlarge".into();
+            lines = vec![("Esc back".into(), accent())];
+        }
         let height = area.height.min(lines.len().min(18) as u16 + 2);
         let r = Rect::new(
             (area.width - width) / 2,
@@ -677,6 +792,8 @@ impl App {
             width,
             height,
         );
+        self.hyperlinks
+            .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
         self.underlines
             .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
         // A wide glyph straddling the left edge must not consume the

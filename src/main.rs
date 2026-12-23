@@ -3,6 +3,7 @@ use clap::Parser;
 use corral::{
     backend::{demo::Demo, *},
     graphics::Painter,
+    terminal::Palette,
     ui::App,
 };
 use crossterm::{
@@ -177,7 +178,7 @@ impl Drop for Guard {
 
 // Probe before starting asynchronous reads. DA terminates the reply on terminals
 // which ignore unknown APCs. Preserve ordinary early keystrokes.
-fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
+fn probe(palette: &mut Palette) -> Result<(bool, bool, bool, Vec<u8>)> {
     let mut out = io::stdout();
     // tmux and screen use APC for the window title. A graphics query
     // would show up in the status bar and cannot reach the outer emulator.
@@ -185,6 +186,12 @@ fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
         write!(out, "\x1b_Ga=q,i=4288711,s=1,v=1,f=24;AAAA\x1b\\")?;
         // Test explicit grapheme widths with a double-cell space and CPR.
         write!(out, "\x1b[H\x1b]66;w=2; \x07\x1b[6n\x1b[H")?;
+    }
+    for index in 0..=255 {
+        write!(out, "\x1b]4;{index};?\x1b\\")?;
+    }
+    for code in 10..=12 {
+        write!(out, "\x1b]{code};?\x1b\\")?;
     }
     write!(out, "\x1b[?u\x1b[c")?;
     out.flush()?;
@@ -194,12 +201,12 @@ fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
     // of milliseconds. DA is the response barrier, not a short timing guess.
     let until = Instant::now() + Duration::from_secs(2);
     let mut data = vec![];
-    while Instant::now() < until && data.len() < 4096 {
+    while Instant::now() < until && data.len() < 32768 {
         let left = until.saturating_duration_since(Instant::now()).as_millis() as u16;
         if poll(&mut fds, left)? == 0 {
             break;
         }
-        let mut buf = [0; 512];
+        let mut buf = [0; 4096];
         // Do not read ahead into stdio's private buffer. Once negotiation
         // completes, the raw parser reads directly from the tty.
         let n = nix::unistd::read(stdin.as_fd(), &mut buf)?;
@@ -220,7 +227,13 @@ fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
     let mut early = vec![];
     let mut rest = &data[..];
     while !rest.is_empty() {
-        if rest.starts_with(b"\x1b_G") {
+        if let Some(osc) = rest.strip_prefix(b"\x1b]")
+            && let Some(end) = osc.iter().position(|&c| matches!(c, 7 | 27))
+            && (osc[end] == 7 || osc.get(end + 1) == Some(&b'\\'))
+            && palette.record(&osc[..end]).is_some()
+        {
+            rest = &osc[end + if osc[end] == 7 { 1 } else { 2 }..];
+        } else if rest.starts_with(b"\x1b_G") {
             let Some(end) = rest.windows(2).position(|s| s == b"\x1b\\") else {
                 break;
             };
@@ -331,6 +344,25 @@ fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
     Ok(adapters)
 }
 
+// Work on at most one chunk before polling the tty and frame clock again.
+// Prioritize the first focused update within each bounded batch. Never pass
+// an attach, resize, reset or topology barrier, or reorder one pane's bytes.
+async fn next_event(
+    events: &mut mpsc::Receiver<(usize, Event)>,
+    batch: &mut Vec<(usize, Event)>,
+    focus: Option<&Id>,
+) -> Option<(usize, Event)> {
+    if batch.is_empty() && events.recv_many(batch, 4).await == 0 {
+        return None;
+    }
+    let next = batch
+        .iter()
+        .take_while(|(_, event)| matches!(event, Event::Terminal(_, Output::Live(_))))
+        .position(|(_, event)| matches!(event,Event::Terminal(id,_) if Some(id)==focus))
+        .unwrap_or(0);
+    Some(batch.remove(next))
+}
+
 fn install_panic_hook() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
@@ -355,7 +387,8 @@ async fn main() -> Result<()> {
     let mut sigint = signal(SignalKind::interrupt())?;
     install_panic_hook();
     let _guard = Guard::enter()?;
-    let (kitty, keyboard, widths, mut early) = probe()?;
+    let mut palette = Palette::default();
+    let (kitty, keyboard, widths, mut early) = probe(&mut palette)?;
     if keyboard {
         // Crossterm's bitflags omit REPORT_ASSOCIATED_TEXT (16).
         io::stdout().write_all(b"\x1b[>31u")?;
@@ -377,21 +410,45 @@ async fn main() -> Result<()> {
         prefix,
         config.sidebar_width,
     );
+    app.palette = palette;
     app.kitty = kitty;
     app.cell = pixel_size();
     app.local_demo = cli.demo;
     let mut senders = vec![];
-    let (bus, mut events) = mpsc::channel::<(usize, Event)>(256);
+    // A queued PTY read can cost a full frame in a debug build. Keep the
+    // backlog small at every hop so the focused shell's echo gets a turn.
+    let (bus, mut events) = mpsc::channel::<(usize, Event)>(4);
     for (i, backend) in adapters.into_iter().enumerate() {
         let (tx, rx) = mpsc::channel(512);
         senders.push(tx.clone());
         tx.send(Request::List).await?;
         tx.send(Request::Subscribe).await?;
-        let (out, mut incoming) = mpsc::channel(128);
+        let (out, mut incoming) = mpsc::channel(2);
         let relay = bus.clone();
         let task = tokio::spawn(backend.run(rx, out));
         tokio::spawn(async move {
             while let Some(event) = incoming.recv().await {
+                const CHUNK: usize = 16384;
+                if let Event::Terminal(id, Output::Live(bytes) | Output::Replay(bytes)) = &event
+                    && bytes.len() > CHUNK
+                {
+                    let live = matches!(event, Event::Terminal(_, Output::Live(_)));
+                    for chunk in bytes.chunks(CHUNK) {
+                        let out = if live {
+                            Output::Live(chunk.to_vec())
+                        } else {
+                            Output::Replay(chunk.to_vec())
+                        };
+                        if relay
+                            .send((i, Event::Terminal(id.clone(), out)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 if relay.send((i, event)).await.is_err() {
                     return;
                 }
@@ -418,6 +475,8 @@ async fn main() -> Result<()> {
     let input = unsafe { tokio::io::unix::AsyncFd::register(tty) }?;
     let mut resize = signal(SignalKind::window_change())?;
     let mut parser = corral::input::Parser::default();
+    let mut batch = Vec::with_capacity(4);
+    let mut last_frame = (0, 0);
     let mut buf = [0; 16384];
     app.enhanced_keyboard = keyboard;
     let mut interval = time::interval(Duration::from_millis(16));
@@ -429,23 +488,17 @@ async fn main() -> Result<()> {
             .paste_backend()
             .is_none_or(|i| senders[i].is_closed() || senders[i].capacity() >= 4);
         tokio::select! {
+            biased;
             _=sigquit.recv()=>break,
             _=sigterm.recv()=>break,
             _=sighup.recv()=>break,
             _=sigint.recv()=>break,
-            Some((i,event))=events.recv()=>{
-                if let Some(log)=&mut log {
-                    match &event {
-                        Event::Connection(state)=>writeln!(log,"backend {i} {state:?}")?,
-                        Event::Error(msg)=>writeln!(log,"backend {i} error {}",corral::clean(msg))?,
-                        _=>{}
-                    }
-                }
-                app.event(i,event)
-            }
             n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf)), if can_read=>{
                 let n=n?;
                 if n==0 {break}
+                // SIGWINCH and an answer can arrive in the same poll cycle.
+                let (cols,rows)=terminal::size()?;
+                if (cols, rows) != last_frame {app.input(Input::Resize(cols, rows));}
                 if !early.is_empty(){parser.push(&std::mem::take(&mut early),|event|app.outer(event))}
                 parser.push(&buf[..n],|event|app.outer(event));
             }
@@ -461,18 +514,35 @@ async fn main() -> Result<()> {
                 if app.dirty || painter.refresh_due(){
                     if kitty {execute!(io::stdout(),terminal::BeginSynchronizedUpdate)?;}
                     terminal.try_draw(|f| -> io::Result<()> {
+                        last_frame = (f.area().width, f.area().height);
                         app.draw(f);
                         app.encode_frame(f, widths);
                         // Install virtual placements before the corresponding
                         // placeholder glyphs reach Kitty, in the same frame.
                         if kitty {
+                            let refresh=painter.refresh_due();
                             painter.update(&mut io::stdout().lock(),std::mem::take(&mut app.draws))?;
+                            // Placement-only updates can leave Kitty's text
+                            // layer idle. Repaint one real cell to present it.
+                            if refresh && let Some(cell)=f.buffer_mut().cell_mut((0,0)){
+                                cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+                            }
                         }
                         Ok(())
                     })?;
                     if let Some(c)=app.cursor{execute!(io::stdout(),cursor(c))?}
                     if kitty{execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
                 }
+            }
+            Some((i,event))=next_event(&mut events,&mut batch,app.focused_id())=>{
+                if let Some(log)=&mut log {
+                    match &event {
+                        Event::Connection(state)=>writeln!(log,"backend {i} {state:?}")?,
+                        Event::Error(msg)=>writeln!(log,"backend {i} error {}",corral::clean(msg))?,
+                        _=>{}
+                    }
+                }
+                app.event(i,event)
             }
         }
         if app.quit {
@@ -516,6 +586,33 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod registration {
     use super::*;
+
+    #[tokio::test]
+    async fn focused_input_passes_only_independent_live_bytes() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut batch = vec![];
+        let focus = Id::new("demo", 2);
+        for (i, event) in [
+            Event::Terminal(Id::new("demo", 1), Output::Live(vec![1])),
+            Event::Terminal(focus.clone(), Output::Live(vec![2])),
+            Event::Size(focus.clone(), Size::new(80, 24)),
+            Event::Terminal(focus.clone(), Output::Live(vec![3])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.send((i, event)).await.unwrap();
+        }
+        for expected in [1, 0, 2, 3] {
+            assert_eq!(
+                next_event(&mut rx, &mut batch, Some(&focus))
+                    .await
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn restore_guard_on_unwind_and_error() {

@@ -3,6 +3,7 @@ use super::{
     server::{self, Driver, Live, title},
     *,
 };
+use alacritty_terminal::vte;
 use anyhow::{Context, Result, ensure};
 use corral_herdr as hc;
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -79,7 +80,7 @@ struct Core {
     client: hc::Client,
     model: hc::Model,
     changes: hc::Events,
-    streams: HashMap<Id, hc::Attachment>,
+    streams: HashMap<Id, Stream>,
     // A kept terminal can lose its stream before the restart event arrives.
     desired: HashMap<Id, Size>,
     focus: HashMap<String, Id>,
@@ -90,6 +91,128 @@ struct Core {
     projection: Projection,
     _tunnel: Option<corral_rex::Transport>,
 }
+struct Stream {
+    io: hc::Attachment,
+    legacy: Option<LegacyGrid>,
+}
+
+// Older cores answer DECRQM for 2048 but delegate the corresponding
+// notifications to the viewer. Programs enabling it may ignore SIGWINCH.
+// Track the mode in the PTY byte stream, including fragmented first paints.
+#[derive(Default)]
+struct InBand {
+    enabled: bool,
+    reported: Option<Size>,
+}
+impl vte::Perform for InBand {
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediate: &[u8], ignore: bool, c: char) {
+        if !ignore
+            && intermediate == b"?"
+            && matches!(c, 'h' | 'l')
+            && params.iter().any(|p| p == [2048])
+        {
+            self.enabled = c == 'h';
+            self.reported = None;
+        }
+    }
+    fn esc_dispatch(&mut self, intermediate: &[u8], ignore: bool, c: u8) {
+        if !ignore && intermediate.is_empty() && c == b'c' {
+            *self = Self::default();
+        }
+    }
+}
+
+struct LegacyGrid {
+    parser: vte::Parser,
+    mode: InBand,
+    actual: Size,
+    local: bool,
+    pending: VecDeque<(u16, u16)>,
+}
+impl LegacyGrid {
+    fn new(actual: Size, local: bool) -> Self {
+        Self {
+            parser: vte::Parser::new(),
+            mode: InBand::default(),
+            actual,
+            local,
+            pending: VecDeque::new(),
+        }
+    }
+    fn submitted(&mut self, size: Size) {
+        self.local = true;
+        let last = self
+            .pending
+            .back()
+            .copied()
+            .unwrap_or((self.actual.cols, self.actual.rows));
+        if (size.cols, size.rows) != last {
+            // A stalled subscription must not cause unbounded drag history.
+            if self.pending.len() >= 128 {
+                self.pending.pop_front();
+            }
+            self.pending.push_back((size.cols, size.rows));
+        }
+        self.actual.cell_width = size.cell_width;
+        self.actual.cell_height = size.cell_height;
+    }
+    fn confirmed(&mut self, cols: u16, rows: u16) {
+        // A foreign grid means another viewer took control. Do not steal it
+        // back on a local window resize. Allow echoes from a rapid drag to
+        // arrive after later requests, or to be coalesced by the server.
+        if let Some(i) = self.pending.iter().position(|&g| g == (cols, rows)) {
+            self.pending.drain(..=i);
+            self.local = true;
+        } else if (cols, rows) != (self.actual.cols, self.actual.rows) {
+            self.local = false;
+            self.pending.clear();
+            self.mode.reported = None;
+        }
+        self.actual.cols = cols;
+        self.actual.rows = rows;
+    }
+    fn report(&mut self) -> Option<String> {
+        let size = self.actual;
+        if !self.local
+            || !self.pending.is_empty()
+            || !self.mode.enabled
+            || self.mode.reported == Some(size)
+        {
+            return None;
+        }
+        self.mode.reported = Some(size);
+        let Size {
+            cols,
+            rows,
+            cell_width,
+            cell_height,
+        } = size;
+        let h = u32::from(rows) * u32::from(cell_height);
+        let w = u32::from(cols) * u32::from(cell_width);
+        Some(format!("\x1b[48;{rows};{cols};{h};{w}t"))
+    }
+}
+impl Stream {
+    async fn report(&mut self) -> Result<()> {
+        if self.io.automatic_supported()
+            && let Some(reply) = self.legacy.as_mut().and_then(LegacyGrid::report)
+        {
+            self.io.automatic_input(reply.as_bytes()).await?;
+        }
+        Ok(())
+    }
+    async fn claim(&mut self, size: Size) -> Result<()> {
+        if server::usable(size) {
+            self.io.resize(size.cols, size.rows).await?;
+            if let Some(grid) = self.legacy.as_mut() {
+                grid.submitted(size);
+                self.report().await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Divider {
     parent: String,
     left: Vec<String>,
@@ -416,7 +539,18 @@ impl Core {
         };
         tx.send(Event::Terminal(id.clone(), Output::Reset(actual)))
             .await?;
-        self.streams.insert(id, attachment);
+        // With no leader flag, matching the requested grid is not proof of
+        // ownership. An equal-sized second viewer must remain passive too.
+        let changed = (record.cols, record.rows) != (actual.cols, actual.rows);
+        let legacy = (!attachment.size_control())
+            .then(|| LegacyGrid::new(actual, changed && actual == size));
+        self.streams.insert(
+            id,
+            Stream {
+                io: attachment,
+                legacy,
+            },
+        );
         Ok(())
     }
     fn binding(&self, key: &Id) -> Result<&(String, Option<String>, String)> {
@@ -529,21 +663,26 @@ impl Core {
             *desired = size;
         }
         if server::usable(size)
-            && let Some(s) = self.streams.get(id)
+            && let Some(s) = self.streams.get_mut(id)
         {
-            if s.size_control() {
-                s.prefer_size(hc::Size {
+            if s.io.size_control() {
+                s.io.prefer_size(hc::Size {
                     cols: size.cols,
                     rows: size.rows,
                 })
                 .await?;
-            } else {
-                s.resize(size.cols, size.rows).await?;
+            } else if s.legacy.as_ref().is_some_and(|g| g.local) {
+                s.claim(size).await?;
             }
         }
         Ok(())
     }
     async fn update(&mut self, event: hc::Event, tx: &Sender<Event>) -> Result<bool> {
+        let resized = match &event {
+            hc::Event::Change(e) if e.kind == "size" => e.terminal.clone(),
+            _ => None,
+        };
+        let missed = matches!(event, hc::Event::Missed(_));
         let restart = match &event {
             hc::Event::Change(e) if e.kind == "restarted" => e.terminal.clone(),
             _ => None,
@@ -567,19 +706,27 @@ impl Core {
                 self.attach(id, size, tx).await?;
             }
         }
-        for (id, stream) in &self.streams {
-            if !stream.size_control()
-                && let Some(t) = self.model.terminals.get(&stream.terminal.address)
+        if !missed && resized.is_none() {
+            return Ok(true);
+        }
+        for (id, stream) in &mut self.streams {
+            let addr = &stream.io.terminal.address;
+            if (missed || resized.as_ref() == Some(addr))
+                && let Some(grid) = stream.legacy.as_mut()
+                && let Some(t) = self.model.terminals.get(addr)
             {
-                tx.send(Event::Size(
-                    id.clone(),
-                    Size {
-                        cols: t.cols,
-                        rows: t.rows,
-                        ..self.desired[id]
-                    },
-                ))
-                .await?;
+                if missed {
+                    // A recovery snapshot supersedes any intermediate echoes.
+                    if let Some(final_size) = grid.pending.pop_back() {
+                        grid.pending.clear();
+                        grid.pending.push_back(final_size);
+                    }
+                }
+                grid.confirmed(t.cols, t.rows);
+                tx.send(Event::Size(id.clone(), grid.actual)).await?;
+                if !self.hidden.contains(id) {
+                    stream.report().await?;
+                }
             }
         }
         Ok(true)
@@ -616,39 +763,38 @@ impl Core {
                 // Core's FOCUS frame both claims the grid and writes ESC[I.
                 // Claim via RESIZE here. Only FocusReport sends application
                 // focus bytes, including the corresponding ESC[O on hide.
-                if let Some(s) = self.streams.get(&id)
-                    && let Some(size) = self
-                        .desired
-                        .get(&id)
-                        .copied()
-                        .filter(|s| server::usable(*s))
-                {
-                    s.resize(size.cols, size.rows).await?;
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.claim(self.desired[&id]).await?;
                 }
             }
             FocusReport(id, on) => {
                 if self.hidden.contains(&id) {
                     return Ok(());
                 }
-                if let Some(s) = self.streams.get(&id) {
-                    s.focus(on).await?;
+                if let Some(s) = self.streams.get(&id)
+                    && (!on || s.legacy.as_ref().is_none_or(|g| g.local))
+                {
+                    s.io.focus(on).await?;
                 }
             }
             Input(id, data) | Pointer(id, data) => {
-                if self.hidden.contains(&id) {
-                    return Ok(());
+                ensure!(!self.hidden.contains(&id), "Pane hidden, input not sent");
+                let s = self
+                    .streams
+                    .get_mut(&id)
+                    .context("Pane disconnected, input not sent")?;
+                if s.legacy.as_ref().is_some_and(|g| !g.local) {
+                    s.claim(self.desired[&id]).await?;
                 }
-                if let Some(s) = self.streams.get(&id) {
-                    for part in data.chunks(65536) {
-                        s.input(part).await?;
-                    }
+                for part in data.chunks(65536) {
+                    s.io.input(part).await?;
                 }
             }
             AutomaticInput(id, data) => {
                 if let Some(s) = self.streams.get(&id)
-                    && s.automatic_supported()
+                    && s.io.automatic_supported()
                 {
-                    s.automatic_input(&data).await?;
+                    s.io.automatic_input(&data).await?;
                 }
             }
             Resize(id, size) => self.resize(&id, size).await?,
@@ -741,11 +887,11 @@ impl Core {
     }
 }
 
-async fn read(streams: &mut HashMap<Id, hc::Attachment>) -> (Id, hc::Result<hc::Output>) {
+async fn read(streams: &mut HashMap<Id, Stream>) -> (Id, hc::Result<hc::Output>) {
     futures_util::future::select_all(
         streams
             .iter_mut()
-            .map(|(id, s)| Box::pin(async move { (id.clone(), s.recv().await) })),
+            .map(|(id, s)| Box::pin(async move { (id.clone(), s.io.recv().await) })),
     )
     .await
     .0
@@ -823,7 +969,14 @@ impl Core {
                 }
                 (id,item)=read(&mut self.streams), if !self.streams.is_empty()=>{
                     match item?{
-                        hc::Output::Data(data)=>server::bytes(tx,&id,data,false).await?,
+                        hc::Output::Data(data)=>{
+                            let stream=self.streams.get_mut(&id).expect("read from attached stream");
+                            if let Some(grid)=stream.legacy.as_mut(){
+                                grid.parser.advance(&mut grid.mode,&data);
+                                if !self.hidden.contains(&id){stream.report().await?;}
+                            }
+                            server::bytes(tx,&id,data,false).await?;
+                        }
                         hc::Output::Resize(size)|hc::Output::SizeControl{size,..}=>{
                             let actual=Size{cols:size.cols,rows:size.rows,..self.desired[&id]};
                             tx.send(Event::Size(id,actual)).await?;
@@ -833,5 +986,45 @@ impl Core {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragmented_mode_reports_only_confirmed_geometry_and_resets() {
+        let mut g = LegacyGrid::new(Size::new(104, 34), true);
+        for chunk in [b"\x1b[?2048$p".as_slice(), b"\x1b[?1004;20", b"48h"] {
+            assert!(g.report().is_none());
+            g.parser.advance(&mut g.mode, chunk);
+        }
+        assert_eq!(g.report().as_deref(), Some("\x1b[48;34;104;544;832t"));
+        assert!(g.report().is_none());
+        g.submitted(Size::new(83, 25));
+        g.submitted(Size::new(73, 20));
+        g.confirmed(83, 25);
+        assert!(g.report().is_none());
+        g.confirmed(73, 20);
+        assert_eq!(g.report().as_deref(), Some("\x1b[48;20;73;320;584t"));
+        g.parser.advance(&mut g.mode, b"\x1b[?2048l");
+        g.submitted(Size::new(99, 33));
+        g.confirmed(99, 33);
+        assert!(g.report().is_none());
+        g.parser.advance(&mut g.mode, b"\x1b[?2048h\x1bc");
+        assert!(g.report().is_none());
+    }
+
+    #[test]
+    fn passive_viewers_do_not_answer_for_the_owner() {
+        let mut g = LegacyGrid::new(Size::new(104, 34), false);
+        g.parser.advance(&mut g.mode, b"\x1b[?2048h");
+        assert!(g.report().is_none());
+        g.submitted(Size::new(104, 34));
+        assert!(g.report().is_some());
+        g.confirmed(73, 20);
+        assert!(!g.local);
+        assert!(g.report().is_none());
     }
 }

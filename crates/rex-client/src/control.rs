@@ -97,6 +97,16 @@ impl Rpc {
 impl Client {
     /// Wait for the first complete model. After this, reconnects are automatic.
     pub async fn connect(transport: Transport) -> Result<Self> {
+        Self::start(transport, true).await
+    }
+
+    /// Open one control generation. A caller managing its own reconnects
+    /// must not send a queued edit or input to a later session by accident.
+    pub async fn connect_once(transport: Transport) -> Result<Self> {
+        Self::start(transport, false).await
+    }
+
+    async fn start(transport: Transport, reconnect: bool) -> Result<Self> {
         let transport = Arc::new(transport);
         let (route, r) = watch::channel(None);
         let (model, m) = watch::channel(Arc::default());
@@ -167,6 +177,9 @@ impl Client {
                 publish.state.send_replace(Connection::Reconnecting {
                     reason: reason.to_string(),
                 });
+                if !reconnect {
+                    return;
+                }
                 tokio::select! {_=&mut stopped=>return,_=sleep(delay)=>()}
                 delay = (delay * 2).min(Duration::from_secs(5));
             }

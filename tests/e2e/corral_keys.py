@@ -12,7 +12,9 @@ from pathlib import Path
 from harness import Terminal
 
 HERE = Path(__file__).resolve()
-FLAGS = (31, 15, 8, 5, 3, 1, 0, "app")
+# Capture release-reporting modes first. Otherwise enabling releases
+# between the F10 press and release can create a stray event in the next batch.
+FLAGS = (31, 15, 3, 8, 5, 1, 0, "app")
 # X keycodes avoid xdotool adding extraneous modifiers for aliases like F1 or KP_5.
 KEYS = {
     "us": """
@@ -59,12 +61,16 @@ CORPUS = (
 MICE = {"legacy": "", "utf8": "\033[?1005h", "sgr": "\033[?1006h"}
 
 
-def capture(dest, name, setup):
+def capture(dest, name, setup, end=b"END-TEST"):
     os.write(1, (setup + "\033[2J\033[HREADY-" + str(name) + "-").encode())
     data = bytearray()
-    while not data.endswith(b"END-TEST"):
+    while not data.endswith(end):
         data.extend(os.read(0, 65536))
-    (dest / str(name)).write_bytes(data[:-8])
+    # The driver tears down the whole PTY as soon as this file exists.
+    # Publish only after close, including for an intentionally empty capture.
+    tmp = dest / f".{name}.tmp"
+    tmp.write_bytes(data[: -len(end)])
+    tmp.replace(dest / str(name))
 
 
 def fixture(dest):
@@ -86,11 +92,14 @@ def fixture(dest):
         os.write(1, b"CORPUS-END")
         os.read(0, 256)
         for name, mode in MICE.items():
-            capture(dest, name, "\033[?1005l\033[?1006l\033[?1002h" + mode)
+            capture(dest, name, "\033[?1005l\033[?1006l\033[?1002h" + mode, b"\033[21~")
     else:
         for f in FLAGS:
             setup = "\033[?1h\033=" if f == "app" else ""
-            capture(dest, f, f"\033[={0 if f == 'app' else f}u{setup}")
+            # F10 is submitted through the same X input queue as every
+            # preceding press and release. A remote write can overtake them.
+            end = b"\033[21~" + (b"\033[21;1:3~" if f in (3, 15, 31) else b"")
+            capture(dest, f, f"\033[={0 if f == 'app' else f}u{setup}", end)
     time.sleep(10)
 
 
@@ -152,8 +161,7 @@ def run(layout, inside):
                 t.click(*point(178, 7), 3)
                 t.click(*point(223, 4))
                 t.click(*point(242, 4))
-                time.sleep(0.10)
-                send("END-TEST")
+                t.key("76")
             t._wait(lambda _: (dest / "sgr").exists(), "fixture finished", 4)
             return
         t._run("setxkbmap", "-layout", layout)
@@ -167,8 +175,7 @@ def run(layout, inside):
                 print(layout, inside, f, t.screen())
                 raise
             t._x("key", "--delay", 10, *[x for k in KEYS[layout].split() for x in (*k.split(","), "75")])
-            time.sleep(0.10)
-            send("END-TEST")
+            t.key("76")
         t._wait(lambda _: (dest / "app").exists(), "fixture finished", 4)
 
 
@@ -225,6 +232,37 @@ def actions():
         print(f"held keys stayed in overlays, {len(received)} paste bytes preserved")
 
 
+def repeat_navigation():
+    with Terminal([BINARY, "--demo"], cols=106, rows=28) as t:
+        t.wait_for("@demo")
+        t.type("clear; seq 140\n")
+        t.wait_for("│140 ")
+        t.key("ctrl+b", "bracketleft")
+        t.wait_for("COPY")
+        t.key("g")
+        t._x("keydown", "Down", "sleep", "1.45", "keyup", "Down")
+        t.key("y")
+        t.wait_for("Copied via OSC")
+        assert int(t._run("xclip", "-selection", "clipboard", "-o", timeout=2)) > 2
+        t.key("ctrl+b", "comma")
+        t.wait_for("Rename")
+        t.type("abcdefghijklmn")
+        t._x("keydown", "BackSpace", "sleep", "1.45", "keyup", "BackSpace")
+        t.wait_for("› ▏")
+        t.screenshot(OUT / "repeated-edit.png")
+        t.key("esc")
+        t.resize(50, 9)
+        t.key("ctrl+b", "shift+slash")
+        t.wait_for("Help")
+        t.key("end")
+        t.wait_for("Esc to return")
+        t.screenshot(OUT / "help-end.png")
+        t.key("home")
+        t.wait_for("Detach")
+        t.wheel(120, 65, -3)
+        t._wait(lambda _: "Detach" not in t.screen(), "help wheel", 4)
+
+
 def compare():
     diffs = []
     for layout, keys in KEYS.items():
@@ -238,6 +276,8 @@ def compare():
             if not len(a) == len(b) == len(keys.split()) + 1:
                 diffs.append(f"{layout} {f} missing delim {len(a)} {len(b)}")
                 continue
+            if a[-1] or b[-1]:
+                diffs.append(f"{layout} {f} trailing data {a[-1]!r} {b[-1]!r}")
             for k, u, v in zip(keys.split(), a, b):
                 if u != v:
                     diffs.append(f"{layout} {f} {k} {u!r} != {v!r}")
@@ -282,6 +322,7 @@ if __name__ == "__main__":
                 for inside in (False, True)
             ]
             futures.append(pool.submit(actions))
+            futures.append(pool.submit(repeat_navigation))
             for job in futures:
                 job.result()
         compare()

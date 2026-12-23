@@ -4,9 +4,11 @@ Run from the repository root after cargo build. No default sockets are used.
 """
 
 import argparse
+import concurrent.futures
 import fcntl
 import os
 import random
+import re
 import select
 import shlex
 import signal
@@ -17,7 +19,7 @@ import time
 import tty
 from pathlib import Path
 
-from corral_servers import hc_doc, paste, prefix, private, seed, until
+from corral_servers import hc_doc, paste, prefix, private, seed, switch, until
 from harness import Terminal, contains_color
 
 HERE = Path(__file__).resolve()
@@ -35,12 +37,41 @@ def fixture(name):
     old = termios.tcgetattr(0)
     try:
         tty.setraw(0)
-        if name == "random":
-            os.write(1, random.Random(70).randbytes(25000) + b"\x18\033\\\033c\033[2J\033[HCLEARED\r\n")
-            # Random input can contain terminal queries. Consume their replies
-            # while this fixture owns the PTY instead of passing them to Bash.
-            time.sleep(0.15)
-            termios.tcflush(0, termios.TCIFLUSH)
+        if name == "vt":
+            os.write(
+                1,
+                b"\033c\033]8;;https://example.invalid/test\033\\linked\033]8;;\033\\ plain\033[?5h\033[?25l REVERSED",
+            )
+            os.read(0, 128)
+            os.write(1, b"\033[?5l\033[31;7mRED\033[!pafter-soft\r\n")
+            queries = ["4;1", "4;21", "4;255", "10", "11", "12"]
+            for q in queries:
+                os.write(1, f"\033]{q};?\033\\".encode())
+                reply = b""
+                while not reply.endswith(b"\033\\") and select.select([0], [], [], 1)[0]:
+                    reply += os.read(0, 4096)
+                os.write(1, repr(reply).encode() + b"\r\n")
+            os.write(1, b"QUERIED")
+            os.read(0, 128)
+        elif name == "random":
+            data = random.Random(70).randbytes(25000)
+
+            def barrier(output, marker):
+                # This prefix leaves a standalone Hangul jamo near the right
+                # edge. Force a real intermediate frame before clearing. The
+                # handshake also drains terminal replies while we own the PTY.
+                os.write(1, output + b"\x18\033\\\033[1;1H" + marker)
+                received = bytearray()
+                while not received.endswith(b"NEXT"):
+                    received.extend(os.read(0, 4096))
+                    del received[:-4]
+
+            reset = b"\033c\033[2J\033[H"
+            barrier(reset + data[:12288], b"BEFORE-CLEAR")
+            barrier(reset, b"FIRST-CLEAR")
+            # Keep the single-write case, including arbitrary PTY splits.
+            barrier(data + b"\x18\033\\" + reset, b"CLEARED")
+            os.write(1, b"\r\n")
         elif name == "size":
             dimensions = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8)))
             os.write(1, b"\033[2J\033[H\033[14t\033[16t\033[18t\033[6n")
@@ -58,10 +89,14 @@ def fixture(name):
             os.write(1, b"\r\n")
         elif name == "events":
             os.write(1, b"\033[2J\033[H\033[>3u\033[?1002h\033[?1006hEVENTS-READY\r\n")
+            recent = b""
             while True:
                 data = os.read(0, 4096)
                 os.write(1, data.replace(b"\033", b"ESC") + b"\r\n")
-                if b"q" in data:
+                # Keep ownership of the PTY through the release. Otherwise
+                # Bash can receive half of the test keystroke under load.
+                recent = (recent + data)[-128:]
+                if re.search(rb"\x1b\[113;\d+:3u", recent):
                     break
     finally:
         os.write(1, b"\033[<u\033[?1002l\033[?1006l")
@@ -81,12 +116,15 @@ def invoke(t, name):
     paste(t, f"python3 {shlex.quote(str(HERE))} --fixture {name}")
 
 
-def check_borders(t):
-    rows = t.screen().splitlines()
+def check_borders(t, marker, tmux):
+    screen = t.screen()
+    rows = screen.splitlines()
     end = next(i for i, row in enumerate(rows) if row[24:25] == "└")
-    for row in rows[2:end]:
-        assert row[24] == "│" and row[-1] == "│", row
-    assert not any(row[25:-1].strip() for row in rows[4:end])
+    assert end == t.rows - 2 - int(tmux), screen
+    for i, row in enumerate(rows[2:end], 2):
+        assert len(row) == t.cols and row[24] == "│" and row[-1] == "│", (i, row)
+        assert row[25:-1].rstrip() == (marker if i == 2 else ""), (i, row)
+    return screen
 
 
 def text(t, tmux=False):
@@ -111,10 +149,15 @@ def text(t, tmux=False):
     paste(t, "clear")
     until(lambda: "DASHED" not in t.screen(), "clear")
     invoke(t, "random")
-    t.wait_for("CLEARED")
-    shot(t, "tmux-clear" if tmux else "clear")
-    check_borders(t)
-    assert "│CLEARED" in t.screen()
+    for marker in ("BEFORE-CLEAR", "FIRST-CLEAR", "CLEARED"):
+        t.wait_for(marker)
+        if marker != "BEFORE-CLEAR":
+            name = ("tmux-" if tmux else "") + ("clear" if marker == "CLEARED" else "first-clear")
+            t.screenshot(OUT / (name + ".png"))
+            (OUT / (name + ".txt")).write_text(check_borders(t, marker, tmux))
+            print(name, flush=True)
+        t._remote("send-text", "--bracketed-paste=disable", "--", "NEXT")
+    t.wait_for("@demo")
     t.key("ctrl+u")
 
 
@@ -189,13 +232,14 @@ def demo():
         t.wait_for("ESC[<0;20;5m")
         shot(t, "pointer")
         t.key("q")
-        time.sleep(0.1)
+        t.wait_for("@demo")
         paste(t, "seq 1 1000 | less")
         t.wait_for("│1 ")
         t.wheel(480, 140, -3)
         t.wait_for("│10 ")
         shot(t, "less")
         t.key("q")
+        t.wait_for("@demo")
         paste(t, "MANPAGER=less man man")
         t.wait_for("MAN(1)")
         first = t.screen()
@@ -203,9 +247,10 @@ def demo():
         until(lambda: first != t.screen(), "man scroll")
         shot(t, "man")
         t.key("q")
-        for _ in range(7):
+        t.wait_for("@demo")
+        for i in range(3, 10):
             prefix(t, "c")
-            time.sleep(0.08)
+            t.wait_for(f"{i} shell")
         prefix(t, "5")
         t.resize(110, 9)
         t.wait_for("5  shell")
@@ -350,6 +395,173 @@ def tmux():
             subprocess.run([*base, "kill-server"], env=t.env, capture_output=True, check=False)
 
 
+def terminal_modes():
+    for direct in (True, False):
+        command = ["python3", HERE, "--fixture", "vt"] if direct else [BINARY, "--demo"]
+        tag = "direct" if direct else "corral"
+        with Terminal(command, cols=110, rows=28) as t:
+            if not direct:
+                t.wait_for("@demo")
+                invoke(t, "vt")
+            t.wait_for("REVERSED")
+            ansi = t.screen(True)
+            link = "\033]8;;https://example.invalid/test\033\\"
+            assert link in ansi and "linked\033]8;;\033\\ plain" in ansi, repr(ansi)
+            shot(t, tag + "-reverse")
+            # Global reverse video and local per-cell reverse look the same.
+            x, y = (330, 80) if not direct else (80, 40)
+            assert contains_color(
+                OUT / (tag + "-reverse.png"), "#dddddd", (x, y, x + 10, y + 10), tolerance=3
+            )
+            t.key("space")
+            t.wait_for("QUERIED")
+            ansi = t.screen(True)
+            assert "RED\033[27;39mafter-soft" in ansi, repr(ansi)
+            replies = re.findall(r"rgb:[a-f0-9/]+", t.screen())
+            assert len(replies) == 6, replies
+            if direct:
+                expected = replies
+            else:
+                assert expected == replies, (expected, replies)
+            shot(t, tag + "-colors")
+            t.key("space")
+
+
+def delays():
+    with private() as s:
+        seed(s)
+        cmd = s.corral()
+        cmd[cmd.index("--log") - 1] = BINARY
+        with Terminal(cmd, cols=106, rows=28) as t:
+            t.wait_for("Rseed")
+            t.wait_for("Hseed")
+            switch(t, "Hseed")
+            t.wait_for("Hseed / History")
+            for shrink in (False, True):
+                if shrink:
+                    prefix(t, "shift+x")
+                    t.wait_for("Close session?")
+                t.resize(20, 4)
+                t.wait_for("Too small")
+                if not shrink:
+                    prefix(t, "shift+x")
+                t.key("y")
+                shot(t, "hidden-" + str(shrink))
+                t.resize(106, 28)
+                t.wait_for("Close session?")
+                t.key("esc")
+                assert hc_doc(s)["spaces"][0]["id"] == "work"
+            switch(t, "Rseed")
+            t.wait_for("Rseed /")
+            s.child.send_signal(signal.SIGSTOP)
+            try:
+                prefix(t, "shift+5")
+                switch(t, "Hseed")
+                t.wait_for("Hseed / History")
+                t.type("echo selected")
+                t.wait_for("$ echo selected")
+            finally:
+                s.child.send_signal(signal.SIGCONT)
+            until(
+                lambda: (
+                    len(s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["blocks"])
+                    == 2
+                ),
+                "late split",
+            )
+            time.sleep(0.5)
+            t.type("-target")
+            t.key("enter")
+            t.wait_for("│selected-target")
+            shot(t, "late-split")
+            prefix(t, "w")
+            t.wait_for("Switch")
+            t.type("History")
+            t.wait_for("› History")
+            s.stop_rex()
+            until(lambda: "Disconnected" in s.log(), "private Rex stopped")
+            t.wait_for("› History")
+            shot(t, "switch-disconnect")
+            assert "Cancelled" not in t.screen() and "herdr-core / Hseed" in t.screen()
+            t.key("enter")
+            t.wait_for("Hseed / History")
+
+
+def copy_mode():
+    with Terminal([BINARY, "--demo"], cols=106, rows=28) as t:
+        t.wait_for("@demo")
+        home = Path(t.env["HOME"])
+        paste(
+            t,
+            "clear; seq -f 'row%03g' 1 75; while [ ! -f ~/go ]; do sleep .05; done; seq 76 81; touch ~/sent",
+        )
+        t.wait_for("│row075")
+        prefix(t, "bracketleft")
+        t.wait_for("COPY")
+        t.key("g", "down", "space", "down", "down")
+        t.wait_for("│row002")
+        (home / "go").touch()
+        until((home / "sent").exists, "new output")
+        t.wait_for("│row002")
+        shot(t, "copy-live")
+
+        def clipboard():
+            return t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode()
+
+        t.key("y")
+        t.wait_for("Copied via OSC")
+        assert clipboard() == "row002\nrow003\nrow004"
+        prefix(t, "bracketleft")
+        t.wait_for("COPY")
+        t.key("Prior")
+        t.wait_for("│row050")
+        last = t.screen().splitlines()[-3][25:-1].strip()
+        assert last.startswith("row")
+        t.resize(90, 12)
+        t.wait_for("│" + last)
+        shot(t, "copy-small")
+        t.key("y")
+        t.wait_for("Copied via OSC")
+        assert clipboard() == last
+        paste(t, "echo WAITING; while [ ! -e ~/evict ]; do sleep .05; done; seq 1 5200")
+        t.wait_for("│WAITING")
+        prefix(t, "bracketleft")
+        t.wait_for("COPY")
+        t.key("g", "space", "down")
+        t.wait_for("│row001")
+        (home / "evict").touch()
+        t.wait_for("evicted")
+        t.key("y")
+        shot(t, "copy-evicted")
+        assert clipboard() == last
+
+
+def flood():
+    with Terminal([BINARY, "--demo"], cols=148, rows=39) as t:
+        t.wait_for("@demo")
+        prefix(t, "shift+5")
+        t.wait_for("2  bash")
+        paste(t, "PS1='prompt> '; clear")
+        t.wait_for("│prompt>")
+        prefix(t, "o")
+        paste(
+            t,
+            "while [ ! -e ~/done ]; do seq -f 'compiler/test:%09g static type check done' 1 4000; done; echo STRESSOVER",
+        )
+        t.wait_for("│compiler/test:")
+        prefix(t, "o")
+        start = time.monotonic()
+        t.key("b")
+        t.wait_for("│prompt> b", timeout=4)
+        print("Busy pane echo in seconds", round(time.monotonic() - start, 3), flush=True)
+        (Path(t.env["HOME"]) / "done").touch()
+        t.wait_for("│STRESSOVER")
+        shot(t, "flood")
+
+
+CHECKS = (demo, tmux, servers, exits, terminal_modes, delays, copy_mode, flood)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -359,7 +571,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--fixture")
     parser.add_argument("--out", type=Path, default=HERE.parent / "artifacts/corral-fidelity")
-    parser.add_argument("--only", choices=["demo", "tmux", "servers", "exits"])
+    parser.add_argument("--only", choices=[f.__name__ for f in CHECKS])
     args = parser.parse_args()
     if args.fixture:
         fixture(args.fixture)
@@ -368,6 +580,7 @@ if __name__ == "__main__":
         OUT.mkdir(parents=True, exist_ok=True)
         BINARY = args.binary.resolve()
         os.chdir(ROOT)
-        for check in (demo, tmux, servers, exits):
-            if not args.only or args.only == check.__name__:
-                check()
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            jobs = [pool.submit(f) for f in CHECKS if not args.only or args.only == f.__name__]
+            for job in jobs:
+                job.result()

@@ -73,6 +73,8 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
 - Corral streams visible panes and caches up to eight recently hidden ones.
   Hidden panes keep receiving output without resize requests. A smaller view
   follows the cursor. Rex keeps its grid until you focus a pane or type in it.
+  Older herdr-core versions lack an ownership flag. When the grid already
+  matches on attach, Corral waits for focus or typing before resizing it.
 - herdr-core shares the desktop layout. Focus stays local. Closing the last
   block removes its tab and keeps the space. Exited tabs remain closable.
   Unplaced terminals are listed separately. Stacks appear side by side.
