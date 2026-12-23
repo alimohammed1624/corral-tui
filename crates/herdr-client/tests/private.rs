@@ -1253,3 +1253,151 @@ with open(sys.argv[1],"wb",buffering=0) as f:
     sleep(Duration::from_millis(120)).await;
     assert_eq!(fs::read(&log).unwrap(), expected);
 }
+
+#[tokio::test]
+async fn unknown_containers_are_local_and_protect_shared_terminals() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("one", program("cat"))
+        .await
+        .unwrap();
+    let other = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("two", program("cat"))
+        .await
+        .unwrap();
+    let hidden = a.run(&program("cat")).await.unwrap();
+    for filled in [false, true] {
+        let mut doc = a.doc_get(LAYOUT).await.unwrap();
+        let children = if filled {
+            json!([{"type":"block","id":"hid","content":{"terminal":hidden.address}}])
+        } else {
+            json!([])
+        };
+        let node = |id| json!({"type":"carousel","id":id,"children":children,"extra":{"v":123}});
+        let tabs = &mut doc.value["spaces"][0]["tabs"];
+        tabs[0]["root"]["children"] = json!([tabs[0]["root"]["children"][0], node("zz"),
+            {"type":"column","id":"depth","children":[{"type":"stack","id":"nested","children":[node("deep")]}]}]);
+        tabs.as_array_mut().unwrap().truncate(1);
+        tabs.as_array_mut()
+            .unwrap()
+            .push(json!({"id":"opaque-root","name":"root","root":node("root")}));
+        a.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+        let (model, _) = b.model().await.unwrap();
+        assert!(model.layout_error.is_none() && model.unplaced.contains(&hidden.address));
+        assert_eq!(
+            b.edit().await.unwrap().unplaced(&hidden.address).is_err(),
+            filled
+        );
+        let stale = a.edit().await.unwrap();
+        b.create_tab(&other.space, "elsewhere", program("cat"))
+            .await
+            .unwrap();
+        stale
+            .rename(Target::Pane(&first.pane), "new")
+            .await
+            .unwrap();
+        let split = a
+            .edit()
+            .await
+            .unwrap()
+            .split(&first.pane, Axis::Row, program("cat"))
+            .await
+            .unwrap();
+        b.edit().await.unwrap().close(&split.pane).await.unwrap();
+        for tab in [&*first.tab, "opaque-root"] {
+            let err = a
+                .edit()
+                .await
+                .unwrap()
+                .close_group(Target::Tab(tab))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("carousel"), "{err}");
+        }
+        let after = a.doc_get(LAYOUT).await.unwrap();
+        let saved = &after.value["spaces"][0]["tabs"];
+        assert_eq!(saved[0]["root"]["children"][1], node("zz"));
+        assert_eq!(
+            saved[0]["root"]["children"][2]["children"][0]["children"][0],
+            node("deep")
+        );
+        assert_eq!(saved[1]["root"], node("root"));
+    }
+    // A desktop client can re-place an address after our successful CAS,
+    // including inside an extension we cannot interpret or edit.
+    for opaque in [false, true] {
+        let live = b
+            .create_tab(&other.space, "move", program("cat"))
+            .await
+            .unwrap();
+        let removal = a
+            .edit()
+            .await
+            .unwrap()
+            .remove_group(Target::Tab(&live.tab))
+            .await
+            .unwrap();
+        let mut doc = b.doc_get(LAYOUT).await.unwrap();
+        let block = json!({"type":"block","id":"moved","content":{"terminal": live.terminal}});
+        let root = if opaque {
+            json!({"type":"carousel","id":"car","children":[block]})
+        } else {
+            block
+        };
+        doc.value["spaces"][0]["tabs"][1]["root"] = root;
+        b.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+        removal.finish().await.unwrap();
+        assert_eq!(
+            a.get(&live.terminal).await.unwrap().incarnation(),
+            live.incarnation
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_kept_attachment_ends_on_exit_and_on_core_restart() {
+    let Some(core) = Private::new() else { return };
+    timeout(Duration::from_secs(15), async {
+        let client = core.endpoint().connect().await.unwrap();
+        let shell = program("stty -echo; echo READY; while read line; do echo GOT:$line; done");
+        let old = client.run(&shell).await.unwrap();
+        assert!(!old.keep);
+        let mut exited = client
+            .attach(&Attach::new(&old.address, 80, 24))
+            .await
+            .unwrap();
+        until(&mut exited, "READY").await;
+        client.kill(&old.address).await.unwrap();
+        while !exited.is_closed() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(exited.input(b"old-exit\r").await.is_err());
+
+        let live = client.run(&shell).await.unwrap();
+        assert!(!live.keep);
+        let opts = Attach::new(&live.address, 80, 24);
+        let mut prior = client.attach(&opts).await.unwrap();
+        until(&mut prior, "READY").await;
+        core.server("restart");
+        while !prior.is_closed() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(prior.input(b"old-restart\r").await.is_err());
+        let new_client = core.endpoint().connect().await.unwrap();
+        let mut current = new_client.attach(&opts).await.unwrap();
+        assert!(prior.input(b"old-reconnect\r").await.is_err());
+        current.input(b"new\r").await.unwrap();
+        let bytes = until(&mut current, "GOT:new").await;
+        assert!(!String::from_utf8_lossy(&bytes).contains("old-"));
+    })
+    .await
+    .unwrap();
+}

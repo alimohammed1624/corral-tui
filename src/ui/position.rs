@@ -204,3 +204,66 @@ impl App {
         self.dirty = true;
     }
 }
+
+impl Server {
+    /// Match the last visit at each level. With no history use the
+    /// neighbouring item at the removed item's position, then the one before.
+    pub(super) fn fallback(&self, old: &[Session], focus: Option<&Id>) -> Option<Id> {
+        let si = old
+            .iter()
+            .position(|s| {
+                Some(&s.id) == focus
+                    || s.tabs
+                        .iter()
+                        .any(|t| t.root.panes().iter().any(|p| Some(&p.id) == focus))
+            })
+            .unwrap_or(0);
+        if let Some(before) = old.get(si)
+            && let Some(s) = self.sessions.iter().find(|s| s.id == before.id)
+        {
+            let ti = before
+                .tabs
+                .iter()
+                .position(|t| t.root.panes().iter().any(|p| Some(&p.id) == focus))
+                .unwrap_or(0);
+            if let Some(prev) = before.tabs.get(ti)
+                && let Some(t) = s.tabs.iter().find(|t| t.id == prev.id)
+            {
+                let panes = t.root.panes();
+                let pi = prev
+                    .root
+                    .panes()
+                    .iter()
+                    .position(|p| Some(&p.id) == focus)
+                    .unwrap_or(0);
+                if let Some(p) = self
+                    .recent
+                    .iter()
+                    .find(|id| panes.iter().any(|p| p.id == **id))
+                {
+                    return Some(p.clone());
+                }
+                return panes
+                    .get(pi.min(panes.len().saturating_sub(1)))
+                    .map(|p| p.id.clone());
+            }
+            if let Some(p) = self.recent.iter().find(|id| {
+                s.tabs
+                    .iter()
+                    .any(|t| t.root.panes().iter().any(|p| p.id == **id))
+            }) {
+                return Some(p.clone());
+            }
+            return s
+                .tabs
+                .get(ti.min(s.tabs.len().saturating_sub(1)))
+                .and_then(tab_focus)
+                .or_else(|| Some(s.id.clone()));
+        }
+        self.recent.first().cloned().or_else(|| {
+            self.sessions
+                .get(si.min(self.sessions.len().saturating_sub(1)))
+                .map(session_focus)
+        })
+    }
+}

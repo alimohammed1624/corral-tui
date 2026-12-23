@@ -88,8 +88,9 @@ class Servers:
             assert "error" not in response, response
             return response["result"]
 
-    def corral(self, *args):
-        return [*self.env, "HC_SOCKET=" + str(self.core), "REX_SERVER=" + self.uri,
+    def corral(self, *args, state=None):
+        extra = [f"XDG_STATE_HOME={self.root / state}"] if state else []
+        return [*self.env, *extra, "HC_SOCKET=" + str(self.core), "REX_SERVER=" + self.uri,
                 (TARGET / "debug/corral").resolve(), "--log", *args]
 
     def log(self):
@@ -112,13 +113,13 @@ def private():
 
 
 @contextmanager
-def latency(s, ms, *, ssh_port=None):
+def latency(s, ms, *, ssh_port=None, on_reply=None):
     """Private Unix relays (including Rex data), or a loopback TCP SSH relay.
     Add ms/2 each way, pipelining bytes so a multi-packet message pays once.
     """
     ready = Future()
 
-    async def pump(reader, writer):
+    async def pump(reader, writer, inspect=None):
         pending = asyncio.Queue(maxsize=64)
 
         async def receive():
@@ -127,6 +128,8 @@ def latency(s, ms, *, ssh_port=None):
                     data = await reader.read(65536)
                 except OSError:
                     data = b""
+                if inspect and data:
+                    await asyncio.to_thread(inspect, data)
                 await pending.put((time.monotonic() + ms / 2000, data))
                 if not data:
                     break
@@ -159,7 +162,7 @@ def latency(s, ms, *, ssh_port=None):
                     remote, server = await asyncio.open_unix_connection(target)
                 async with asyncio.TaskGroup() as group:
                     group.create_task(pump(reader, server))
-                    group.create_task(pump(remote, writer))
+                    group.create_task(pump(remote, writer, on_reply))
             except* OSError:
                 pass  # deliberately killed or absent server
             finally:
@@ -556,7 +559,7 @@ for state in ("working", "blocked"):
     line(t, ":wq")
     until(lambda: "secondtextEDITED" in text.read_text(), "vim saved")
     time.sleep(.4)
-    paste(t, f"python3 {HERE / 'graphics.py'}")
+    paste(t, f"python3 {HERE / 'graphics.py'}; echo GRAPHICS-DONE")
     t.wait_for("Images ready", timeout=15)
     from corral_graphics import server_images, expected, NONE
     server_images(t, OUT, tag + "-graphics", expected([25]))
@@ -567,7 +570,7 @@ for state in ("working", "blocked"):
     t.wait_for("Images ready")
     server_images(t, OUT, tag + "-cached", expected([25]))
     t.key("q")
-    time.sleep(.2)
+    t.wait_for("│GRAPHICS-DONE")
     n = s.log().count("Connected")
     prefix(t, "shift+r")
     until(lambda: s.log().count("Connected") > n, "manual reconnect")
@@ -584,7 +587,7 @@ def simultaneous(t, s):
     t.wait_for("│OWNER")
     first = size(s)
     assert first["columns"] == 88 and first["owner"]
-    with Terminal(s.corral("--backend", "rex"), cols=75, rows=16) as other:
+    with Terminal(s.corral("--backend", "rex", state="viewer-rex"), cols=75, rows=16) as other:
         other.wait_for("OWNER")
         assert size(s)["owner"] == first["owner"]
         assert size(s)["columns"] == 88
@@ -599,7 +602,7 @@ def simultaneous(t, s):
     switch(t, "Hseed")
     line(t, "echo COREOWNER")
     t.wait_for("│COREOWNER")
-    with Terminal(s.corral("--backend", "herdr-core"), cols=75, rows=16) as other:
+    with Terminal(s.corral("--backend", "herdr-core", state="viewer-herdr-core"), cols=75, rows=16) as other:
         other.wait_for("COREOWNER")
         line(other, "echo CORESMALL")
         t.wait_for("CORESMALL")
@@ -862,11 +865,12 @@ def delayed(tag, ms, ssh):
                 if "ALTERNATE" in t.screen():
                     prefix(t, "p")
                 t.wait_for("HELLOTHERE")
-                paste(t, f"python3 {HERE / 'graphics.py'}")
+                paste(t, f"python3 {HERE / 'graphics.py'}; echo GRAPHICS-DONE")
                 t.wait_for("Images ready")
                 from corral_graphics import server_images, expected
                 server_images(t, OUT, key + "-graphics", expected([25]))
                 raw("q")
+                t.wait_for("│GRAPHICS-DONE")
                 paste(t, "echo BEFORE-RETURN")
                 t.wait_for("│BEFORE-RETURN")
                 n = s.log().count("Connected")
@@ -1902,7 +1906,9 @@ def restart_actions(s, tag):
         t.wait_for("AfterPaste", timeout=16)
         t.wait_for("GRID=")
         t._remote("send-text", "--bracketed-paste=disable", "--", "LEAKED-TAIL\x1b[201~")
-        time.sleep(.15)
+        # A replacement pane guards against unsolicited focus changes.
+        # Check the whole interval for leaked bytes before fresh input.
+        time.sleep(.65)
         assert second.read_bytes() == b"", second.read_bytes()
         t.type("z")
         until(lambda: second.read_bytes() == b"z", "only new input reached replacement")
@@ -2256,6 +2262,72 @@ with open(sys.argv[1], "wb", buffering=0) as f:
             detach(t)
 
 
+def unknown_containers(s):
+    doc = s.hc("doc.get", name="herdr-app")
+    tabs = doc["value"]["spaces"][0]["tabs"]
+    hidden = dict(type="block", id="hid", content=dict(terminal="t3"))
+    carousel = dict(type="carousel", id="zz", children=[hidden])
+    tabs[0]["root"]["children"].append(carousel)
+    tabs[1]["root"]["children"].append(dict(type="carousel", id="empty", children=[]))
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral("--backend", "herdr-core"), cols=126, rows=32) as t:
+        t.wait_for("HISTORYEND")
+        rename(t, "r", "VISIBLE")
+        prefix(t, "shift+5")
+        paste(t, "echo NEW-SIBLING")
+        t.wait_for("│NEW-SIBLING")
+        close(t, "x")
+        until(lambda: len(s.hc("terminal.list")["terminals"]) == 3, "sibling stopped")
+        assert hc_doc(s)["spaces"][0]["tabs"][0]["root"]["children"][1] == carousel
+        switch(t, "Unplaced")
+        line(t, "echo PROTECTED")
+        t.wait_for("│PROTECTED")
+        prefix(t, "x")
+        t.wait_for("Cannot close")
+        shot(t, "H-protected")
+        assert s.hc("terminal.get", terminal="t3")["state"] == "live"
+        detach(t)
+
+
+def rex_close_race(s, session):
+    """Split once Rex has answered the final view, before corral can act on it."""
+    added = Future()
+    armed = False
+
+    def reply(data):
+        if armed and not added.done() and b'"windows"' in data and s.bid.encode() in data:
+            try:
+                split = s.api("session.new_split", session_id=s.sid, anchor_id=s.bid,
+                              direction="horizontal", side="after", focus=False,
+                              layout=dict(block=dict(flavor="com.superlogical.terminal.shell")))
+                added.set_result(split["block_ids"][0])
+            except Exception as e:
+                added.set_exception(e)
+
+    with latency(s, 100, on_reply=reply) as sockets, Terminal(
+            s.corral("--backend", "rex", "--socket", f"rex={sockets['R']}"),
+            cols=106, rows=27) as t:
+        t.wait_for("HISTORYEND")
+        prefix(t, "shift+x" if session else "shift+7")
+        t.wait_for("Close")
+        armed = True
+        t.key("y")
+        new = added.result(timeout=6)
+        t.wait_for("Kept new or unconfirmed panes")
+        blocks = s.api("session.list_blocks", session_id=s.sid)["blocks"]
+        assert {b["block_id"] for b in blocks} == ({new} if session else {new, s.ralt}), blocks
+        shot(t, "R-kept-" + ("session" if session else "tab"))
+        detach(t)
+
+
+def rex_close_tab(s):
+    rex_close_race(s, False)
+
+
+def rex_close_session(s):
+    rex_close_race(s, True)
+
+
 def close_churn(s):
     print("H close after unrelated edits and after a target change", flush=True)
     with Terminal(s.corral("--backend", "herdr-core"), cols=126, rows=32) as t:
@@ -2489,12 +2561,17 @@ time.sleep(1.7)
         t.wait_for("│FINISHED")
         until(lambda: "● working" not in t.screen(), "agent marker removed on exit")
         shot(t, tag + "-removed")
-        for index, key in enumerate(("c", "shift+5")):
-            prefix(t, key)
-            path = s.root / f"cwd{index}"
-            paste(t, f"pwd > {path}")
+        if tag == "H":
+            until(lambda: (s.hc("terminal.get", terminal="t1").get("foreground") or {}).get("cwd")
+                  == str(project), "core observed the shell directory")
+        # One write forces the split to follow immediately, before the new
+        # shell necessarily has a foreground process in the server model.
+        paths = [s.root / f"cwd{i}" for i in range(2)]
+        t._remote("send-text", "--bracketed-paste=disable", "--",
+                  f"\x02cpwd > {paths[0]}\r\x02%pwd > {paths[1]}\r")
+        for path in paths:
             until(lambda: path.exists() and path.stat().st_size, "new shell cwd")
-            assert path.read_text().strip() == str(project)
+            assert path.read_text().strip() == str(project), path.read_text()
         detach(t)
 
 
@@ -2578,7 +2655,7 @@ def main():
         frozen_rex, frozen, owner_redraw, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
         split_h, split_r, pressure_h, pressure_r,
         focus_cases, rapid_cases, input_cases, edits, close_on_exit,
-        nvim_focus, first_focus_loss, close_churn, named_agents,
+        nvim_focus, first_focus_loss, close_churn, unknown_containers, rex_close_tab, rex_close_session, named_agents,
         incarnations, colors, snapshot_links_and_crop, stream_loss, creation_tokens, layered, two_creators,
     ] if args.regressions else [live, mutations, recovery]
     if args.latency:

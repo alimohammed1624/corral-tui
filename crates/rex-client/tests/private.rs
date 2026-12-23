@@ -365,9 +365,16 @@ async fn input_resume_output_exit() {
     .unwrap();
     a.write(&s, &b, "d\\n'\r").await.unwrap();
     until(&mut t, "abcd").await;
+    // Resumed reports the offset *before* the interruption. Do not
+    // depend on the compressed initial snapshot being larger than 1 KiB.
+    a.write(&s, &b, "seq 1 500; printf 'BOUNDARY\\n'\r")
+        .await
+        .unwrap();
+    let before = until(&mut t, "BOUNDARY").await;
+    assert!(before.len() > 1000);
     assert!(!t.interrupted());
     t.reconnect().await.unwrap();
-    // The shell prompt can arrive in its own frame after "abcd". It
+    // The shell prompt can arrive in its own frame after "BOUNDARY". It
     // belongs to the old stream and must precede the reconnect boundary.
     loop {
         match next(&mut t).await {

@@ -71,6 +71,8 @@ impl Driver for Herdr {
             changes,
             streams: HashMap::new(),
             desired: HashMap::new(),
+            launched: HashMap::new(),
+            fresh: None,
             focus: HashMap::new(),
             hidden: HashSet::new(),
             document: None,
@@ -95,6 +97,8 @@ struct Core {
     streams: HashMap<Id, Stream>,
     // A kept terminal can lose its stream before the restart event arrives.
     desired: HashMap<Id, Size>,
+    launched: HashMap<Id, String>,
+    fresh: Option<Id>,
     focus: HashMap<String, Id>,
     hidden: HashSet<Id>,
     document: Option<Arc<hc::Document>>,
@@ -458,6 +462,17 @@ impl Core {
         Ok(current)
     }
 
+    async fn verify_stream(&self, id: &Id) -> Result<()> {
+        let stream = self.streams.get(id).context("Pane disconnected")?;
+        // Non-kept children cannot restart. Input and focus are addressed
+        // to the verified attachment channel, never by reusable address.
+        if stream.io.terminal.keep {
+            self.verify_live(id).await?;
+        }
+        ensure!(!stream.io.is_closed(), "Terminal closed, request not sent");
+        Ok(())
+    }
+
     // Lifecycle notifications and terminal data use separate wire channels.
     // On loss core ends the old attachment, even for kept shells. Drain it
     // before publishing its replacement so the UI can freeze the final frame.
@@ -615,6 +630,12 @@ impl Core {
             });
         }
         let mut tabs = vec![];
+        let protected = self
+            .model
+            .document
+            .as_ref()
+            .map(|doc| self.model.layout.opaque_terminals(&doc.value))
+            .unwrap_or_default();
         for addr in &self.model.unplaced {
             if self.closing.contains(addr) {
                 continue;
@@ -635,7 +656,11 @@ impl Core {
                     C::INPUT
                         | C::RESIZE
                         | C::FOCUS
-                        | C::CLOSE_PANE
+                        | if protected.contains(addr) {
+                            C::empty()
+                        } else {
+                            C::CLOSE_PANE
+                        }
                         | C::CREATE_SESSION
                         | C::RECONNECT,
                 );
@@ -654,6 +679,8 @@ impl Core {
                 tabs,
             })
         }
+        self.launched
+            .retain(|id, _| projection.panes.contains_key(id));
         self.desired
             .retain(|key, _| projection.panes.contains_key(key));
         self.streams
@@ -754,14 +781,28 @@ impl Core {
             .await?;
             return Ok(());
         }
-        let record = self.verify_live(&id).await?;
+        // The post-CAS reload already verified the new process. Recheck
+        // the exact identity in the attach reply before publishing anything.
+        let fresh = self.fresh.as_ref() == Some(&id);
+        let record = if fresh {
+            self.fresh = None;
+            self.model
+                .terminals
+                .get(addr)
+                .context("Created terminal disappeared")?
+                .clone()
+        } else {
+            Arc::new(self.verify_live(&id).await?)
+        };
         let size = server::grid(size);
         let mut params = hc::Attach::new(addr, size.cols, size.rows);
         params.history = 5000;
         params.resumed = true;
         params.display = display(&self.colors);
         params.display.cell = Some([size.cell_width.into(), size.cell_height.into()]);
+        let started = Instant::now();
         let attachment = self.client.attach(&params).await?;
+        let slow_initial_read = fresh && started.elapsed() >= Duration::from_millis(100);
         ensure!(
             attachment.terminal.address == *addr
                 && attachment.terminal.incarnation() == id.incarnation,
@@ -785,7 +826,15 @@ impl Core {
             legacy,
         };
         tokio::time::timeout(Duration::from_secs(20), async {
-            let mut batch = stream.io.initial_batch().await?.into_iter();
+            // Legacy wrap recovery has a 100ms deadline. A second read
+            // cannot normally fit over a slower link. For a new shell,
+            // consume its original paint directly in that case.
+            let mut batch = if slow_initial_read {
+                vec![]
+            } else {
+                stream.io.initial_batch().await?
+            }
+            .into_iter();
             loop {
                 let item = match batch.next() {
                     Some(item) => item,
@@ -1012,14 +1061,13 @@ impl Core {
         }
         Ok(true)
     }
-    async fn directory(&self, source: Option<&Id>) -> Option<String> {
-        let id = source.filter(|p| !p.exited && p.backend == self.name)?;
-        self.verify_live(id)
-            .await
-            .ok()?
-            .foreground?
-            .cwd
+    fn directory(&self, id: &Id, current: hc::Terminal) -> Option<String> {
+        current
+            .foreground
+            .and_then(|fg| fg.cwd)
             .filter(|d| !d.is_empty())
+            .or_else(|| self.launched.get(id).cloned())
+            .or_else(|| Some(current.cwd).filter(|d| !d.is_empty()))
     }
 
     async fn create(&mut self, kind: Creation, tx: &Sender<Event>) -> Result<Id> {
@@ -1041,42 +1089,47 @@ impl Core {
                     .iter()
                     .find(|s| s.id == id.local)
                     .context("Space disappeared")?;
+                let source = source
+                    .as_ref()
+                    .filter(|p| !p.exited && p.backend == self.name);
+                let (edit, cwd) = tokio::join!(self.client.edit(), async {
+                    let id = source?;
+                    self.directory(id, self.verify_live(id).await.ok()?)
+                });
                 let run = hc::Run {
-                    cwd: self
-                        .directory(source.as_ref())
-                        .await
-                        .or_else(|| Some(space.folder.clone()).filter(|s| !s.is_empty())),
+                    cwd: cwd.or_else(|| Some(space.folder.clone()).filter(|s| !s.is_empty())),
                     ..Default::default()
                 };
-                self.client.create_tab(&space.id, "shell", run).await?
+                edit?.append_tab(&space.id, "shell", run).await?
             }
             Creation::Split(id, axis) => {
                 let (addr, block, tab) = self.binding(&id)?;
                 let block = block.as_deref().context("No layout block")?;
-                let cwd = self.directory(Some(&id)).await;
                 let axis = match axis {
                     Axis::Columns => hc::Axis::Row,
                     Axis::Rows => hc::Axis::Column,
                 };
-                let mut edit = self.client.edit().await?;
-                edit.verify_split(block, tab, addr)?;
-                edit.expect_terminal(addr, id.incarnation);
-                edit.split(
-                    block,
-                    axis,
-                    hc::Run {
-                        cwd,
-                        ..Default::default()
-                    },
-                )
-                .await?
+                self.client
+                    .split_from(
+                        block,
+                        tab,
+                        addr,
+                        id.incarnation.context("Terminal exited")?,
+                        axis,
+                        |current| hc::Run {
+                            cwd: self.directory(&id, current),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
             }
         };
         self.model.reload(&self.client).await?;
         self.publish(tx).await?;
         // A concurrent desktop edit or a fast exit must never redirect held
         // input to another child, even if its terminal address was reused.
-        self.projection
+        let id = self
+            .projection
             .panes
             .iter()
             .find(|(id, (addr, block, tab))| {
@@ -1087,7 +1140,12 @@ impl Core {
                     && id.incarnation == created.incarnation
             })
             .map(|(id, _)| id.clone())
-            .context("Created terminal disappeared or was replaced")
+            .context("Created terminal disappeared or was replaced")?;
+        if let Some(cwd) = created.cwd {
+            self.launched.insert(id.clone(), cwd);
+        }
+        self.fresh = Some(id.clone());
+        Ok(id)
     }
 
     async fn request(
@@ -1124,7 +1182,7 @@ impl Core {
                 if self.hidden.contains(&id) {
                     return Ok(());
                 }
-                self.verify_live(&id).await?;
+                self.verify_stream(&id).await?;
                 let tab = self.binding(&id)?.2.clone();
                 self.focus.insert(tab, id.clone());
                 // Core's FOCUS frame both claims the grid and writes ESC[I.
@@ -1147,7 +1205,7 @@ impl Core {
             }
             Input(id, data) | Pointer(id, data) => {
                 ensure!(!self.hidden.contains(&id), "Pane hidden, input not sent");
-                self.verify_live(&id).await?;
+                self.verify_stream(&id).await?;
                 let s = self
                     .streams
                     .get_mut(&id)

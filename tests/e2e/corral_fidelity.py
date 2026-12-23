@@ -385,7 +385,7 @@ def exits():
         signal.SIGTSTP,
     ]:
         cmd = f"""before=$(stty -g); echo "$before" > "$HOME/settings"; echo $$ > "$HOME/parent"; {shlex.quote(str(BINARY))} --demo;
-        test "$(stty -g)" = "$before" && echo RESTORED; read -r line; echo "LINE=$line"; sleep 10"""
+        echo STATUS-$?-; test "$(stty -g)" = "$before" && echo RESTORED; read -r line; echo "LINE=$line"; sleep 10"""
         with Terminal(["sh", "-c", cmd]) as t:
             t.wait_for("@demo")
             if sig:
@@ -422,6 +422,8 @@ def exits():
             else:
                 prefix(t, "d")
             t.wait_for("RESTORED")
+            status = 128 + sig if sig and sig != signal.SIGTSTP else 0
+            t.wait_for(f"STATUS-{status}-")
             t.type("sentinel")
             t.key("enter")
             t.wait_for("LINE=sentinel")
@@ -479,13 +481,20 @@ sleep 10"""
                     time.sleep((0, 0.01, 0.055, 0.17, 0.33)[worker])
                 finally:
                     t._x("keyup", key)
+                if action == "error":
+                    # A failed log must leave the TUI running. Verify fresh
+                    # input reaches the PTY, then detach explicitly.
+                    paste(t, "echo ALIVE-$((5+3))")
+                    t.wait_for("ALIVE-8")
+                    prefix(t, "d")
                 t.wait_for(f"RETURN-{i}-")
                 t._remote("send-text", "--bracketed-paste=disable", "--", "END")
                 result = home / f"received-{i}"
                 until(lambda result=result: result.exists() and result.stat().st_size, "shell bytes")
                 data = result.read_bytes()
                 assert data == b"END", (worker, i, action, data)
-                assert int((home / f"status-{i}").read_text()) == int(action == "error"), action
+                expected = {"term": 128 + signal.SIGTERM, "usr": 128 + signal.SIGUSR1}.get(action, 0)
+                assert int((home / f"status-{i}").read_text()) == expected, action
 
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
         list(pool.map(batch, range(5)))
@@ -643,8 +652,8 @@ def copy_mode():
         t.wheel(570, 200, -1)
         t.key("y")
         t.wait_for("Copied via OSC")
-        assert clipboard() == "B" * 80
-        last = "B" * 80
+        last = "A" * 80 + "B" * 80 + "C" * 80
+        assert clipboard() == last
         paste(t, "echo WAITING; while [ ! -e ~/evict ]; do sleep .05; done; seq 1 5200")
         t.wait_for("│WAITING")
         prefix(t, "bracketleft")
@@ -702,6 +711,19 @@ def mouse_copy():
         t._x("mousemove", *point(11, 1), "click", "--repeat", 3, "--delay", 60, 1)
         clipboard("word 二é界 end")
         shot(t, "mouse-copy")
+        paste(t, r"clear; printf 'A   B\n%s\n' " + ("a" * 204))
+        t.wait_for("│A   B")
+        t.drag(*point(1, 0), *point(3, 0))
+        clipboard("   ")
+        t._x("mousemove", *point(8, 2), "click", "--repeat", 2, "--delay", 60, 1)
+        clipboard("a" * 204)
+        wrapped = "start " + ("b" * 202) + " end"
+        paste(t, f"clear; printf '%s\\n' '{wrapped}'")
+        t.wait_for("│start b")
+        t._x("mousemove", *point(11, 2), "click", "--repeat", 3, "--delay", 60, 1)
+        clipboard(wrapped)
+        paste(t, r"clear; printf 'token: abc123 rest\n'")
+        t.wait_for("│token: abc123 rest")
         paste(t, r"printf '\033[?1002h\033[?1006hMOUSE-READY'; sleep 30")
         t.wait_for("MOUSE-READY")
         # Shift can be reserved by the host terminal. Exercise the actual
@@ -814,7 +836,11 @@ for j in range(60):
             raw("y")
             t.wait_for("Copied via OSC")
             got = t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode()
-            assert got == expected(a, ac, b, bc), (window, i, a, ac, b, bc, got, expected(a, ac, b, bc))
+            want = expected(a, ac, b, bc)
+            if select.startswith("V"):
+                lo, hi = sorted((rows[a][0], rows[b][0]))
+                want = "\n".join("".join(line) for line in lines[lo : hi + 1])
+            assert got == want, (window, i, a, ac, b, bc, got, want)
             t.resize(106, 26)
             t.settle()
         return len(pairs)

@@ -1591,7 +1591,123 @@ impl Screen {
             .contains(Flags::LEADING_WIDE_CHAR_SPACER);
         usize::from(right).min(last.0 - usize::from(spacer))
     }
+    fn wrapped(&self, y: i32) -> bool {
+        self.snapshot.is_none()
+            && y >= self.term.topmost_line().0
+            && y < self.term.bottommost_line().0
+            && self.term.grid()[Line(y)][self.term.last_column()]
+                .flags
+                .contains(Flags::WRAPLINE)
+    }
+    /// Expand the rendered extent, never the cursor itself. A soft wrap is a
+    /// display boundary and can move while a selection is held through resize.
+    pub(crate) fn selection_extent(&self, mut view: CopyView) -> CopyView {
+        if view.line_mode
+            && let Some(anchor) = view.anchor
+        {
+            let end = view.location(self.offset());
+            let (mut a, mut b) = (anchor.min(end), anchor.max(end));
+            while self.wrapped(a - 1) {
+                a -= 1;
+            }
+            while self.wrapped(b) {
+                b += 1;
+            }
+            if view.reverse {
+                std::mem::swap(&mut a, &mut b);
+            }
+            view.anchor = Some(a);
+            view.offscreen += b - end;
+            view.columns = None;
+        }
+        view
+    }
+    pub(crate) fn word_selection(&self, view: &mut CopyView) {
+        fn kind(c: char) -> u8 {
+            if c.is_whitespace() {
+                0
+            } else if c.is_alphanumeric() || c == '_' {
+                1
+            } else {
+                2
+            }
+        }
+        let at = view.location(self.offset());
+        let class = |x: u16, y: i32| {
+            if self.snapshot.is_some() {
+                let mut c = self.cell(x, y as u16, false);
+                if c.text.is_empty() && x > 0 {
+                    let prev = self.cell(x - 1, y as u16, false);
+                    if cell_width(&prev.text) == 2 {
+                        c = prev;
+                    }
+                }
+                return kind(c.text.chars().next().unwrap_or(' '));
+            }
+            let row = &self.term.grid()[Line(y)];
+            let col = Column(x as usize);
+            if row[col].flags.contains(Flags::WIDE_CHAR_SPACER) && x > 0 {
+                kind(row[col - 1].c)
+            } else {
+                kind(row[col].c)
+            }
+        };
+        let limit = |y| {
+            if self.snapshot.is_some() {
+                self.size.cols - 1
+            } else {
+                self.copy_end(y, self.size.cols - 1) as u16
+            }
+        };
+        let target = class(view.column, at);
+        let (mut a, mut b) = (at, at);
+        let (mut left, mut right) = (view.column, view.column);
+        loop {
+            let (y, x) = if left > 0 {
+                (a, left - 1)
+            } else if self.wrapped(a - 1) {
+                (a - 1, limit(a - 1))
+            } else {
+                break;
+            };
+            if class(x, y) != target {
+                break;
+            }
+            (a, left) = (y, x);
+        }
+        loop {
+            let (y, x) = if right < limit(b) {
+                (b, right + 1)
+            } else if self.wrapped(b) {
+                (b + 1, 0)
+            } else {
+                break;
+            };
+            if class(x, y) != target {
+                break;
+            }
+            (b, right) = (y, x);
+        }
+        view.anchor = Some(a);
+        view.column = right;
+        view.offscreen += b - at;
+        view.columns = Some((left, right));
+    }
+    pub(crate) fn selected_text(&self, view: CopyView) -> String {
+        let extent = self.selection_extent(view);
+        let end = extent.location(self.offset());
+        let start = extent.anchor.unwrap_or(end);
+        self.extract(
+            start,
+            end,
+            extent.columns,
+            view.anchor.is_some() && !view.line_mode,
+        )
+    }
     pub(crate) fn copy_text(&self, a: i32, b: i32, columns: Option<(u16, u16)>) -> String {
+        self.extract(a, b, columns, false)
+    }
+    fn extract(&self, a: i32, b: i32, columns: Option<(u16, u16)>, explicit_end: bool) -> String {
         let min = -(self.term.history_size() as i32);
         let max = i32::from(self.size.rows - 1);
         let start = a.min(b).clamp(min, max);
@@ -1614,7 +1730,11 @@ impl Screen {
                         }
                         x += width;
                     }
-                    result.trim_end_matches(' ').to_owned()
+                    if explicit_end && y == end {
+                        result
+                    } else {
+                        result.trim_end_matches(' ').to_owned()
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -1636,7 +1756,14 @@ impl Screen {
             } else {
                 last.0 + 1
             };
-            for cell in &row[..][x..limit.min(row.line_length().0).max(x)] {
+            // An explicit character selection includes the cells under
+            // the highlight, even beyond the last nonblank glyph.
+            let width = if explicit_end && y == end {
+                last.0 + 1
+            } else {
+                row.line_length().0
+            };
+            for cell in &row[..][x..limit.min(width).max(x)] {
                 if cell
                     .flags
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
@@ -1658,7 +1785,7 @@ impl Screen {
         }
         // A run of spaces at a soft wrap can still be internal text.
         // Only trim it if the rest of the logical line is also blank.
-        if text.ends_with(' ') {
+        if !explicit_end && text.ends_with(' ') {
             for y in end..=max {
                 let row = &self.term.grid()[Line(y)];
                 let start = if y == end { usize::from(right) + 1 } else { 0 };

@@ -214,13 +214,7 @@ fn check_shape(v: &Value, depth: usize, strict: bool) -> Result<()> {
             }
             Ok(())
         }
-        Some(name)
-            if !strict
-                && !matches!(name, "block" | "row" | "column" | "stack")
-                && v.get("children").is_none() =>
-        {
-            Ok(())
-        }
+        Some(name) if !strict && !matches!(name, "block" | "row" | "column" | "stack") => Ok(()),
         _ => Err(invalid("unexpected node shape")),
     }
 }
@@ -271,6 +265,38 @@ impl Layout {
             }
         }
     }
+    /// Preserve references inside extensions without projecting their layout
+    /// or treating any of their nested IDs as editable.
+    pub fn opaque_terminals(&self, doc: &Value) -> HashSet<String> {
+        fn scan(raw: &Value, found: &mut HashSet<String>) {
+            match raw {
+                Value::Object(map) => {
+                    if let Some(address) = map.get("terminal").and_then(Value::as_str) {
+                        found.insert(address.to_owned());
+                    }
+                    for v in map.values() {
+                        scan(v, found);
+                    }
+                }
+                Value::Array(items) => {
+                    for v in items {
+                        scan(v, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = HashSet::new();
+        for (_, raw) in opaque_nodes(doc, self).values() {
+            scan(raw, &mut found);
+        }
+        found
+    }
+    fn references(&self, doc: &Value, address: &str) -> bool {
+        let mut placed = false;
+        self.visit(|n| placed |= n.terminal() == Some(address));
+        placed || self.opaque_terminals(doc).contains(address)
+    }
     fn path(&self, target: Target<'_>) -> Result<String> {
         for (i, s) in self.spaces.iter().enumerate() {
             if target == Target::Space(&s.id) {
@@ -306,6 +332,7 @@ pub enum Axis {
 
 #[derive(Debug)]
 pub struct Created {
+    pub cwd: Option<String>,
     pub terminal: String,
     pub incarnation: Option<crate::Incarnation>,
     pub space: String,
@@ -351,6 +378,25 @@ impl Client {
     /// destination. Held editors still refresh before starting a terminal.
     pub async fn create_tab(&self, space: &str, name: &str, run: Run) -> Result<Created> {
         self.edit().await?.append_tab(space, name, run).await
+    }
+    /// Read the anchor process and layout concurrently. Recheck the process
+    /// after run and before every CAS, just like a held editor.
+    pub async fn split_from(
+        &self,
+        pane: &str,
+        tab: &str,
+        address: &str,
+        stamp: crate::Incarnation,
+        axis: Axis,
+        prepare: impl FnOnce(crate::Terminal) -> Run,
+    ) -> Result<Created> {
+        let (mut edit, current) = tokio::try_join!(self.edit(), self.get(address))?;
+        if current.address != address || current.incarnation() != Some(stamp) {
+            return Err(invalid("Terminal replaced, split cancelled"));
+        }
+        edit.verify_split(pane, tab, address)?;
+        edit.expect_terminal(address, Some(stamp));
+        edit.insert_split(pane, axis, prepare(current), true).await
     }
     pub async fn edit(&self) -> Result<Editor> {
         let base = self.doc_get(LAYOUT).await?;
@@ -442,7 +488,7 @@ impl Editor {
     pub async fn create_space_with_tab(self, name: &str, run: Run) -> Result<Created> {
         let space = fresh();
         let tab = fresh();
-        self.place(space.clone(), tab.clone(), run, |doc, _, block| {
+        self.place(space.clone(), tab.clone(), run, false, |doc, _, block| {
             array(&mut doc["spaces"])?.push(json!({
                 "id":space,"name":name,"folder":"","tabs":[{
                     "id":tab,"name":"shell",
@@ -460,10 +506,12 @@ impl Editor {
         self.base = self.client.doc_get(LAYOUT).await?;
         self.append_tab(space, name, run).await
     }
-    async fn append_tab(self, space: &str, name: &str, run: Run) -> Result<Created> {
+    /// Append using this snapshot for the preflight and a versioned CAS.
+    /// For an editor held across other work use create_tab to refresh first.
+    pub async fn append_tab(self, space: &str, name: &str, run: Run) -> Result<Created> {
         let tab = fresh();
         let tab_id = tab.clone();
-        self.place(space.into(), tab, run, |doc, layout, block| {
+        self.place(space.into(), tab, run, false, |doc, layout, block| {
             let s = target_mut(doc, layout, Target::Space(space))?;
             array(&mut s["tabs"])?.push(json!({"id":tab_id,"name":name,
                 "root":{"id":tab_id,"type":"row","children":[block]}}));
@@ -479,7 +527,16 @@ impl Editor {
             .split_anchor(tab, address)
     }
 
-    pub async fn split(mut self, pane: &str, axis: Axis, run: Run) -> Result<Created> {
+    pub async fn split(self, pane: &str, axis: Axis, run: Run) -> Result<Created> {
+        self.insert_split(pane, axis, run, false).await
+    }
+    async fn insert_split(
+        mut self,
+        pane: &str,
+        axis: Axis,
+        run: Run,
+        fresh_anchor: bool,
+    ) -> Result<Created> {
         let layout = Layout::project(&self.base.value)?;
         let (space, tab) = layout
             .spaces
@@ -496,13 +553,15 @@ impl Editor {
         let original_tab = tab.clone();
         // Refresh held editors before starting a process. A concurrent edit
         // *after* this check still has to pass the CAS retry below.
-        self.base = self.client.doc_get(LAYOUT).await?;
+        if !fresh_anchor {
+            self.base = self.client.doc_get(LAYOUT).await?;
+        }
         let id = format!("corral-split-{}", fresh());
         let kind = match axis {
             Axis::Row => "row",
             Axis::Column => "column",
         };
-        self.place(space, tab, run, |doc, layout, mut block| {
+        self.place(space, tab, run, fresh_anchor, |doc, layout, mut block| {
             let path = layout.path(Target::Pane(pane))?;
             selection(doc, layout, Target::Pane(pane))?.split_anchor(&original_tab, address)?;
             if let Some((parent, index)) = path.rsplit_once("/children/")
@@ -543,6 +602,7 @@ impl Editor {
         space: String,
         tab: String,
         mut run: Run,
+        fresh_anchor: bool,
         insert: impl Fn(&mut Value, &Layout, Value) -> Result<()>,
     ) -> Result<Created> {
         run.labels
@@ -561,7 +621,9 @@ impl Editor {
             json!({"id":pane,"type":"block","content":{"terminal":"pending"}}),
         )?;
         protect(protected, &trial, &Layout::project(&trial)?)?;
-        self.expected.check(&self.client).await?;
+        if !fresh_anchor {
+            self.expected.check(&self.client).await?;
+        }
         let started = self.client.run(&run).await?;
         let incarnation = started.incarnation();
         let terminal = started.address;
@@ -596,6 +658,7 @@ impl Editor {
             }
         };
         Ok(Created {
+            cwd: run.cwd,
             terminal,
             incarnation,
             space,
@@ -766,9 +829,7 @@ impl Editor {
     /// Schedule a live unplaced terminal for the same final sharing check
     /// as a terminal just removed from the layout.
     pub fn unplaced(self, address: &str) -> Result<Removal> {
-        let mut placed = false;
-        Layout::project(&self.base.value)?.visit(|n| placed |= n.terminal() == Some(address));
-        if placed {
+        if Layout::project(&self.base.value)?.references(&self.base.value, address) {
             return Err(invalid("terminal now placed"));
         }
         Ok(Removal {
@@ -1217,16 +1278,13 @@ async fn kill_unplaced(
             let c = client.clone();
             tasks.spawn(async move {
                 let address = record.address;
-                let mut shared = false;
-                Layout::project(&c.doc_get(LAYOUT).await?.value)?
-                    .visit(|n| shared |= n.terminal() == Some(&address));
-                if !shared {
-                    // There is no conditional kill RPC. Check again *after*
-                    // reading the sharing document, including delayed batches.
-                    let current = c.get(&address).await?;
-                    if current.address != address || current.incarnation() != stamp {
-                        return Err(invalid("Terminal replaced, shutdown skipped"));
-                    }
+                // Queue the document read last, alongside the final identity
+                // check. Neither result waits for another RPC before kill.
+                let (current, doc) = tokio::try_join!(biased; c.get(&address), c.doc_get(LAYOUT))?;
+                if current.address != address || current.incarnation() != stamp {
+                    return Err(invalid("Terminal replaced, shutdown skipped"));
+                }
+                if !Layout::project(&doc.value)?.references(&doc.value, &address) {
                     c.kill(&address)
                         .await
                         .map_err(|source| Error::CloseFailed {

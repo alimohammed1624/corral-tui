@@ -91,10 +91,12 @@ to the program. **Ctrl-b ?** shows the commands available in the current pane.
 | `R` · `d` | Reconnect · detach |
 
 **Rename** starts with the old name selected. Type to replace it or use
-the usual line-editing keys. Esc or Ctrl-C cancels.
+the usual line-editing keys. Enter without edits leaves the name unchanged.
+Clear the name and press Enter to restore the default. Esc or Ctrl-C cancels.
 
 **Copy mode** uses arrows or `hjkl`, Home/End, `b`/`w` for words and `g`/`G`
-for top/bottom. Space or `v` marks characters and `V` marks lines. Press
+for top/bottom. Space or `v` marks characters. `V` and triple-click select
+the whole line, including any wrapped rows. Press
 `y` or Enter to copy the selection or current line via OSC 52. Esc or `q` exits.
 
 **Mouse** clicks focus panes. Drag a divider to resize. Drag text to copy on
@@ -132,7 +134,11 @@ work = "devbox"
 
 ## Things to know
 
+- New tabs and splits inherit the current directory when available.
 - Rex keeps another client's terminal size until you focus the pane or type.
+  Closing a tab or session targets the panes you confirmed.
+- Corral keeps unfamiliar herdr-core layout items intact. Their terminals
+  can appear under **Unplaced**, where you can use them but cannot close them.
 - Kitty can show inline images. herdr-core cannot restore images on reconnect.
 - Enlarging a herdr-core pane after attaching can shift the screen if its
   history ends in blank lines. Press **Ctrl-b R** to refresh it.

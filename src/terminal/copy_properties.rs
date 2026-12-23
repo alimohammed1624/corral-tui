@@ -218,14 +218,18 @@ impl Case {
         } else {
             b
         };
-        let (lo, hi) = if self.line {
-            (
-                a.min(b) / self.width * self.width,
-                (a.max(b) / self.width + 1) * self.width - 1,
-            )
-        } else {
-            (a.min(b), a.max(b))
-        };
+        let (mut lo, mut hi) = (a.min(b), a.max(b));
+        if self.line {
+            let (mut first, mut last) = (lo / self.width, hi / self.width);
+            while first > 0 && rows[first - 1].end.is_none() {
+                first -= 1;
+            }
+            while rows[last].end.is_none() {
+                last += 1;
+            }
+            lo = first * self.width;
+            hi = (last + 1) * self.width - 1;
+        }
         let ids = selected(&rows, self.width, lo, hi);
         let mut expected = contents(&tape, &ids);
         let mut screen = Screen::new(Size::new(self.width as u16, n as u16));
@@ -247,8 +251,10 @@ impl Case {
         view.row = (b / self.width) as u16;
         view.column = (b % self.width) as u16;
         view.extend(0);
-        let mut lo = (a.min(b) / self.width) as i32;
-        let mut hi = (a.max(b) / self.width) as i32;
+        view = screen.selection_extent(view);
+        let final_source_row = hi / self.width;
+        let mut lo = (lo / self.width) as i32;
+        let mut hi = (hi / self.width) as i32;
         // If a clear or a downward scroll erases an unselected
         // continuation, the retained prefix now ends at a hard break.
         // A space which was internal can become a trailing blank.
@@ -286,7 +292,7 @@ impl Case {
                     Op::Clear => {
                         alive = hi < 0;
                         if alive && hi == -1 {
-                            expected = truncate_at(a.max(b) / self.width);
+                            expected = truncate_at(final_source_row);
                         }
                         valid = send("\x1b[2J".into());
                     }

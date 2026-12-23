@@ -10,6 +10,10 @@ pub(super) struct Editor {
     at: usize,
     pub selected: bool,
     pub touched: bool,
+    original: Option<String>,
+    limit: Option<usize>,
+    clipped: bool,
+    edited: bool,
 }
 impl std::ops::Deref for Editor {
     type Target = str;
@@ -18,12 +22,54 @@ impl std::ops::Deref for Editor {
     }
 }
 impl Editor {
-    pub fn select(name: &str) -> Self {
-        let mut field = Self::default();
-        field.insert(name);
-        field.selected = true;
-        field.touched = false;
-        field
+    fn sanitize(text: &str) -> String {
+        text.replace("\r\n", "\n")
+            .chars()
+            .filter_map(|c| {
+                if matches!(c, '\r' | '\n') {
+                    Some(' ')
+                } else {
+                    (crate::printable(c) && c != '\u{10eeee}').then_some(c)
+                }
+            })
+            .collect()
+    }
+    pub fn pending(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+    pub fn select(name: &str, limit: Option<usize>) -> Self {
+        let text = Self::sanitize(name);
+        Self {
+            at: text.len(),
+            original: Some(name.into()),
+            text,
+            limit,
+            selected: true,
+            ..Self::default()
+        }
+    }
+    pub fn external_change(&self, current: Option<&str>) -> bool {
+        self.original
+            .as_deref()
+            .zip(current)
+            .is_some_and(|(old, new)| old != new)
+    }
+    pub fn changed(&self) -> bool {
+        self.edited
+            && self
+                .original
+                .as_deref()
+                .is_none_or(|old| Self::sanitize(old).trim() != self.trim())
+    }
+    pub fn reached_limit(&self) -> Option<usize> {
+        self.limit
+            .filter(|&n| self.clipped || self.trim().chars().count() >= n)
+    }
+    pub fn over_limit(&self) -> bool {
+        self.limit.is_some_and(|n| self.trim().chars().count() > n)
     }
     fn left(&self) -> usize {
         self.text[..self.at]
@@ -69,7 +115,7 @@ impl Editor {
             .map_or(self.len(), |(i, _)| i);
     }
     pub fn insert(&mut self, text: &str) {
-        let safe = clean(text);
+        let safe = Self::sanitize(text);
         if safe.is_empty() {
             return;
         }
@@ -79,16 +125,32 @@ impl Editor {
         }
         self.selected = false;
         self.touched = true;
-        let remaining = EDIT_LIMIT.saturating_sub(self.chars().count());
-        let mut n = 0;
-        let mut len = 0;
-        for cluster in safe.graphemes(true) {
-            n += cluster.chars().count();
-            if n > remaining {
-                break;
-            }
-            len += cluster.len();
-        }
+        // Trim only for counting. An internal space costs one scalar,
+        // a leading/trailing space costs none. Choose a whole cluster prefix.
+        let room = 65536usize.saturating_sub(self.len());
+        let fits = |n: usize| {
+            n <= room
+                && self.limit.is_none_or(|limit| {
+                    let (left, right) = self.text.split_at(self.at);
+                    format!("{left}{}{right}", &safe[..n])
+                        .trim()
+                        .chars()
+                        .count()
+                        <= limit
+                })
+        };
+        let len = if fits(safe.len()) {
+            safe.len()
+        } else {
+            let ends: Vec<_> = safe
+                .grapheme_indices(true)
+                .map(|(start, g)| start + g.len())
+                .collect();
+            let count = ends.partition_point(|&n| fits(n));
+            ends[..count].last().copied().unwrap_or(0)
+        };
+        self.clipped = len < safe.len();
+        self.edited |= len > 0;
         self.text.insert_str(self.at, &safe[..len]);
         self.at += len;
         self.align();
@@ -175,6 +237,8 @@ impl Editor {
             K::Delete => (self.at, self.right()),
             _ => return None,
         };
+        self.clipped = false;
+        self.edited |= from != to;
         self.text.replace_range(from..to, "");
         self.at = from;
         self.align();

@@ -164,9 +164,8 @@ impl Client {
         )
         .await
     }
-    /// Check all layers, including blocks not rendered by this client. Rex
-    /// has no revision-conditional close, so do no other RPC between the
-    /// fresh view and the mutation.
+    /// Check all layers, then close only confirmed IDs. Rex removes a window
+    /// with its last block but leaves the session, even if it's empty.
     pub async fn close_checked(
         &self,
         sid: &str,
@@ -196,11 +195,59 @@ impl Client {
         if !found || actual != *expected {
             return Err(Error::SelectionChanged);
         }
-        match target {
-            CloseTarget::Session => self.destroy(sid).await,
-            CloseTarget::Window(id) => self.close_window(sid, id).await,
-            CloseTarget::Block(id) => self.close_block(sid, id).await,
+        if let CloseTarget::Block(id) = target {
+            return self.close_block(sid, id).await;
         }
+        if let CloseTarget::Window(id) = target
+            && expected.is_empty()
+        {
+            return self.close_window(sid, id).await;
+        }
+        // Drain every started close even on partial failure. Never retry a
+        // failed batch by destroying the containing window or session.
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let mut pending = FuturesUnordered::new();
+        let mut ids = expected.iter();
+        let mut outcome = Ok(());
+        loop {
+            while pending.len() < 16 {
+                let Some(id) = ids.next() else { break };
+                pending.push(self.close_block(sid, id));
+            }
+            let Some(result) = pending.next().await else {
+                break;
+            };
+            outcome = outcome.and(result);
+        }
+        outcome?;
+        if let CloseTarget::Window(id) = target {
+            return if self
+                .view(sid)
+                .await?
+                .windows
+                .iter()
+                .any(|w| w.window_id == id)
+            {
+                Err(Error::BlocksKept)
+            } else {
+                Ok(())
+            };
+        }
+        // session.view omits detached blocks. Check both immediately before
+        // the last, necessarily unconditional, empty-session destroy.
+        #[derive(Deserialize)]
+        struct Blocks {
+            #[serde(default, deserialize_with = "nullable")]
+            blocks: Vec<serde::de::IgnoredAny>,
+        }
+        let (view, all) = tokio::try_join!(biased;
+            self.view(sid),
+            self.typed::<Blocks>("session.list_blocks", json!({"session_id":sid}))
+        )?;
+        if !view.windows.is_empty() || !all.blocks.is_empty() {
+            return Err(Error::BlocksKept);
+        }
+        self.destroy(sid).await
     }
 
     pub async fn destroy(&self, sid: &str) -> Result<()> {
@@ -327,13 +374,26 @@ impl Client {
     }
     /// Requires an actual session attachment. Request queues behind existing owners.
     pub async fn own_block(&self, sid: &str, bid: &str, mode: Ownership) -> Result<Option<String>> {
+        Ok(self.own_block_at(sid, bid, mode).await?.0)
+    }
+    /// Return the control event sequence covered by the reply as well as
+    /// the current owner, so subscribers can discard superseded changes.
+    pub async fn own_block_at(
+        &self,
+        sid: &str,
+        bid: &str,
+        mode: Ownership,
+    ) -> Result<(Option<String>, u64)> {
         let r = self
             .call(
                 "session.own_block",
                 json!({"session_id":sid,"block_ids":[bid],"mode":mode}),
             )
             .await?;
-        Ok(r.payload["blocks"][0]["owner"].as_str().map(str::to_owned))
+        Ok((
+            r.payload["blocks"][0]["owner"].as_str().map(str::to_owned),
+            r.seq,
+        ))
     }
     pub async fn disown_block(&self, sid: &str, bid: &str) -> Result<()> {
         self.op(

@@ -675,15 +675,15 @@ impl App {
                 }
             }
             if focused {
-                if let Overlay::Copy(CopyView {
-                    row,
-                    anchor,
-                    offscreen,
-                    columns,
-                    column,
-                    ..
-                }) = self.overlay
-                {
+                if let Overlay::Copy(view) = self.overlay {
+                    let CopyView {
+                        row,
+                        anchor,
+                        offscreen,
+                        columns,
+                        column,
+                        ..
+                    } = s.selection_extent(view);
                     let end = i32::from(row) + offscreen - i32::from(oy);
                     let start = anchor.map_or(end, |a| a + s.offset() as i32 - i32::from(oy));
                     let (first, last) = (start.min(end), start.max(end));
@@ -911,7 +911,10 @@ impl App {
                         "Copy · arrows, Home/End, b/w words, g/G top/bottom",
                         Cap::empty(),
                     ),
-                    ("Space mark · V lines · y copy · q leave", Cap::empty()),
+                    (
+                        "Space mark · V logical lines · y copy · q leave",
+                        Cap::empty(),
+                    ),
                     ("Drag to copy · Shift-drag in mouse apps", Cap::empty()),
                     ("Double-click a word · Triple-click a line", Cap::empty()),
                     (
@@ -943,7 +946,8 @@ impl App {
             Overlay::Switch(query, index) => {
                 let mut lines = vec![(query.display(available), accent())];
                 let items = self.matches(query);
-                if items.is_empty() {
+                let no_matches = items.is_empty();
+                if no_matches {
                     lines.push(("No matches".into(), muted()))
                 }
                 let column = items
@@ -955,6 +959,19 @@ impl App {
                 let room = available.saturating_sub(column);
                 for (n, item) in items.into_iter().enumerate() {
                     let mut name = item.name;
+                    if name.width() > available
+                        && (n != *index || self.popup_offset == 0)
+                        && let Some((tab, pane)) = item.numbers
+                    {
+                        let numbers = format!("tab {tab} · pane {pane}");
+                        let compact = if numbers.width() <= available {
+                            numbers.clone()
+                        } else {
+                            format!("t{tab} p{pane}")
+                        };
+                        name =
+                            format!("{compact} · {}", name.replace(&format!(" / {numbers}"), ""));
+                    }
                     let path = directory(&item.cwd, room);
                     if !path.is_empty() {
                         name.push_str(&" ".repeat(column - name.width()));
@@ -967,7 +984,7 @@ impl App {
                     }
                     lines.push((
                         name,
-                        if n == *index {
+                        if n == *index && !self.switch_lost {
                             accent().reversed()
                         } else {
                             Style::default()
@@ -975,14 +992,18 @@ impl App {
                     ))
                 }
                 (
-                    "Switch · ↑↓ select · Shift-←→ pan · Enter to focus".into(),
+                    if self.switch_lost && !no_matches {
+                        "Switch · target gone · ↑↓ to choose".into()
+                    } else {
+                        "Switch · ↑↓ select · Shift-←→ pan · Enter to focus".into()
+                    },
                     lines,
                     index + 1,
                 )
             }
             Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name) => (
-                if name.chars().count() >= EDIT_LIMIT {
-                    format!("Rename · {EDIT_LIMIT} character limit")
+                if let Some(limit) = name.reached_limit() {
+                    format!("Rename · {limit} character limit")
                 } else {
                     match &self.overlay {
                         Overlay::Rename(target, _) => {
@@ -1015,7 +1036,14 @@ impl App {
                         },
                     ),
                     (
-                        if name.selected {
+                        if let Overlay::Rename(target, _) = &self.overlay
+                            && name.external_change(target_name(
+                                target,
+                                &self.servers[self.active].sessions,
+                            ))
+                        {
+                            "Name changed elsewhere · Esc keeps their change"
+                        } else if name.selected {
                             "Type to replace · ← → edit · Esc cancel"
                         } else {
                             "Enter save · Esc cancel"
@@ -1023,6 +1051,7 @@ impl App {
                         .into(),
                         muted(),
                     ),
+                    ("Empty name restores the default".into(), muted()),
                 ],
                 0,
             ),
@@ -1117,7 +1146,7 @@ impl App {
             Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name)
                 if title.width() > available =>
             {
-                title = if name.chars().count() >= EDIT_LIMIT {
+                title = if name.reached_limit().is_some() {
                     "Limit".into()
                 } else {
                     title

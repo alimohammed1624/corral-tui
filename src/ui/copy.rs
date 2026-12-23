@@ -70,13 +70,12 @@ impl App {
     fn copy_selection(&mut self, view: CopyView, mouse: bool) {
         self.overlay = Overlay::None;
         let Some(s) = self.focused_mut() else { return };
-        let end = view.location(s.offset());
-        let text = s.copy_text(view.anchor.unwrap_or(end), end, view.columns);
+        let text = s.selected_text(view);
         if !mouse {
             s.bottom();
         }
-        if text.trim().is_empty() {
-            self.notice("Selection is blank · clipboard unchanged");
+        if text.is_empty() {
+            self.notice("Selection is empty · clipboard unchanged");
         } else {
             self.clipboard = Some(STANDARD.encode(text));
             self.notice("Copied via OSC 52");
@@ -185,17 +184,7 @@ impl App {
         self.clicks = Some((id.clone(), pos, Instant::now(), clicks));
         selection.column = base(s, selection.column, selection.row);
         if clicks == 2 {
-            let class = kind(s, selection.column, selection.row);
-            while selection.column > 0 && kind(s, selection.column - 1, selection.row) == class {
-                selection.column -= 1;
-            }
-            selection.mark(s.offset(), false);
-            while selection.column + 1 < s.size.cols
-                && kind(s, selection.column + 1, selection.row) == class
-            {
-                selection.column += 1;
-            }
-            selection.extend(s.offset());
+            s.word_selection(&mut selection);
         } else {
             selection.mark(s.offset(), clicks == 3);
         }

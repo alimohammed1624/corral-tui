@@ -323,19 +323,36 @@ impl Demo {
             }
             Rename(target, title) => match target {
                 Target::Session(id) => {
-                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                        s.title = title
+                    if let Some((n, s)) = self
+                        .sessions
+                        .iter_mut()
+                        .enumerate()
+                        .find(|(_, s)| s.id == id)
+                    {
+                        s.title = if title.is_empty() {
+                            format!("local {}", n + 1)
+                        } else {
+                            title
+                        }
                     }
                 }
                 Target::Tab(id) => {
                     if let Some(t) = self.tabs().find(|t| t.id == id) {
-                        t.title = title
+                        t.title = if title.is_empty() {
+                            "shell".into()
+                        } else {
+                            title
+                        }
                     }
                 }
                 Target::Pane(id) => {
                     for t in self.tabs() {
                         if let Some(Layout::Leaf(p)) = find(&mut t.root, &id) {
-                            p.title = title;
+                            p.title = if title.is_empty() {
+                                "bash".into()
+                            } else {
+                                title
+                            };
                             break;
                         }
                     }

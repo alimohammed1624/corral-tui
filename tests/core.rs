@@ -1404,7 +1404,7 @@ fn reflow_preserves_partial_logical_line() {
     );
     prefix(&mut app);
     key(&mut app, '[');
-    for c in ['g', 'j', 'V'] {
+    for c in ['g', 'j', ' ', '$'] {
         key(&mut app, c);
     }
     for width in [12, 4, 20] {
@@ -1869,6 +1869,8 @@ fn only_confirmed_open_pastes_are_repaired_for_the_exact_incarnation() {
             tty_bytes(&mut app, b"\x02?");
             assert!(render(&mut app).contains("Close unfinished paste"));
             tty_bytes(&mut app, b"q\x02]z");
+        } else if stamp != 1 {
+            assert!(frame.contains("discarded"));
         } else if !closed {
             assert!(frame.contains("incomplete"));
         }
@@ -1883,7 +1885,9 @@ fn only_confirmed_open_pastes_are_repaired_for_the_exact_incarnation() {
                 }
             })
             .collect();
-        if !closed && stamp == 1 {
+        if stamp != 1 {
+            assert!(bytes.is_empty());
+        } else if !closed && stamp == 1 {
             assert_eq!(bytes, vec![b"\x1b[201~".as_slice(), b"z"]);
         } else {
             assert_eq!(bytes, vec![b"z"]);
@@ -1926,6 +1930,49 @@ fn per_divider_permissions_override_the_focused_pane() {
                 .any(|(_, r)| matches!(r,Request::Divider(id,_) if id.local=="3")),
             allowed
         );
+        assert_eq!(
+            render(&mut app).contains("Cannot resize · fixed divider"),
+            !allowed
+        );
+    }
+}
+
+#[test]
+fn protected_pane_explains_refused_commands() {
+    for (key, action) in [
+        (b'x', "close"),
+        (b'&', "close"),
+        (b'X', "close"),
+        (b'r', "rename"),
+        (b',', "rename"),
+        (b'$', "rename"),
+        (b'%', "split"),
+        (b'"', "split"),
+        (b'c', "create tab"),
+    ] {
+        let mut app = tree_app(1);
+        let id = app.focused_id().unwrap().clone();
+        app.event(
+            0,
+            Event::Limits(
+                [(
+                    id,
+                    Capabilities::INPUT | Capabilities::RESIZE | Capabilities::FOCUS,
+                )]
+                .into(),
+            ),
+        );
+        app.outbox.clear();
+        tty_bytes(&mut app, &[2, key]);
+        let view = render(&mut app);
+        assert!(
+            view.contains(&format!("Cannot {action} · unsupported desktop content")),
+            "{view}"
+        );
+        assert!(!app.outbox.iter().any(|(_, r)| matches!(
+            r,
+            Request::Create(..) | Request::Close { .. } | Request::Rename(..)
+        )));
     }
 }
 
@@ -1997,10 +2044,10 @@ fn autocomplete_and_rename_treat_pasted_and_typed_unicode_equally() {
     tty_bytes(&mut app, b"ABC");
     assert!(render(&mut app).contains("ABC"));
     app.input(Input::Paste("東".repeat(137)));
-    assert!(render(&mut app).contains("character limit"));
+    assert!(!render(&mut app).contains("character limit"));
     tty_bytes(&mut app, b"\r");
     assert!(
-        matches!(app.outbox.last(),Some((_,Request::Rename(_,s))) if s.chars().count()==200 && s.contains("ABC"))
+        matches!(app.outbox.last(),Some((_,Request::Rename(_,s))) if s.chars().count()==210 && s.contains("ABC"))
     );
 }
 #[test]
@@ -2742,10 +2789,10 @@ fn partial_copy_ignores_blank_ranges_and_shift_drag_overrides_mouse_reporting() 
         STANDARD.decode(app.clipboard.take().unwrap()).unwrap(),
         "界e\u{301}z".as_bytes()
     );
-    tty_bytes(&mut app, b"\x02igj ");
+    tty_bytes(&mut app, b"\x02igj");
     render(&mut app);
     key(&mut app, 'y');
-    assert!(render(&mut app).contains("Selection is blank"));
+    assert!(render(&mut app).contains("Selection is empty"));
     assert!(app.clipboard.is_none());
     app.outbox.clear();
     tty_bytes(&mut app, b"\x1b[<4;26;3M\x1b[<36;28;3M\x1b[<4;28;3m");
@@ -2810,4 +2857,184 @@ fn switch_opens_on_current_pane_and_searches_full_paths_behind_aligned_suffixes(
     render(&mut app);
     tty_bytes(&mut app, b"/home/al/vault/hidden\r");
     assert_eq!(app.focused_id(), Some(&Id::new("desk", 2)));
+}
+
+#[test]
+fn unmatched_or_disappeared_switch_target_cannot_dismiss_the_switcher() {
+    for empty in [false, true] {
+        let mut app = tree_app(3);
+        tty_bytes(&mut app, b"\x02w");
+        if empty {
+            tty_bytes(&mut app, b"shell2")
+        } else {
+            tty_bytes(&mut app, b"\x0e")
+        }
+        render(&mut app);
+        let mut tree = sessions(3);
+        tree[0].tabs.remove(1);
+        app.event(0, Event::Tree(tree));
+        let frame = render(&mut app);
+        assert!(frame.contains(if empty { "No matches" } else { "target gone" }));
+        tty_bytes(&mut app, b"\r\x1b[200~LEAK\x1b[201~\r");
+        assert!(render(&mut app).contains("Switch"));
+        assert!(input_bytes(&app, 1).is_empty());
+        assert_eq!(app.focused_id(), Some(&Id::new("demo", 1)));
+    }
+}
+#[test]
+fn automatic_focus_discards_tail_and_paste_until_intent_or_pause() {
+    for resume in ["return", "navigation", "click", "pause"] {
+        let mut app = tree_app(3);
+        tty_bytes(&mut app, b"first");
+        let mut tree = sessions(3);
+        tree[0].tabs.remove(0);
+        app.event(0, Event::Tree(tree));
+        render(&mut app);
+        tty_bytes(&mut app, b"suffix\x1b[200~PASTE\x1b[201~");
+        assert!(render(&mut app).contains("discarded paste"));
+        assert_eq!(input_bytes(&app, 1), b"first");
+        assert!(input_bytes(&app, 2).is_empty());
+        match resume {
+            "return" => tty_bytes(&mut app, b"\r"),
+            "navigation" => tty_bytes(&mut app, b"\x021"),
+            "click" => tty_bytes(&mut app, b"\x1b[<0;27;1M\x1b[<0;27;1m"),
+            _ => std::thread::sleep(std::time::Duration::from_millis(510)),
+        }
+        tty_bytes(&mut app, b"next");
+        assert_eq!(input_bytes(&app, 2), b"next", "{resume}");
+    }
+}
+
+#[test]
+fn removal_prefers_recent_visit_inside_parent_then_neighbour() {
+    for kind in ["tab", "pane", "session", "neighbour"] {
+        let mut tree = sessions(4);
+        match kind {
+            "pane" => {
+                tree[0].tabs.truncate(1);
+                tree[0].tabs[0].root = Layout::Split {
+                    id: Id::new("demo", "split"),
+                    axis: Axis::Rows,
+                    ratio: 500,
+                    first: Box::new(split()),
+                    second: Box::new(pane(4)),
+                };
+            }
+            "session" => {
+                tree = tree
+                    .remove(0)
+                    .tabs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, tab)| Session {
+                        id: Id::new("demo", format!("s{n}")),
+                        title: format!("work{n}"),
+                        tabs: vec![tab],
+                    })
+                    .collect()
+            }
+            _ => {}
+        }
+        let mut app = hosts(&["demo"]);
+        publish(
+            &mut app,
+            0,
+            tree.clone(),
+            "demo",
+            if kind == "neighbour" { 4 } else { 2 },
+        );
+        render(&mut app);
+        if kind != "neighbour" {
+            tty_bytes(&mut app, b"\x02w");
+            render(&mut app);
+            tty_bytes(
+                &mut app,
+                match kind {
+                    "session" => b"work3\r",
+                    "pane" => b"pane 3\r",
+                    _ => b"tab 4\r",
+                },
+            );
+            render(&mut app);
+        }
+        assert_eq!(app.focused_id(), Some(&Id::new("demo", 4)));
+        match kind {
+            "session" => {
+                tree.pop();
+            }
+            "pane" => tree[0].tabs[0].root = split(),
+            _ => {
+                tree[0].tabs.pop();
+            }
+        }
+        app.event(0, Event::Tree(tree));
+        assert_eq!(
+            app.focused_id(),
+            Some(&Id::new("demo", if kind == "neighbour" { 3 } else { 2 })),
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn rename_is_noop_when_untouched_and_handles_external_changes_and_empty_defaults() {
+    for keys in [b"".as_slice(), b"\x1b[D", b"new", b"\x7f"] {
+        let mut app = tree_app(1);
+        let mut tree = sessions(1);
+        tree[0].tabs[0].title = "x".repeat(215);
+        app.event(0, Event::Tree(tree.clone()));
+        tty_bytes(&mut app, b"\x02,");
+        render(&mut app);
+        tty_bytes(&mut app, keys);
+        tree[0].tabs[0].title = "somebody else".into();
+        app.event(0, Event::Tree(tree));
+        assert!(render(&mut app).contains("changed elsewhere"));
+        tty_bytes(&mut app, b"\r");
+        let renamed = app.outbox.iter().find_map(|(_, r)| {
+            if let Request::Rename(_, s) = r {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            renamed,
+            match keys {
+                b"new" => Some("new"),
+                b"\x7f" => Some(""),
+                _ => None,
+            }
+        );
+    }
+}
+#[test]
+fn unreadable_layout_rejects_edits_and_narrow_switch_keeps_identifiers() {
+    let mut app = tree_app(1);
+    let mut tree = sessions(1);
+    tree[0].tabs[0].root = split();
+    app.event(0, Event::Tree(tree));
+    app.event(0, Event::TreeProblem(Some("Unreadable layout".into())));
+    for key in b"x&Xr,$" {
+        tty_bytes(&mut app, &[2, *key]);
+        let frame = render(&mut app);
+        assert!(
+            frame.contains("Unreadable layout")
+                && !frame.contains("Rename")
+                && !frame.contains("Close pane?")
+        );
+    }
+    tty_bytes(&mut app, b"\x02w");
+    let mut t = Terminal::new(TestBackend::new(20, 6)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let frame = t
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    assert!(
+        frame.contains("tab 1 · pane 1") && frame.contains("tab 1 · pane 2"),
+        "{frame}"
+    );
 }

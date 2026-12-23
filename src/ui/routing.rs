@@ -248,6 +248,7 @@ impl App {
             self.notice("Too many pending creations");
             return None;
         }
+        self.focus_guard = None;
         self.route.serial += 1;
         let token = self.route.serial;
         self.route.creations.insert(token, self.active);
@@ -273,7 +274,13 @@ impl App {
                 }
             }
             K::Char(',' | '$' | 'r') => {
-                self.overlay = Overlay::PendingRename(key, destination, Editor::default())
+                let limits = self.servers[self.active].rename_limits;
+                let limit = match key {
+                    K::Char(',') => limits.tab,
+                    K::Char('$') => limits.session,
+                    _ => limits.pane,
+                };
+                self.overlay = Overlay::PendingRename(key, destination, Editor::pending(limit))
             }
             K::Char('x' | 'X' | '&' | '[') | K::PageUp => {
                 self.overlay = Overlay::Waiting(key, destination)
@@ -301,9 +308,6 @@ impl App {
                     self.created(i, token, Ok(next));
                     return;
                 }
-                if !matches!(key, K::Char('c' | 'C')) {
-                    self.zoomed.remove(&tab.id);
-                }
                 let (cap, creation) = match key {
                     K::Char('C') => (Cap::CREATE_SESSION, Creation::Session),
                     K::Char('c') => (
@@ -313,10 +317,15 @@ impl App {
                     K::Char('%' | '|') => (Cap::SPLIT, Creation::Split(id.clone(), Axis::Columns)),
                     _ => (Cap::SPLIT, Creation::Split(id.clone(), Axis::Rows)),
                 };
-                if server.allows(id, cap) {
+                if server.allows(id, cap)
+                    && (cap != Cap::CREATE_TAB || server.allows(&session.id, cap))
+                {
+                    if cap == Cap::SPLIT {
+                        self.zoomed.remove(&tab.id);
+                    }
                     self.outbox.push((i, Request::Create(token, creation)));
                 } else {
-                    self.created(i, token, Err("Unavailable on this pane".to_owned()));
+                    self.created(i, token, Err(server.restriction(cap).to_owned()));
                 }
             }
             Stroke::Rename(key, name) => {
@@ -325,10 +334,13 @@ impl App {
                     K::Char('$') => (Cap::RENAME_SESSION, Target::Session(session.id.clone())),
                     _ => (Cap::RENAME_PANE, Target::Pane(id.clone())),
                 };
-                if server.allows(id, cap) {
+                let target_id = match &target {
+                    Target::Session(id) | Target::Tab(id) | Target::Pane(id) => id,
+                };
+                if server.allows(id, cap) && server.allows(target_id, cap) {
                     self.outbox.push((i, Request::Rename(target, name)));
                 } else {
-                    self.notice("Rename unavailable");
+                    self.notice(server.restriction(cap));
                 }
             }
             _ => (),
@@ -336,12 +348,17 @@ impl App {
     }
     pub(super) fn create(&mut self, cap: Cap, creation: Creation) {
         if !self.supports(cap) {
-            self.unavailable("Unavailable on this backend");
+            self.refused(cap);
             return;
         }
         let Some(token) = self.reserve_creation() else {
             return;
         };
+        if cap == Cap::SPLIT
+            && let Some(tab) = self.current().map(|(_, t)| t.id.clone())
+        {
+            self.zoomed.remove(&tab);
+        }
         self.outbox
             .push((self.active, Request::Create(token, creation)));
     }
@@ -730,7 +747,13 @@ impl App {
                     .map(|p| p.title.as_str()),
             };
             if let Some(name) = name {
-                *field = Editor::select(name);
+                let limits = self.servers[i].rename_limits;
+                let limit = match key {
+                    K::Char(',') => limits.tab,
+                    K::Char('$') => limits.session,
+                    _ => limits.pane,
+                };
+                *field = Editor::select(name, limit);
             }
         }
         if let Overlay::Waiting(_, Destination::Creating(token))

@@ -17,25 +17,47 @@ active window per session, so Corral uses that hint only when there is a
 single session.
 Starting Corral does not change desktop focus.
 
+If focus moves unexpectedly, for example when another client closes your
+pane, Corral warns you and discards typing and pastes until you pause for
+half a second. Return, a click or a navigation key also ends the pause.
+
 ## Layout and closing
 
 A herdr-core space is a session. Corral shares the desktop layout and keeps
 its own focus. A Rex window is a tab and a terminal block is a pane. New
 tabs and splits inherit the current pane's directory when the server
-reports it. Stacks and Rex layers appear side by side. You can drag real
-split dividers.
+reports it. On herdr-core, before a foreground process is visible, Corral
+uses the directory it requested for the shell or the launch directory the
+server reports. Stacks and Rex layers appear side by side. You can drag
+real split dividers.
+
+Rex limits session, tab and pane names to 128 Unicode scalar values after
+trimming whitespace. A joined emoji can count as several values. Rex
+rejects control characters inside a name.
 
 Closing the last block in a herdr-core tab removes the tab and keeps the
 space. Exited tabs remain closable. Unplaced terminals appear separately.
 Close prompts count hidden desktop items. Corral preserves unknown fields
-and refuses edits that would remove or move an unknown block. If the
-layout becomes unreadable, Corral keeps the last good view with a warning.
+and refuses edits that would move, change or remove an unknown block or
+container. Other panes and spaces remain editable. Terminals referenced
+only inside an unknown item appear under **Unplaced** with Close disabled.
+If the layout becomes unreadable, Corral keeps the last good view with a
+warning.
 
 Corral checks the selection again before closing. On herdr-core it writes
-the versioned document and rechecks the child before stopping it in the
-background. The check and stop are separate operations. A failed stop can
-leave an unplaced shell. Rex has no conditional close or divider edit, so
-another client can change the window after the final check.
+the versioned document, then checks both the child identity and the latest
+layout immediately before stopping an unshared terminal. A failed stop can
+leave an unplaced shell.
+
+On Rex, Corral closes only the confirmed block IDs. If another client adds
+a pane during the close, Corral keeps it and tells you. Rex removes a window
+when its last block closes. For a session close, Corral also checks for
+remaining windows and detached blocks before removing the empty session.
+
+Neither server can combine the last check and removal in one operation.
+Another client can still place a terminal between the final layout read
+and stop, or add a block between the empty check and removal of a Rex
+session or empty window. Rex divider edits also have no version check.
 
 ## Size, output and attention
 

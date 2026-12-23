@@ -43,6 +43,8 @@ pub enum Error {
     Timeout,
     #[error("Selection changed, review and try again")]
     SelectionChanged,
+    #[error("Kept new or unconfirmed panes")]
+    BlocksKept,
     #[error("client queue full")]
     Busy,
     #[error("size limit exceeded")]

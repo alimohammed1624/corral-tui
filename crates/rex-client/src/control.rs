@@ -88,6 +88,10 @@ impl Rpc {
                 | "com.superlogical.terminal.title"
                 | "com.superlogical.terminal.program_status"
                 | "data.connect"
+                | "block.close"
+                | "session.focus_block"
+                | "com.superlogical.terminal.resize"
+                | "com.superlogical.terminal.set_theme"
         );
         let wire = serde_json::to_string(
             &json!({"type":"request","id":id.to_string(),"method":method,"payload":payload}),

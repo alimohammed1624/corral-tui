@@ -25,6 +25,13 @@ impl Backend for Rex {
             capabilities: Capabilities::all(),
         }
     }
+    fn rename_limits(&self) -> RenameLimits {
+        RenameLimits {
+            session: Some(128),
+            tab: Some(128),
+            pane: Some(128),
+        }
+    }
     fn pull_history_on_narrow_growth(&self) -> bool {
         true
     }
@@ -56,6 +63,7 @@ impl Driver for Rex {
             state: client.connection(),
             client,
             streams: HashMap::new(),
+            prepared: None,
             retiring: tokio::task::JoinSet::new(),
             dividers: HashMap::new(),
             completions: server::Completions::default(),
@@ -70,6 +78,7 @@ struct Control {
     model: watch::Receiver<Arc<api::Model>>,
     state: watch::Receiver<api::Connection>,
     streams: HashMap<Id, Stream>,
+    prepared: Option<(Id, api::Terminal, tokio::time::Instant)>,
     retiring: tokio::task::JoinSet<Option<i32>>,
     dividers: HashMap<Id, Divider>,
     completions: server::Completions,
@@ -79,6 +88,7 @@ struct Stream {
     sid: String,
     desired: Size,
     claimed: bool,
+    ownership: Option<(u64, tokio::sync::broadcast::Receiver<Arc<api::Event>>)>,
     focus_known: bool,
     pending_turn: bool,
     closing: bool,
@@ -400,7 +410,7 @@ impl Control {
             .map(|s| s.session_id.clone())
             .context("Session disappeared")
     }
-    async fn claim(&mut self, id: &Id) -> Result<()> {
+    async fn claim(&mut self, id: &Id, focus: bool) -> Result<()> {
         let s = self.streams.get_mut(id).context("Block not attached")?;
         ensure!(!s.data.interrupted(), "Stale pane, input not sent");
         if !s.visible {
@@ -408,23 +418,46 @@ impl Control {
         }
         let sid = &s.sid;
         let bid = &id.local;
-        if !s.claimed {
-            let size = s.desired;
-            self.client
-                .resize(
-                    sid,
-                    bid,
-                    size.cols,
-                    size.rows,
-                    Some((size.cell_width, size.cell_height)),
-                )
-                .await?;
+        let c = &self.client;
+        // The model follower may still be fetching metadata. Check the
+        // control stream directly before reusing a successful claim.
+        if !focus && let Some((seq, changes)) = &mut s.ownership {
+            loop {
+                match changes.try_recv() {
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => return Ok(()),
+                    Ok(e)
+                        if e.seq <= *seq
+                            || !matches!(
+                                e.name.as_str(),
+                                "block_owner_changed" | "event_dropped"
+                            ) => {}
+                    _ => break,
+                }
+            }
         }
-        // Another client may have taken ownership since our last keystroke.
-        self.client
-            .own_block(sid, bid, api::Ownership::Take)
-            .await?;
+        s.ownership = None;
+        let events = c.events();
+        // Rex stages a requested grid until this client owns the block, or
+        // applies it immediately if the claim arrived first. All three RPCs
+        // target the same explicit ID. Wait for them before sending input.
+        let (focused, resized, own) = tokio::join!(biased;
+            async { if focus { c.focus_block(sid, bid).await } else { Ok(()) } },
+            async {
+                if s.claimed { return Ok(()); }
+                let size = s.desired;
+                c.resize(sid, bid, size.cols, size.rows, Some((size.cell_width, size.cell_height))).await
+            },
+            c.own_block_at(sid, bid, api::Ownership::Take)
+        );
+        let (owner, seq) = own?;
         s.claimed = true;
+        resized?;
+        if matches!(&*self.state.borrow(),api::Connection::Connected{client_id,..} if owner.as_ref() == Some(client_id))
+        {
+            s.ownership = Some((seq, events));
+        }
+        focused?;
+        s.focus_known |= focus;
         Ok(())
     }
     async fn theme(&self, sid: &str, id: &Id, tx: &Sender<Event>) -> Result<()> {
@@ -479,6 +512,7 @@ impl Control {
 
     async fn create(&mut self, kind: Creation, tx: &Sender<Event>) -> Result<Id> {
         let c = &self.client;
+        let new_session = matches!(kind, Creation::Session);
         let (session, blocks) = match kind {
             Creation::Session => {
                 let model = self.model.borrow().clone();
@@ -492,7 +526,7 @@ impl Control {
                 }
                 let created = c.create(&format!("session {n}")).await?;
                 (
-                    Some(created.session_id),
+                    created.session_id,
                     created
                         .initial_windows
                         .into_iter()
@@ -507,7 +541,7 @@ impl Control {
                     .filter(|p| !p.exited && p.backend == self.name)
                     .map(|p| p.local.as_str());
                 (
-                    None,
+                    id.local.clone(),
                     c.new_window_from(&id.local, "", true, source)
                         .await?
                         .block_ids,
@@ -515,39 +549,57 @@ impl Control {
             }
             Creation::Split(id, axis) => {
                 ensure!(id.backend == self.name, "Block disappeared");
+                let session = self.session(&id)?;
                 let split = c
-                    .new_split(
-                        &self.session(&id)?,
-                        &id.local,
-                        direction(axis),
-                        api::Side::After,
-                        true,
-                    )
+                    .new_split(&session, &id.local, direction(axis), api::Side::After, true)
                     .await?;
-                (None, split.block_ids)
+                (session, split.block_ids)
             }
         };
         // Rex sends the RPC response and model updates independently. Only
         // acknowledge the returned identity once the UI has its exact tree.
         let (local, empty) = match blocks.as_slice() {
             [block] => (block, false),
-            [] => (session.as_ref().context("Missing created block ID")?, true),
+            [] if new_session => (&session, true),
             _ => anyhow::bail!("Ambiguous created block IDs"),
         };
-        tokio::time::timeout(
+        let id = Id::new(&self.name, local);
+        // Start just this new pane's passive handshake in parallel with the
+        // model follower's view and metadata reads. No claim, resize or input
+        // until the UI requests the exact returned ID. Expire an unused paint.
+        self.prepared = None;
+        let mut model = self.model.clone();
+        let wait = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            self.model.wait_for(|m| {
+            model.wait_for(|m| {
                 if empty {
                     m.sessions.iter().any(|s| &s.session_id == local)
                 } else {
                     m.find_block(local).is_some()
                 }
             }),
-        )
-        .await
-        .context("Timed out waiting for created terminal")??;
-        let id = Id::new(&self.name, local);
+        );
+        let prepare = async {
+            if empty || !self.streams.values().any(|s| s.sid == session) {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            let (data, theme) = tokio::join!(
+                c.terminal_attached(&session, local),
+                self.theme(&session, &id, tx)
+            );
+            theme?;
+            Ok(data.ok())
+        };
+        let (seen, data) = tokio::join!(async { wait.await.map(|r| r.map(drop)) }, prepare);
+        seen.context("Timed out waiting for created terminal")??;
         self.publish_checked(tx, Some(&id)).await?;
+        if let Some(data) = data? {
+            self.prepared = Some((
+                id.clone(),
+                data,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            ));
+        }
         Ok(id)
     }
 
@@ -579,9 +631,16 @@ impl Control {
                 if !self.streams.values().any(|stream| stream.sid == sid) {
                     c.attach(&sid).await?;
                 }
-                let (data, theme) = tokio::join!(biased; c.terminal_attached(&sid,&id.local),self.theme(&sid,&id,tx));
-                theme?;
-                let mut data = data?;
+                let mut data = if let Some((_, data, _)) = self
+                    .prepared
+                    .take_if(|(key, data, _)| key == &id && !data.interrupted())
+                {
+                    data
+                } else {
+                    let (data, theme) = tokio::join!(biased; c.terminal_attached(&sid,&id.local),self.theme(&sid,&id,tx));
+                    theme?;
+                    data?
+                };
                 tokio::time::timeout(
                     std::time::Duration::from_secs(20),
                     Self::snapshot(&mut data, tx, &id, desired),
@@ -595,6 +654,7 @@ impl Control {
                         sid,
                         desired: server::grid(desired),
                         claimed: false,
+                        ownership: None,
                         focus_known: false,
                         pending_turn: false,
                         closing: false,
@@ -605,6 +665,7 @@ impl Control {
             Visibility(id, None) => {
                 if let Some(s) = self.streams.get_mut(&id) {
                     s.visible = false;
+                    s.ownership = None;
                     if std::mem::take(&mut s.claimed) {
                         c.disown_block(&s.sid, &id.local).await?;
                     }
@@ -659,16 +720,14 @@ impl Control {
                 }
             }
             Focus(id) => {
-                let Some(s) = self
+                let Some(_) = self
                     .streams
-                    .get_mut(&id)
+                    .get(&id)
                     .filter(|s| s.visible && !s.data.interrupted())
                 else {
                     return Ok(());
                 };
-                c.focus_block(&s.sid, &id.local).await?;
-                s.focus_known = true;
-                self.claim(&id).await?;
+                self.claim(&id, true).await?;
             }
             FocusReport(id, gained) => {
                 if let Some(s) = self
@@ -699,7 +758,7 @@ impl Control {
             }
             Input(id, data) | Pointer(id, data) => {
                 if typed {
-                    self.claim(&id).await?;
+                    self.claim(&id, false).await?;
                 }
                 let Some(stream) = self.streams.get(&id).filter(|s| s.visible) else {
                     anyhow::bail!("Pane unavailable, input not sent");
@@ -746,12 +805,29 @@ impl Control {
                     self.session(id)?
                 };
                 let blocks = expected.iter().map(|id| id.local.as_str()).collect();
-                c.close_checked(&sid, what, &blocks).await?;
-                for id in expected {
-                    if let Some(s) = self.streams.get_mut(&id) {
+                let result = c.close_checked(&sid, what, &blocks).await;
+                if !matches!(result, Ok(()) | Err(api::Error::BlocksKept)) {
+                    return Ok(result?);
+                }
+                for id in &expected {
+                    if let Some(s) = self.streams.get_mut(id) {
                         s.closing = true;
                     }
                 }
+                if matches!(result, Err(api::Error::BlocksKept)) {
+                    // Publish the surviving selection before the notice.
+                    // An intermediate split would otherwise replace the
+                    // notice with a warning about the displaced focus.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        self.model.wait_for(|m| {
+                            expected.iter().all(|id| m.find_block(&id.local).is_none())
+                        }),
+                    )
+                    .await;
+                    self.publish(tx).await?;
+                }
+                result?;
             }
             Rename(target, label) => match target {
                 Target::Session(id) => c.set_label(&id.local, &label).await?,
@@ -850,14 +926,21 @@ impl Live for Control {
                     requests.progress(tx).await?;
                     if reveal {self.publish_turns(tx).await?;}
                 }
+                _=async { if let Some((_, _, expires)) = &self.prepared {
+                    tokio::time::sleep_until(*expires).await;
+                } }, if self.prepared.is_some() => self.prepared = None,
                 _=self.colors.changed()=>{
+                    self.prepared = None;
                     for (id, stream) in &self.streams {
                         self.theme(&stream.sid,id,tx).await?;
                     }
                 }
                 _=self.state.changed()=>anyhow::bail!("Rex connection lost"),
                 Some(Ok(exit))=self.retiring.join_next(), if !self.retiring.is_empty()=>{
-                    if let Some(code)=exit {warn_early_exit(tx,code).await?;}
+                    if let Some(code)=exit {
+                        self.publish(tx).await?;
+                        warn_early_exit(tx,code).await?;
+                    }
                 }
                 result=self.model.changed()=>{
                     result?;
@@ -893,7 +976,16 @@ impl Live for Control {
                         ended=>{
                             let s=self.streams.remove(&id).expect("active stream");
                             if let Ok(Some(ChildExited(code)))=&ended && !s.closing && s.data.early_close() {
-                                warn_early_exit(tx,*code).await?;
+                                // The tree change moves focus and can replace
+                                // a warning in the same UI frame. Deliver the
+                                // warning after that tree, without blocking IO.
+                                let mut model = self.model.clone();
+                                let (block, code) = (id.local.clone(), *code);
+                                self.retiring.spawn(async move {
+                                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3),
+                                        model.wait_for(|m| m.find_block(&block).is_none())).await;
+                                    Some(code)
+                                });
                             }
                             let reason=match ended {
                                 Err(e)=>format!("Rex stream stopped · {e} · reconnect to retry"),

@@ -654,6 +654,43 @@ mod tests {
         }
     }
 
+    // Simulate even the same address and channel being recycled on the
+    // same connection. CLOSE invalidates the old sender before the UI can
+    // drain its last paint. Only the new attachment can write to the peer.
+    #[tokio::test]
+    async fn reused_address_and_channel_do_not_revive_an_old_attachment() {
+        let (client, mut peer) = mock(json!([])).await;
+        let opts = Attach::new("t1", 80, 24);
+        let mut panes = vec![];
+        for id in 1..=2 {
+            let (a, ()) = tokio::join!(client.attach(&opts), async {
+                Frame::read(&mut peer).await.unwrap();
+                reply(
+                    &mut peer,
+                    id,
+                    json!({"channel":9,"terminal":{
+                        "address":"t1","state":"live","pid":id,"keep":false,"cols":80,"rows":24
+                    }}),
+                )
+                .await;
+            });
+            panes.push(a.unwrap());
+            if id == 1 {
+                send(&mut peer, 9, DATA, b"last paint").await;
+                send(&mut peer, 9, CLOSE, b"").await;
+            }
+        }
+        assert!(panes[0].is_closed());
+        assert!(panes[0].input(b"old").await.is_err());
+        assert!(panes[0].focus(true).await.is_err());
+        panes[1].input(b"new").await.unwrap();
+        let frame = Frame::read(&mut peer).await.unwrap();
+        assert_eq!(
+            (frame.channel, frame.kind, frame.data),
+            (9, DATA, b"new".to_vec())
+        );
+    }
+
     #[tokio::test]
     async fn legacy_size_events_split_queued_terminal_bytes_in_wire_order() {
         use crate::Delivery;

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import resource
 import select
 import signal
 import socket
@@ -545,6 +546,20 @@ with open(__file__+".bin","wb",buffering=0) as f:
 def uncertain(tag, ms):
     with private() as s, latency(s, ms) as sockets:
         seed(s)
+        if tag == "H":
+            # Only kept terminals need an incarnation check before writing.
+            # Suppress that reply to exercise an uncertain preflight, while
+            # the Rex case drops the ACK after the opening was delivered.
+            terminal = s.hc(
+                "terminal.run",
+                argv=["/bin/sh", "-c", "echo HISTORYEND; exec /bin/sh"],
+                keep=True,
+                size={"cols": 80, "rows": 24},
+            )
+            doc = s.hc("doc.get", name="herdr-app")
+            root = doc["value"]["spaces"][0]["tabs"][0]["root"]
+            root["children"][0]["content"]["terminal"] = terminal["address"]
+            s.hc("doc.set", name="herdr-app", **doc)
         replies = threading.Event()
 
         def suppress():
@@ -654,6 +669,112 @@ def interrupt_detach(s, tag):
             gate.set()
 
 
+def ownership(s, tag):
+    def label(n, value=None):
+        if tag == "H":
+            if value is None:
+                return hc_doc(s)["spaces"][0]["tabs"][n]["name"]
+            update(s, lambda d: d["spaces"][0]["tabs"][n].update(name=value))
+        else:
+            window = s.api("session.view", session_id=s.sid)["windows"][n]
+            if value is None:
+                return window.get("label")
+            s.api(
+                "session.set_window_label", session_id=s.sid, window_id=window["window_id"], label=value
+            )
+
+    label(1, "deployxyz")
+    with launch(s, "--backend", backend(tag)) as t:
+        t.wait_for("HISTORYEND")
+        raw(t, "\x02wdeployxyz")
+        t.wait_for("› deployxyz")
+        label(1, "away")
+        t.wait_for("No matches")
+        raw(t, "\r\x1b[200~echo LEAK-$((21+4))\x1b[201~\r")
+        t.wait_for("› deployxyzecho")
+        assert not any("LEAK" in line for line in server_screen(s, tag)["screen"])
+        t.key("esc")
+        raw(t, "\x02t")
+        t.wait_for("Rename")
+        label(0, "Externally")
+        t.wait_for("changed elsewhere")
+        t.key("enter")
+        t.wait_for("kept the newer name")
+        assert label(0) == "Externally"
+        if tag == "H":
+            label(0, "X" * 215)
+            t.wait_for("X" * 20)
+            raw(t, "\x02t\r")
+            t.settle()
+            assert label(0) == "X" * 215
+        else:
+            text = "é" * 127
+            raw(t, "\x02t\x1b[200~" + text + "👩‍💻extra\x1b[201~")
+            t.wait_for("128 character limit")
+            t.key("enter")
+            until(lambda: label(0) == text, "trim at complete cluster")
+        raw(t, "\x02t\x1b[200~New\nName\x1b[201~\r")
+        until(lambda: label(0) == "New Name", "newlines in names")
+        raw(t, "\x02wtab 2\rHELLO")
+        t.wait_for("ALTERNATE")
+        t.wait_for("HELLO")
+        raw(t, "\x021")
+        t.wait_for("HISTORYEND")
+        # A different client removes the destination between two chunks.
+        raw(t, "first")
+        t.wait_for("│$ first")
+        if tag == "H":
+            update(s, lambda d: d["spaces"][0]["tabs"].pop(0))
+        else:
+            s.api("block.close", session_id=s.sid, block_id=s.bid)
+        t.wait_for("Focus changed")
+        raw(t, "wrong\x1b[200~PASTED\x1b[201~\r")
+        t.wait_for("discarded paste and typed input · ready")
+        t.wait_for("ALTERNATE")
+        assert "wrong" not in t.screen() and "PASTED" not in t.screen()
+        raw(t, "next")
+        t.wait_for("HELLOnext")
+        t.screenshot(OUT / f"{tag}-ownership.png")
+
+
+def limited_files():
+    # Only the local test release server is permitted. The override is
+    # debug-only, so restrict this test to the debug binary.
+    from corral_update import Handler, ThreadingHTTPServer
+
+    if "debug" not in BINARY.parts:
+        return
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, private() as s:
+        seed(s)
+        server.requests = []
+        server.version = "0.1.0"
+        server.delay = 1.25
+        server.redirect = False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            command = launch(s, "--backend", "rex").command
+            i = command.index(str(BINARY))
+            command[i:i] = ["CORRAL_NO_UPDATE_CHECK=0", f"CORRAL_TEST_UPDATE_PORT={server.server_port}"]
+            script = 'before=$(stty -g); "$@" < /dev/tty & pid=$!; echo "$pid" > "$HOME/pid"; wait "$pid" && test "$before" = "$(stty -g)" && echo EXITDONE; sleep 6'
+            with Terminal(["sh", "-c", script, "sh", *command], cols=122, rows=36) as t:
+                t.wait_for("HISTORYEND")
+                until(lambda: server.requests, "local version check")
+                pid = int((Path(t.env["HOME"]) / "pid").read_text())
+                assert Path(f"/proc/{pid}/exe").resolve() == BINARY
+                resource.prlimit(pid, resource.RLIMIT_FSIZE, (1, 1))
+                time.sleep(1.6)
+                raw(t, "\x02R")
+                t.wait_for("HISTORYEND")
+                paste(t, "echo STILL-$((17+8))")
+                t.wait_for("STILL-25")
+                raw(t, "\x02d")
+                detached(t)
+                assert not (s.root / "XDG_STATE_HOME/corral/position.json").exists()
+        finally:
+            server.shutdown()
+    print("File size limit during cache, log and position writes passed", flush=True)
+
+
 def startup():
     with private() as s:
         with wrapped(s, "--backend", "rex") as t:
@@ -735,6 +856,7 @@ if __name__ == "__main__":
         futures = [
             pool.submit(run, (fn, tag))
             for fn in [
+                ownership,
                 race,
                 interruption,
                 stall,
@@ -756,7 +878,7 @@ if __name__ == "__main__":
             for ms in (0, 50, 200)
             for tag in "HR"
         )
-        futures.append(pool.submit(startup))
+        futures.extend([pool.submit(startup), pool.submit(limited_files)])
         for f in futures:
             if e := f.exception():
                 print("FAIL", repr(e), flush=True)

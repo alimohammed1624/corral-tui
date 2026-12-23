@@ -126,11 +126,14 @@ impl Config {
 fn log_file() -> Result<File> {
     let dir = xdg("XDG_STATE_HOME", ".local/state")?;
     fs::create_dir_all(&dir)?;
-    Ok(OpenOptions::new()
+    let log = OpenOptions::new()
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW)
         .create(true)
         .append(true)
         .mode(0o600)
-        .open(dir.join("corral.log"))?)
+        .open(dir.join("corral.log"))?;
+    anyhow::ensure!(log.metadata()?.is_file(), "log destination is not a file");
+    Ok(log)
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -467,13 +470,13 @@ fn install_panic_hook() {
 }
 
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn main() -> Result<std::process::ExitCode> {
     match run().await {
         Err(e)
             if !io::stdout().is_terminal()
                 && e.downcast_ref::<io::Error>().is_some_and(hung_up) =>
         {
-            Ok(())
+            Ok(std::process::ExitCode::SUCCESS)
         }
         result => result,
     }
@@ -641,16 +644,60 @@ impl Drain {
             || self.progress.unwrap_or(start).elapsed() >= Duration::from_secs(5)
     }
 }
-async fn run() -> Result<()> {
+// Keep at most a single tty read pending. A command and its confirmation
+// can share a read, but destructive actions still require a visible prompt.
+fn dispatch_input(
+    app: &mut App,
+    keys: &mut std::collections::VecDeque<corral::input::Outer>,
+    exit_key: &mut Option<u32>,
+    mut painted: bool,
+) {
+    use corral::input::Outer;
+    use crossterm::event::KeyEventKind;
+    while let Some(next) = keys.front() {
+        if !painted && app.needs_frame(next) {
+            app.dirty = true;
+            break;
+        }
+        painted = false;
+        let event = keys.pop_front().unwrap();
+        if let Outer::Key(k) = &event
+            && k.kind == KeyEventKind::Release
+            && *exit_key == Some(k.number)
+        {
+            *exit_key = None;
+        }
+        if app.quit && app.sending {
+            continue;
+        }
+        let pressed = match &event {
+            Outer::Key(k) if k.enhanced && k.kind == KeyEventKind::Press => Some(k.number),
+            _ => None,
+        };
+        app.outer(event);
+        if app.quit {
+            *exit_key = pressed;
+            if !app.sending {
+                app.begin_detach();
+            }
+        }
+    }
+}
+async fn run() -> Result<std::process::ExitCode> {
     let cli = Cli::parse();
+    // RLIMIT_FSIZE delivers SIGXFSZ as well as EFBIG. Catch the signal
+    // before any file writes, including cache writes by background tasks.
+    // Unlike SIG_IGN this handler is reset on exec for child programs.
+    let _file_limit = signal(SignalKind::from_raw(libc::SIGXFSZ))?;
     let state = xdg("XDG_STATE_HOME", ".local/state").ok();
     if let Some(action) = cli.action {
-        return action.run(state).await;
+        action.run(state).await?;
+        return Ok(std::process::ExitCode::SUCCESS);
     }
     let config = Config::read()?;
     let prefix = config.key()?;
     let adapters = register(&cli, &config)?;
-    let mut log = (cli.log || config.log).then(log_file).transpose()?;
+    let mut log = (cli.log || config.log).then(log_file).and_then(Result::ok);
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("corral requires an interactive terminal")
     }
@@ -658,23 +705,24 @@ async fn run() -> Result<()> {
     let mut stop = signal(SignalKind::from_raw(libc::SIGTSTP))?;
     // Register before changing tty flags. Synchronous faults cannot safely
     // run terminal I/O. Handle asynchronously delivered termination signals.
-    let mut terminating = [
+    let mut exit_status = std::process::ExitCode::SUCCESS;
+    let signals = [
         libc::SIGUSR1,
         libc::SIGUSR2,
         libc::SIGALRM,
         libc::SIGXCPU,
-        libc::SIGXFSZ,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGHUP,
+        libc::SIGINT,
         libc::SIGVTALRM,
         libc::SIGPROF,
         libc::SIGABRT,
-    ]
-    .into_iter()
-    .map(|n| signal(SignalKind::from_raw(n)))
-    .collect::<io::Result<Vec<_>>>()?;
-    let mut sigquit = signal(SignalKind::quit())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sighup = signal(SignalKind::hangup())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
+    ];
+    let mut terminating = signals
+        .into_iter()
+        .map(|n| signal(SignalKind::from_raw(n)))
+        .collect::<io::Result<Vec<_>>>()?;
     install_panic_hook();
     let _guard = Guard::enter()?;
     let mut palette = Palette::default();
@@ -814,12 +862,18 @@ async fn run() -> Result<()> {
     let mut clean = false;
     // The first tty read can arrive during probing. Route it through the
     // same startup holding policy as subsequent input.
-    parser.push(&early, |event| app.outer(event));
+    let mut keys = std::collections::VecDeque::new();
+    parser.push(&early, |event| keys.push_back(event));
+    dispatch_input(&mut app, &mut keys, &mut exit_key, false);
     let mut interval = time::interval(Duration::from_millis(16));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
+        let mut painted = false;
         tokio::select! {
-            _=futures_util::future::select_all(terminating.iter_mut().map(|sig| Box::pin(sig.recv())))=>break,
+            (_,index,_)=futures_util::future::select_all(terminating.iter_mut().map(|sig| Box::pin(sig.recv())))=>{
+                exit_status=std::process::ExitCode::from(128+signals[index] as u8);
+                break
+            },
             _=stop.recv()=>{
                 app.input(Input::FocusLost);
                 painter.update(&mut io::stdout(), vec![])?;
@@ -836,29 +890,13 @@ async fn run() -> Result<()> {
                 app.cell=pixel_size();
                 app.input(Input::FocusGained);
             }
-            _=sigquit.recv()=>break,
-            _=sigterm.recv()=>break,
-            _=sighup.recv()=>break,
-            _=sigint.recv()=>break,
-            n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf))=>{
+            n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf)),if keys.is_empty()=>{
                 let n=n?;
                 if n==0 {break}
                 // SIGWINCH and an answer can arrive in the same poll cycle.
                 let (cols,rows)=terminal::size()?;
                 if (cols, rows) != last_frame {app.input(Input::Resize(cols, rows));}
-                parser.push(&buf[..n],|event|{
-                    if let Outer::Key(k)=&event && k.kind==KeyEventKind::Release && exit_key==Some(k.number) {exit_key=None;}
-                    if app.quit && app.sending {return;}
-                    let pressed=match &event {
-                        Outer::Key(k) if k.enhanced && k.kind==KeyEventKind::Press=>Some(k.number),
-                        _=>None,
-                    };
-                    app.outer(event);
-                    if app.quit {
-                        exit_key=pressed;
-                        if !app.sending {app.begin_detach();}
-                    }
-                });
+                parser.push(&buf[..n],|event|keys.push_back(event));
             }
             _=resize.recv()=>{
                 app.cell=pixel_size();
@@ -867,7 +905,7 @@ async fn run() -> Result<()> {
                 app.input(Input::Resize(cols,rows));
             }
             _=interval.tick()=>{
-                parser.expire(|e|app.outer(e));
+                if keys.is_empty(){parser.expire(|e|keys.push_back(e));}
                 app.tick();
                 if app.dirty {
                     if app.focused_bell() && last_bell.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
@@ -900,15 +938,16 @@ async fn run() -> Result<()> {
                     }
                     if kitty {execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
                 }
-                app.poll_updates();
+                painted=true;
             }
             Some((i,event))=next_event(&mut events,&mut batch,app.focused_id())=>{
-                if let Some(log)=&mut log {
-                    match &event {
-                        Event::Connection(state)=>writeln!(log,"backend {i} {state:?}")?,
-                        Event::Error(msg)=>writeln!(log,"backend {i} error {}",corral::clean(msg))?,
-                        _=>{}
-                    }
+                if let Some(file)=&mut log {
+                    let result=match &event {
+                        Event::Connection(state)=>writeln!(file,"backend {i} {state:?}"),
+                        Event::Error(msg)=>writeln!(file,"backend {i} error {}",corral::clean(msg)),
+                        _=>Ok(())
+                    };
+                    if result.is_err(){log=None;}
                 }
                 if app.sending {
                     app.delivery_failed |= drains[i].observe(&event);
@@ -923,6 +962,10 @@ async fn run() -> Result<()> {
                     if !matches!(event,Event::DeliveryProgress){app.event(i,event)}
                 }
             }
+        }
+        dispatch_input(&mut app, &mut keys, &mut exit_key, painted);
+        if painted {
+            app.poll_updates();
         }
         if app.quit {
             if app.sending {
@@ -1051,13 +1094,110 @@ async fn run() -> Result<()> {
     if let Some(exe) = app.restart {
         corral::update::restart(&exe)?;
     }
-    Ok(())
+    Ok(exit_status)
 }
 
 #[cfg(test)]
 mod registration {
     use super::*;
 
+    #[test]
+    fn overlay_actions_and_following_input_are_independent_of_read_boundaries() {
+        // Simulate the slowest possible frame after the first read and a fresh
+        // frame between reads. A second tty read cannot overtake a pending key.
+        for (command, expected, owner) in [
+            ("\x02wtab 2\rHELLO", "HELLO", 2),
+            ("\x02wno-such-tab\rHELLO\r", "", 1),
+            ("\x02t\x1b[200~界é\x1b[201~\rHELLO", "HELLO", 1),
+            ("\x02t\x03HELLO", "HELLO", 1),
+            ("\x02xyHELLO", "HELLO", 1),
+            ("\x02xnHELLO", "HELLO", 1),
+            ("\x02?jqHELLO", "HELLO", 1),
+            ("\x02ig lyyZ", "yZ", 1),
+            ("\x02U\x1b[27uHELLO", "HELLO", 1),
+        ] {
+            for cut in 0..=command.len() {
+                let id = |n| Id::new("demo", n);
+                let mut app = App::new(
+                    vec![Host {
+                        id: "demo".into(),
+                        title: "demo".into(),
+                        capabilities: Capabilities::all(),
+                    }],
+                    'b',
+                    24,
+                );
+                app.enable_updates(std::path::PathBuf::new()); // No polling or network.
+                app.event(0, Event::Connection(Connection::Connected));
+                app.event(
+                    0,
+                    Event::Tree(vec![Session {
+                        id: id(10),
+                        title: "local".into(),
+                        tabs: (1..=2)
+                            .map(|i| Tab {
+                                id: id(i + 10),
+                                title: "shell".into(),
+                                focused: None,
+                                root: Layout::Leaf(Pane {
+                                    id: id(i),
+                                    title: "bash".into(),
+                                    cwd: None,
+                                    status: Agent::Idle,
+                                    attention: false,
+                                }),
+                            })
+                            .collect(),
+                    }]),
+                );
+                let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+                let mut keys = std::collections::VecDeque::new();
+                let mut parser = corral::input::Parser::default();
+                let mut bytes = Vec::new();
+                let mut renamed = false;
+                let mut closed = false;
+                let mut frame = |app: &mut App| {
+                    term.draw(|frame| app.draw(frame)).unwrap();
+                    for (_, request) in std::mem::take(&mut app.outbox) {
+                        match request {
+                            Request::Attach(dest, _) | Request::Visibility(dest, Some(_)) => {
+                                app.event(0, Event::Attached(dest, Ok(())))
+                            }
+                            Request::Input(dest, data) => {
+                                assert_eq!(dest, id(owner));
+                                bytes.extend(data);
+                            }
+                            Request::Rename(_, name) => {
+                                assert_eq!(name, "界é");
+                                renamed = true;
+                            }
+                            Request::Close { .. } => closed = true,
+                            _ => {}
+                        }
+                    }
+                };
+                frame(&mut app);
+                app.event(0, Event::Terminal(id(1), Output::Live(b"hello".to_vec())));
+                let (a, b) = command.as_bytes().split_at(cut);
+                for part in [a, b] {
+                    parser.push(part, |event| keys.push_back(event));
+                    dispatch_input(&mut app, &mut keys, &mut None, false);
+                    for _ in 0..4 {
+                        frame(&mut app);
+                        if keys.is_empty() {
+                            break;
+                        }
+                        dispatch_input(&mut app, &mut keys, &mut None, true);
+                    }
+                    assert!(keys.is_empty());
+                }
+                frame(&mut app);
+                assert_eq!(bytes, expected.as_bytes(), "{command:?} cut {cut}");
+                assert_eq!(closed, command.contains("xy"));
+                assert_eq!(renamed, command.contains("界"));
+            }
+        }
+    }
     #[test]
     fn detach_idle_timeout_ignores_pty_output_and_total_time_is_bounded() {
         let mut drain = Drain::default();

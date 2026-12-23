@@ -404,9 +404,21 @@ pub enum Mouse {
     Motion,
 }
 
+/// Maximum Unicode scalar values after trimming whitespace, counted with
+/// `label.trim().chars().count()`. None means no per-label limit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenameLimits {
+    pub session: Option<usize>,
+    pub tab: Option<usize>,
+    pub pane: Option<usize>,
+}
+
 #[async_trait]
 pub trait Backend: Send + 'static {
     fn host(&self) -> Host;
+    fn rename_limits(&self) -> RenameLimits {
+        RenameLimits::default()
+    }
     /// When the cursor is on the bottom row and a single resize both
     /// narrows and grows the primary page, pull history into the new space
     /// before reflow. For 16 lines of 55 cells and a cursor at (5, 12),
