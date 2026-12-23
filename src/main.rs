@@ -9,15 +9,12 @@ use crossterm::{
     cursor::{SetCursorStyle as ShapeCmd, Show},
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, Event as Input, EventStream,
-        KeyboardEnhancementFlags as Keys, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        EnableFocusChange, EnableMouseCapture, Event as Input, PopKeyboardEnhancementFlags,
     },
     execute,
     style::ResetColor,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use futures_util::StreamExt;
 use nix::poll::{PollFd, PollFlags, poll};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use serde::Deserialize;
@@ -178,7 +175,7 @@ impl Drop for Guard {
     }
 }
 
-// Probe before crossterm owns stdin. DA terminates the reply on terminals
+// Probe before starting asynchronous reads. DA terminates the reply on terminals
 // which ignore unknown APCs. Preserve ordinary early keystrokes.
 fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
     let mut out = io::stdout();
@@ -203,7 +200,9 @@ fn probe() -> Result<(bool, bool, bool, Vec<u8>)> {
             break;
         }
         let mut buf = [0; 512];
-        let n = stdin.lock().read(&mut buf)?;
+        // Do not read ahead into stdio's private buffer. Once negotiation
+        // completes, the raw parser reads directly from the tty.
+        let n = nix::unistd::read(stdin.as_fd(), &mut buf)?;
         if n == 0 {
             break;
         }
@@ -357,12 +356,10 @@ async fn main() -> Result<()> {
     install_panic_hook();
     let _guard = Guard::enter()?;
     let (kitty, keyboard, widths, mut early) = probe()?;
-    // Let the outer terminal perform layout, lock-state and compose handling
-    // for text. Ask for physical-key reports only when the pane requests it.
-    let text_keys = Keys::all() - Keys::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-    let mut all_keys = false;
     if keyboard {
-        execute!(io::stdout(), PushKeyboardEnhancementFlags(text_keys))?;
+        // Crossterm's bitflags omit REPORT_ASSOCIATED_TEXT (16).
+        io::stdout().write_all(b"\x1b[>31u")?;
+        io::stdout().flush()?;
         KEYBOARD.store(true, Ordering::SeqCst);
     }
     execute!(
@@ -409,10 +406,28 @@ async fn main() -> Result<()> {
                 .await;
         });
     }
-    let mut input = EventStream::new();
+    // Open a separate file description so O_NONBLOCK cannot affect the shell.
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOCTTY);
+    let tty = options
+        .open("/dev/stdin")
+        .or_else(|_| options.open("/dev/tty"))?;
+    // SAFETY: AsyncFd exclusively owns this File until deregistration.
+    let input = unsafe { tokio::io::unix::AsyncFd::register(tty) }?;
+    let mut resize = signal(SignalKind::window_change())?;
+    let mut parser = corral::input::Parser::default();
+    let mut buf = [0; 16384];
+    app.enhanced_keyboard = keyboard;
     let mut interval = time::interval(Duration::from_millis(16));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
+        // Let the tty apply backpressure during long pastes while continuing
+        // to service backend output, resize, redraw and shutdown.
+        let can_read = app
+            .paste_backend()
+            .is_none_or(|i| senders[i].is_closed() || senders[i].capacity() >= 4);
         tokio::select! {
             _=sigquit.recv()=>break,
             _=sigterm.recv()=>break,
@@ -428,17 +443,20 @@ async fn main() -> Result<()> {
                 }
                 app.event(i,event)
             }
-            event=input.next()=>{
-                let Some(event)=event else{break};
-                let event=event?;
-                if matches!(event,Input::Resize(..)){
-                    app.cell=pixel_size();
-                    // Ratatui clears the outer screen on resize, invalidating placements.
-                    painter.update(&mut io::stdout(),vec![])?;
-                }
-                app.input(event)
+            n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf)), if can_read=>{
+                let n=n?;
+                if n==0 {break}
+                if !early.is_empty(){parser.push(&std::mem::take(&mut early),|event|app.outer(event))}
+                parser.push(&buf[..n],|event|app.outer(event));
+            }
+            _=resize.recv()=>{
+                app.cell=pixel_size();
+                painter.update(&mut io::stdout(),vec![])?;
+                let (cols,rows)=terminal::size()?;
+                app.input(Input::Resize(cols,rows));
             }
             _=interval.tick()=>{
+                if let Some(e)=parser.expire(){app.outer(e)}
                 app.tick();
                 if app.dirty || painter.refresh_due(){
                     if kitty {execute!(io::stdout(),terminal::BeginSynchronizedUpdate)?;}
@@ -457,15 +475,6 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        if keyboard && app.report_all_keys() != all_keys {
-            all_keys = !all_keys;
-            let flags = if all_keys { Keys::all() } else { text_keys };
-            execute!(
-                io::stdout(),
-                PopKeyboardEnhancementFlags,
-                PushKeyboardEnhancementFlags(flags)
-            )?;
-        }
         if app.quit {
             break;
         }
@@ -473,15 +482,16 @@ async fn main() -> Result<()> {
             write!(io::stdout(), "\x1b]52;c;{data}\x07")?;
             io::stdout().flush()?;
         }
+        if !early.is_empty()
+            && app
+                .outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Attach(..)))
+        {
+            parser.push(&std::mem::take(&mut early), |event| app.outer(event));
+        }
         for (i, req) in std::mem::take(&mut app.outbox) {
-            if !early.is_empty()
-                && let Request::Attach(id, _) = &req
-            {
-                let input = Request::Input(id.clone(), std::mem::take(&mut early));
-                if senders[i].try_send(req).is_err() || senders[i].try_send(input).is_err() {
-                    app.notice("Backend busy or disconnected")
-                }
-            } else if senders[i].try_send(req).is_err() {
+            if senders[i].try_send(req).is_err() {
                 app.notice("Backend busy or disconnected")
             }
         }

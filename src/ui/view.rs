@@ -1,4 +1,5 @@
 use super::*;
+use crate::terminal::cell_width;
 use ratatui::{
     Frame,
     buffer::CellDiffOption,
@@ -117,6 +118,7 @@ impl App {
         }
     }
     pub fn draw(&mut self, f: &mut Frame) {
+        self.quit_hint = false;
         self.draws.clear();
         self.underlines.clear();
         self.links.clear();
@@ -167,10 +169,15 @@ impl App {
             border(f, body, "corral", true);
             line(f, inner(body), &info, Style::default());
             if body.height > 3 {
+                self.quit_hint = self.can_quit_empty() && body.width >= 11;
                 line(
                     f,
                     Rect::new(body.x + 1, body.y + 2, body.width - 2, 1),
-                    "Run corral --demo for a local shell · q to quit",
+                    if self.quit_hint {
+                        "q to quit · Run corral --demo for a local shell"
+                    } else {
+                        "Use prefix w to switch · prefix d to detach"
+                    },
                     muted(),
                 )
             }
@@ -179,6 +186,7 @@ impl App {
         }
         self.status(f, Rect::new(0, area.height - 1, area.width, 1));
         if !matches!(self.overlay, Overlay::None | Overlay::Copy(..)) {
+            self.quit_hint = false;
             self.draws.clear();
             self.cursor = None;
             self.popup(f);
@@ -404,10 +412,10 @@ impl App {
                 let mut x = 0;
                 while x < r.width.min(s.size.cols) {
                     let cell = s.cell(x + ox, y + oy, self.kitty);
-                    let width = cell.text.width();
+                    let width = cell_width(&cell.text);
                     if width == 0 {
                         f.buffer_mut()[(r.x + x, r.y + y)].set_style(cell.style);
-                    } else if width <= 2 && x + width as u16 <= r.width {
+                    } else if x + width as u16 <= r.width {
                         let underline = s.underline(x + ox, y + oy);
                         if underline > 0 {
                             self.underlines.insert((r.x + x, r.y + y), underline);
@@ -480,7 +488,7 @@ impl App {
                     x += 1;
                     continue;
                 }
-                let w = text.width().clamp(1, 2) as u16;
+                let w = cell_width(text).clamp(1, 2) as u16;
                 if x + w > area.right() || text.chars().any(char::is_control) {
                     cell.set_symbol(" ");
                     x += 1;
@@ -499,15 +507,6 @@ impl App {
                 let placeholder = text.starts_with('\u{10eeee}');
                 if widths && !text.is_ascii() && !placeholder {
                     encoded.push_str(&format!("\x1b]66;w={w};{text}\x07"));
-                } else if !placeholder
-                    && text
-                        .chars()
-                        .skip(1)
-                        .any(|c| !matches!(c, '\u{300}'..='\u{36f}'))
-                {
-                    // Legacy terminals disagree about expansion of joined
-                    // emoji. A single replacement occupies a known span.
-                    encoded.push_str(if w == 2 { "� " } else { "�" });
                 } else {
                     encoded.push_str(text);
                 }
@@ -646,17 +645,27 @@ impl App {
                     Target::Pane(_) => "pane",
                     Target::Session(_) => "session",
                 };
-                (
-                    format!("Close {what}?"),
-                    vec![
-                        (
-                            format!("{} terminal(s) · {}", prompt.expected.len(), prompt.label),
-                            Style::default(),
+                let count = prompt.expected.len();
+                let plural = |n| if n == 1 { "" } else { "s" };
+                let mut rows = vec![(
+                    format!("{count} terminal{} · {}", plural(count), prompt.label),
+                    Style::default(),
+                )];
+                if prompt.desktop > 0 {
+                    rows.push((
+                        format!(
+                            "{} desktop-only item{} will also be removed",
+                            prompt.desktop,
+                            plural(prompt.desktop)
                         ),
-                        ("y  Close     n  Cancel".into(), Style::default().yellow()),
-                    ],
-                    0,
-                )
+                        Style::default().yellow(),
+                    ));
+                }
+                rows.push((
+                    "y  Close     n or Esc  Cancel".into(),
+                    Style::default().yellow(),
+                ));
+                (format!("Close {what}?"), rows, 0)
             }
             _ => return,
         };
@@ -675,7 +684,7 @@ impl App {
         if r.x > 0 {
             for y in r.top()..r.bottom() {
                 let cell = &mut f.buffer_mut()[(r.x - 1, y)];
-                if cell.symbol().width() > 1 {
+                if cell_width(cell.symbol()) > 1 {
                     cell.reset();
                 }
             }

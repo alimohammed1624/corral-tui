@@ -1,5 +1,6 @@
 """Real kitty and two isolated servers. Build corral first, then run this file."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -156,8 +157,10 @@ def shot(t, name):
 
 
 def paste(t, command):
-    t._remote("send-text", "--bracketed-paste=enable", "--", command)
-    t.key("enter")
+    # A separate X11 key event can overtake kitty remote control. Deliver the
+    # bracketed paste and Return as adjacent bytes in a single PTY write.
+    t._remote("send-text", "--bracketed-paste=disable", "--",
+              "\x1b[200~" + command + "\x1b[201~\r")
 
 
 def line(t, command):
@@ -388,7 +391,7 @@ for state in ("working", "blocked"):
     until(lambda: "secondtextEDITED" in text.read_text(), "vim saved")
     time.sleep(.4)
     paste(t, f"python3 {HERE / 'graphics.py'}")
-    t.wait_for("Images ready")
+    t.wait_for("Images ready", timeout=15)
     path = shot(t, tag + "-graphics")
     for color in ("#ef325b", "#16cd91", "#456bfa"):
         assert contains_color(path, color, tolerance=2), path
@@ -632,6 +635,7 @@ finally:
     assert size(s)["columns"] == old_size
     prefix(t, "p")
     t.wait_for("PROBE-READY")
+    until(lambda: size(s)["columns"] == 122 and size(s)["rows"] == 27, "Rex shown grid")
     n = s.log().count("Connected")
     prefix(t, "shift+r")
     until(lambda: s.log().count("Connected") > n, "fresh Rex attach")
@@ -687,9 +691,19 @@ def desktop_changes(t, s):
     t.key("y")
     t.wait_for("review and try again")
     assert hc_doc(s) == changed and len(s.hc("terminal.list")["terminals"]) == 3
+    prefix(t, "shift+7")
+    t.wait_for("1 desktop-only")
+    shot(t, "H-tab-warning")
+    # The count stays the same, so the backend must check the actual document.
+    refusals = s.log().count("Selection changed")
+    children[-1]["content"] = dict(mod="viewer")
+    replace(changed)
+    t.key("y")
+    until(lambda: s.log().count("Selection changed") > refusals, "desktop content comparison")
+    assert hc_doc(s) == changed and len(s.hc("terminal.list")["terminals"]) == 3
     shot(t, "H-refused")
     prefix(t, "shift+7")
-    t.wait_for("Close")
+    t.wait_for("1 desktop-only")
     children.append(dict(id="second", type="block", content=dict(terminal="t3")))
     replace(changed)
     t.wait_for("Cancelled")
@@ -702,6 +716,33 @@ def desktop_changes(t, s):
     replace(changed)
     time.sleep(.2)
     assert "HISTORYEND" in t.screen() and "Hseed" in t.screen()
+    # One opaque block in this tab and one hidden, desktop-only tab.
+    changed["spaces"][0]["tabs"].append(dict(id="hidden", name="extra", root=dict(
+        id="viewer", type="block", content=dict(mod="editor"))))
+    replace(changed)
+    time.sleep(.15)
+    prefix(t, "shift+x")
+    t.wait_for("2 desktop-only")
+    shot(t, "H-space-warning")
+    t.key("y")
+    t.wait_for("future_view")
+    assert hc_doc(s) == changed
+    rename(t, "r", "PRESERVED")
+    children[0]["title"] = "PRESERVED"
+    until(lambda: hc_doc(s) == changed, "rename next to an opaque block")
+    # A second writer swaps the binding mid-rename. No title should leak.
+    prefix(t, "r")
+    t.wait_for("Rename")
+    t.type("BADLABEL")
+    children[0]["content"] = dict(terminal="t3")
+    replace(changed)
+    t.wait_for("Cancelled")
+    t.key("enter")
+    assert hc_doc(s) == changed
+    shot(t, "H-rebound")
+    replace(original)
+    switch(t, "Hseed")
+    t.wait_for("HISTORYEND")
     replace({"future_schema": []})
     t.wait_for("expected spaces array")
     t.wait_for("HISTORYEND")
@@ -721,7 +762,8 @@ def desktop_changes(t, s):
     until(lambda: abs(widths()["t1"] + 2 - 400/w) < 2 and widths()["t3"] > 30, "pixel shares")
     shot(t, "H-pixel")
     version = s.hc("doc.get", name="herdr-app")["version"]
-    args = ["mousemove", "--window", t.window, (24 + round(400/w))*w, 7*h, "mousedown", "1"]
+    divider = t.screen().splitlines()[1].index("┐┌") + 1
+    args = ["mousemove", "--window", t.window, divider*w, 7*h, "mousedown", "1"]
     for x in range(66, 87):
         args += ["mousemove", "--window", t.window, x*w, 7*h]
     t._x(*args, "mouseup", "1")
@@ -796,6 +838,217 @@ def frozen(s):
         assert not worker.is_alive()
 
 
+def frozen_rex(s):
+    import signal
+    print("quiet and frozen Rex", flush=True)
+    with Terminal(s.corral(), cols=114, rows=32) as t:
+        t.wait_for("Rseed")
+        t.wait_for("Hseed")
+        switch(t, "Hseed")
+        n = s.log().count("Connected")
+        start = time.monotonic()
+        i = 0
+        while time.monotonic() - start < 12:
+            s.api("session.set_label", session_id=s.sid, label=f"Busy{i}")
+            i += 1
+            time.sleep(.08)
+        t.wait_for("Busy" + str(i - 1))
+        time.sleep(12)
+        assert s.log().count("Connected") == n and "● rex" in t.screen(), s.log()
+        # Only signal this test's own subprocess. Always resume it for cleanup.
+        start = time.monotonic()
+        s.child.send_signal(signal.SIGSTOP)
+        try:
+            t.wait_for("○ rex", timeout=13)
+            print("Rex offline after", round(time.monotonic()-start, 2), "seconds")
+            line(t, "echo OTHERLIVE")
+            t.wait_for("│OTHERLIVE")
+            shot(t, "R-frozen")
+        finally:
+            s.child.send_signal(signal.SIGCONT)
+        t.wait_for("● rex", timeout=18)
+        detach(t)
+
+
+def raw_input(t, s):
+    """Check byte ordering across paste boundaries, app focus and cached size."""
+    probe = s.root / "raw.py"
+    probe.write_text(r"""import os, sys, termios, tty
+old = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    with open(sys.argv[1], "wb", buffering=0) as f:
+        os.write(1, b"\033[?1004h\033[?2004hRAW-READY\r\n")
+        while True:
+            data = os.read(0, 65536)
+            if b"!" in data:
+                break
+            f.write(data)
+finally:
+    os.write(1,b"\033[?1004l\033[?2004l")
+    termios.tcsetattr(0, termios.TCSANOW, old)
+""")
+    for tag in "HR":
+        print(tag, "raw bytes, focus, hidden resize", flush=True)
+        switch(t, tag + "seed")
+        t.wait_for("HISTORYEND")
+        result = s.root / (tag + ".bin")
+        paste(t, f"python3 {probe} {result}")
+        t.wait_for("RAW-READY")
+        batch = "".join(f"\x1b[200~line{i}\x1b[201~\r" for i in range(30))
+        t._remote("send-text", "--bracketed-paste=disable", "--", batch)
+        until(lambda: len(result.read_bytes()) >= len(batch), "all paste bytes")
+        assert result.read_bytes() == batch.encode(), result.read_bytes()
+        def grid():
+            if tag == "R":
+                v = size(s)
+            else:
+                v = next(b for b in s.hc("terminal.list")["terminals"] if b["address"] == "t1")
+            return (v.get("columns", v.get("cols")), v["rows"])
+        old = grid()
+        prefix(t, "n")
+        t.wait_for("ALTERNATE")
+        t.resize(t.cols - 12, t.rows - 3)
+        time.sleep(.2)
+        assert grid() == old, grid()
+        prefix(t, "p")
+        t.wait_for("RAW-READY")
+        until(lambda: grid() == (t.cols - 26, t.rows - 4), "cached grid on reveal")
+        t.type("Z")
+        until(lambda: result.read_bytes().endswith(b"Z"), "focus bytes delivered")
+        data = result.read_bytes()[len(batch):]
+        print(tag, "focus", data, "grid", grid(), flush=True)
+        assert data == b"\x1b[O\x1b[IZ", data
+        (OUT / (tag + "-input.bin")).write_bytes(result.read_bytes())
+        shot(t, tag + "-focus")
+        t.type("!")
+
+
+def rapid(t, s):
+    for tag in "HR":
+        print(tag, "consecutive edits", flush=True)
+        switch(t, tag + "seed")
+        t.wait_for("HISTORYEND")
+        def count():
+            if tag == "R":
+                return len(s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["blocks"])
+            return len(hc_doc(s)["spaces"][0]["tabs"][0]["root"]["children"])
+        for _ in range(2):
+            prefix(t, "shift+5")
+            until(lambda: count() == 2, "first split")
+            time.sleep(.14)
+            prefix(t, "x")
+            t.wait_for("Close")
+            t.key("y")
+            until(lambda: count() == 1, "first close")
+            start = time.monotonic()
+            time.sleep(.13)
+            prefix(t, "shift+5")
+            until(lambda: count() == 2, "second split", timeout=.7)
+            print(tag, "split after close", round(time.monotonic()-start, 2))
+            time.sleep(.14)
+            prefix(t, "shift+5")
+            until(lambda: count() == 3, "third split")
+            for remaining in (2, 1):
+                time.sleep(.14)
+                prefix(t, "x")
+                t.wait_for("Close")
+                t.key("y")
+                until(lambda: count() == remaining, "consecutive close", timeout=.7)
+        shot(t, tag + "-rapid")
+    until(lambda: len(s.hc("terminal.list")["terminals"]) == 3, "no orphaned shells")
+
+
+def close_on_exit(s):
+    """A slow first shell must not delay the remaining stop requests."""
+    print("close a space then exit during hangup", flush=True)
+    doc = s.hc("doc.get", name="herdr-app")
+    tabs = []
+    for n in range(5):
+        command = "trap '' HUP TERM; echo READY; exec /bin/sleep 20"
+        addr = s.hc("terminal.run", argv=["/bin/sh", "-c", command])["address"]
+        tabs.append(dict(id=f"slow{n}", name="Slow", root=dict(
+            type="block", id=f"child{n}", content=dict(terminal=addr))))
+    doc["value"]["spaces"].append(dict(id="z", name="Killmany", tabs=tabs))
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral(), cols=130, rows=32) as t:
+        t.wait_for("Killmany")
+        t.wait_for("Rseed")
+        switch(t, "Killmany")
+        t.wait_for("READY")
+        prefix(t, "shift+x")
+        t.wait_for("Close")
+        t.key("y")
+        until(lambda: len(hc_doc(s)["spaces"]) == 1, "space removed")
+        detach(t)
+    until(lambda: len(s.hc("terminal.list")["terminals"]) == 3, "all pending stops dispatched")
+
+
+def ui_case(s, check, cols=150):
+    with Terminal(s.corral(), cols=cols, rows=32) as t:
+        try:
+            t.wait_for("Rseed")
+            t.wait_for("Hseed")
+            t.wait_for("Unplaced")
+            check(t, s)
+            detach(t)
+        except BaseException:
+            print(t.screen(), s.log())
+            raise
+
+
+def input_cases(s):
+    ui_case(s, rex_input)
+
+
+def edits(s):
+    ui_case(s, desktop_changes)
+
+
+def focus_cases(s):
+    ui_case(s, raw_input)
+
+
+def rapid_cases(s):
+    ui_case(s, rapid)
+
+
+def live(s):
+    def exercise(t, s):
+        assert size(s, s.ralt)["desired"] == []
+        hidden = s.hc("terminal.list")["terminals"]
+        assert any(b["cols"] == 65 and b["rows"] == 17 for b in hidden)
+        for tag in "HR":
+            terminal_checks(t, s, tag)
+        simultaneous(t, s)
+        heavy(t)
+        mixed_layout(t, s)
+        switch(t, "Unplaced")
+        line(t, "echo UNPLACED")
+        t.wait_for("│UNPLACED")
+        shot(t, "unplaced")
+    ui_case(s, exercise, 114)
+    assert len(s.hc("terminal.list")["terminals"]) == 3
+    assert len(s.api("session.view", session_id=s.sid)["windows"]) == 2
+
+
+def mutations(s):
+    def exercise(t, s):
+        for rex in (False, True):
+            operations(t, s, rex)
+    ui_case(s, exercise, 114)
+
+
+def isolated(check):
+    with private() as s:
+        seed(s)
+        try:
+            check(s)
+        finally:
+            if (s.root / "XDG_STATE_HOME/corral/corral.log").exists():
+                (OUT / (check.__name__ + ".log")).write_text(s.log())
+
+
 def main():
     global OUT
     parser = argparse.ArgumentParser(description=__doc__)
@@ -808,54 +1061,12 @@ def main():
         return
     OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
-    with private() as s:
-        seed(s)
-        try:
-            if args.regressions:
-                with Terminal(s.corral(), cols=150, rows=32) as t:
-                    try:
-                        t.wait_for("Rseed")
-                        t.wait_for("Hseed")
-                        rex_input(t, s)
-                        desktop_changes(t, s)
-                        detach(t)
-                    except BaseException:
-                        print(t.screen(), s.log())
-                        raise
-                frozen(s)
-                print("PASS", OUT)
-                return
-            with Terminal(s.corral(), cols=114, rows=32) as t:
-                try:
-                    t.wait_for("Rseed")
-                    t.wait_for("Hseed")
-                    t.wait_for("Unplaced")
-                    assert size(s, s.ralt)["desired"] == []
-                    hidden = s.hc("terminal.list")["terminals"]
-                    assert any(b["cols"] == 65 and b["rows"] == 17 for b in hidden)
-                    for tag in "HR":
-                        terminal_checks(t, s, tag)
-                    simultaneous(t, s)
-                    for rex in (False, True):
-                        operations(t, s, rex)
-                    heavy(t)
-                    mixed_layout(t, s)
-                    switch(t, "Unplaced")
-                    line(t, "echo UNPLACED")
-                    t.wait_for("│UNPLACED")
-                    shot(t, "unplaced")
-                    detach(t)
-                except BaseException:
-                    print(t.screen())
-                    raise
-            assert len(s.hc("terminal.list")["terminals"]) == 3
-            assert len(s.api("session.view", session_id=s.sid)["windows"]) == 2
-            if args.ssh:
-                localhost_ssh(s)
-            recovery(s)
-        finally:
-            if (s.root / "XDG_STATE_HOME/corral/corral.log").exists():
-                (OUT / "connections.log").write_text(s.log())
+    cases = [frozen_rex, frozen, focus_cases, rapid_cases, input_cases, edits, close_on_exit] if args.regressions else [
+        live, mutations, recovery]
+    if args.ssh:
+        cases.append(localhost_ssh)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(isolated, cases))
     print("PASS", OUT)
 
 

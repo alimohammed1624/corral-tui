@@ -5,8 +5,10 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use corral_herdr as hc;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
     time::Duration,
 };
@@ -62,11 +64,15 @@ impl Driver for Herdr {
             focus: HashMap::new(),
             hidden: HashSet::new(),
             documents: VecDeque::new(),
+            closing: HashSet::new(),
+            cleanup: FuturesUnordered::new(),
             projection: Projection::default(),
             _tunnel: tunnel,
         }))
     }
 }
+
+type Cleanup = tokio::task::JoinHandle<(HashSet<String>, hc::Result<u64>)>;
 
 struct Core {
     name: String,
@@ -79,6 +85,8 @@ struct Core {
     focus: HashMap<String, Id>,
     hidden: HashSet<Id>,
     documents: VecDeque<Arc<hc::Document>>,
+    closing: HashSet<String>,
+    cleanup: FuturesUnordered<Cleanup>,
     projection: Projection,
     _tunnel: Option<corral_rex::Transport>,
 }
@@ -158,17 +166,20 @@ fn extent(layout: &Layout, desired: &HashMap<Id, Size>, row: bool) -> Option<f64
 type Child = (String, f64, Layout);
 impl Projection {
     // Balanced grouping avoids a deep right spine on very wide desktop rows.
-    fn group(&mut self, name: &str, parent: &hc::Node, mut children: Vec<Child>) -> Option<Layout> {
+    fn group(
+        &mut self,
+        name: &str,
+        parent: &hc::Node,
+        binding: u64,
+        mut children: Vec<Child>,
+    ) -> Option<Layout> {
         if children.len() <= 1 {
             return children.pop().map(|(_, _, l)| l);
         }
         let rest = children.split_off(children.len() / 2);
         let sum = |v: &[Child]| v.iter().map(|(_, w, _)| *w).sum::<f64>();
         let ratio = (1000. * sum(&children) / (sum(&children) + sum(&rest))).round() as u16;
-        let id = Id::new(
-            name,
-            format!("split:{}:{}{}", parent.id.len(), parent.id, rest[0].0),
-        );
+        let id = Id::new(name, format!("split:{binding}:{}", rest[0].0));
         let ids = |v: &[Child]| v.iter().map(|(id, _, _)| id.clone()).collect();
         if !matches!(parent.kind, hc::Kind::Stack { .. }) {
             self.dividers.insert(
@@ -190,8 +201,8 @@ impl Projection {
             id,
             axis,
             ratio,
-            first: Box::new(self.group(name, parent, children)?),
-            second: Box::new(self.group(name, parent, rest)?),
+            first: Box::new(self.group(name, parent, binding, children)?),
+            second: Box::new(self.group(name, parent, binding, rest)?),
         })
     }
     fn node(&mut self, core: &Core, tab: &str, node: &hc::Node) -> Option<Layout> {
@@ -244,7 +255,21 @@ impl Projection {
         {
             children.sort_by_key(|(id, _, _)| id != active);
         }
-        self.group(&core.name, node, children)
+        // A drag may be debounced across a desktop edit. Include identity
+        // and topology in the ID, ignoring presentation and size changes.
+        // Compute this once for all dividers in a wide row.
+        let mut binding = DefaultHasher::new();
+        tab.hash(&mut binding);
+        node.visit(&mut |n| {
+            (
+                &n.id,
+                std::mem::discriminant(&n.kind),
+                n.children().len(),
+                n.terminal(),
+            )
+                .hash(&mut binding);
+        });
+        self.group(&core.name, node, binding.finish(), children)
     }
 }
 
@@ -253,9 +278,20 @@ impl Core {
         let mut projection = Projection::default();
         let id = |s: &str| Id::new(&self.name, s);
         let mut sessions = vec![];
+        let mut desktop = HashMap::new();
         for s in &self.model.layout.spaces {
             let mut tabs = vec![];
             for t in &s.tabs {
+                let mut count = 0;
+                t.root.visit(&mut |n| {
+                    if n.is_block() && n.terminal().is_none() {
+                        count += 1;
+                    }
+                });
+                if count > 0 {
+                    desktop.insert(id(&t.id), count);
+                    *desktop.entry(id(&s.id)).or_default() += count;
+                }
                 if let Some(root) = projection.node(self, &t.id, &t.root) {
                     let mut stack = false;
                     t.root
@@ -285,6 +321,9 @@ impl Core {
         }
         let mut tabs = vec![];
         for addr in &self.model.unplaced {
+            if self.closing.contains(addr) {
+                continue;
+            }
             if let Some(t) = self.model.terminals.get(addr).filter(|t| t.state == "live") {
                 let key = id(&format!("unplaced:{addr}"));
                 projection
@@ -325,6 +364,7 @@ impl Core {
         self.hidden.retain(|key| self.desired.contains_key(key));
         tx.send(Event::TreeProblem(self.model.layout_error.clone()))
             .await?;
+        tx.send(Event::DesktopContent(desktop)).await?;
         if let Some(doc) = &self.model.document {
             if self
                 .documents
@@ -382,12 +422,19 @@ impl Core {
     fn binding(&self, key: &Id) -> Result<&(String, Option<String>, String)> {
         self.projection.panes.get(key).context("Pane disappeared")
     }
+    // Check against the document last sent to the UI. The server
+    // may already have rebound the same block by the time a request arrives.
+    async fn editor(&self, target: hc::Target<'_>) -> Result<hc::Editor> {
+        let edit = self.client.edit().await?;
+        edit.verify(self.documents.back().context("Layout unavailable")?, target)?;
+        Ok(edit)
+    }
     async fn close(
         &self,
         target: Target,
         expected: HashSet<Id>,
         version: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<hc::Removal> {
         const REVIEW: &str = "Selection changed, review and try again";
         let (Target::Session(id) | Target::Tab(id) | Target::Pane(id)) = &target;
         ensure!(id.backend == self.name, REVIEW);
@@ -397,7 +444,7 @@ impl Core {
             .find(|d| Some(d.version) == version)
             .context(REVIEW)?;
         let edit = self.client.edit().await?;
-        let layout = hc::Layout::parse(&edit.base().value)?;
+        let layout = hc::Layout::project(&edit.base().value)?;
         let mut actual = HashSet::new();
         match &target {
             Target::Session(_) | Target::Tab(_) => {
@@ -439,13 +486,9 @@ impl Core {
             }
         }
         ensure!(actual == expected, REVIEW);
-        match target {
-            Target::Session(id) => {
-                edit.close_group(hc::Target::Space(&id.local)).await?;
-            }
-            Target::Tab(id) => {
-                edit.close_group(hc::Target::Tab(&id.local)).await?;
-            }
+        let removal = match target {
+            Target::Session(id) => edit.remove_group(hc::Target::Space(&id.local)).await?,
+            Target::Tab(id) => edit.remove_group(hc::Target::Tab(&id.local)).await?,
             Target::Pane(id) => {
                 let (address, block, tab) = self.binding(&id)?;
 
@@ -458,7 +501,7 @@ impl Core {
                         .context("Tab disappeared")?;
                     let (mut count, mut found) = (0, false);
                     t.root.visit(&mut |n| {
-                        if matches!(n.kind, hc::Kind::Block { .. }) {
+                        if n.is_block() {
                             count += 1
                         }
                         found |= n.id == *block && n.terminal() == Some(address);
@@ -466,25 +509,36 @@ impl Core {
                     ensure!(found, "Pane replaced");
                     if count == 1 {
                         edit.verify(shown, hc::Target::Tab(tab)).context(REVIEW)?;
-                        edit.close_group(hc::Target::Tab(tab)).await?;
+                        edit.remove_group(hc::Target::Tab(tab)).await?
                     } else {
-                        edit.close(block).await?;
+                        edit.remove(block).await?
                     }
                 } else {
-                    let mut placed = false;
-                    layout.visit(|n| placed |= n.terminal() == Some(address));
-                    ensure!(!placed, "Terminal is now in the layout");
-                    ensure!(
-                        self.client
-                            .list(false)
-                            .await?
-                            .terminals
-                            .iter()
-                            .any(|t| &t.address == address && t.state == "live"),
-                        REVIEW
-                    );
-                    self.client.kill(address).await?;
+                    edit.unplaced(address)?
                 }
+            }
+        };
+        Ok(removal)
+    }
+
+    async fn resize(&mut self, id: &Id, size: Size) -> Result<()> {
+        if self.hidden.contains(id) {
+            return Ok(());
+        }
+        if let Some(desired) = self.desired.get_mut(id) {
+            *desired = size;
+        }
+        if server::usable(size)
+            && let Some(s) = self.streams.get(id)
+        {
+            if s.size_control() {
+                s.prefer_size(hc::Size {
+                    cols: size.cols,
+                    rows: size.rows,
+                })
+                .await?;
+            } else {
+                s.resize(size.cols, size.rows).await?;
             }
         }
         Ok(())
@@ -539,23 +593,13 @@ impl Core {
             Visibility(id, size) => {
                 if let Some(size) = size {
                     self.hidden.remove(&id);
-                    self.desired.insert(id.clone(), size);
-                    if let Some(s) = self.streams.get(&id) {
-                        if s.size_control() && server::usable(size) {
-                            s.prefer_size(hc::Size {
-                                cols: size.cols,
-                                rows: size.rows,
-                            })
-                            .await?;
-                        }
+                    if self.streams.contains_key(&id) {
+                        self.resize(&id, size).await?;
                     } else {
                         self.attach(id, size, tx).await?;
                     }
                 } else {
-                    self.hidden.insert(id.clone());
-                    if let Some(s) = self.streams.get(&id) {
-                        s.focus(false).await?;
-                    }
+                    self.hidden.insert(id);
                 }
             }
             Detach(id) => {
@@ -569,8 +613,17 @@ impl Core {
                 }
                 let tab = self.binding(&id)?.2.clone();
                 self.focus.insert(tab, id.clone());
-                if let Some(s) = self.streams.get(&id) {
-                    s.focus(true).await?;
+                // Core's FOCUS frame both claims the grid and writes ESC[I.
+                // Claim via RESIZE here. Only FocusReport sends application
+                // focus bytes, including the corresponding ESC[O on hide.
+                if let Some(s) = self.streams.get(&id)
+                    && let Some(size) = self
+                        .desired
+                        .get(&id)
+                        .copied()
+                        .filter(|s| server::usable(*s))
+                {
+                    s.resize(size.cols, size.rows).await?;
                 }
             }
             FocusReport(id, on) => {
@@ -598,27 +651,7 @@ impl Core {
                     s.automatic_input(&data).await?;
                 }
             }
-            Resize(id, size) => {
-                if self.hidden.contains(&id) {
-                    return Ok(());
-                }
-                if let Some(desired) = self.desired.get_mut(&id) {
-                    *desired = size;
-                }
-                if server::usable(size)
-                    && let Some(s) = self.streams.get(&id)
-                {
-                    if s.size_control() {
-                        s.prefer_size(hc::Size {
-                            cols: size.cols,
-                            rows: size.rows,
-                        })
-                        .await?;
-                    } else {
-                        s.resize(size.cols, size.rows).await?;
-                    }
-                }
-            }
+            Resize(id, size) => self.resize(&id, size).await?,
             CreateSession => {
                 let name = format!("space {}", self.model.layout.spaces.len() + 1);
                 self.client
@@ -639,8 +672,7 @@ impl Core {
                     cwd: Some(space.folder.clone()).filter(|s| !s.is_empty()),
                     ..Default::default()
                 };
-                self.client
-                    .edit()
+                self.editor(hc::Target::Space(&id.local))
                     .await?
                     .create_tab(&space.id, "shell", run)
                     .await?;
@@ -657,8 +689,7 @@ impl Core {
                     Axis::Columns => hc::Axis::Row,
                     Axis::Rows => hc::Axis::Column,
                 };
-                self.client
-                    .edit()
+                self.editor(hc::Target::Pane(block))
                     .await?
                     .split(
                         block,
@@ -678,21 +709,29 @@ impl Core {
                         hc::Target::Pane(self.binding(id)?.1.as_deref().context("No layout block")?)
                     }
                 };
-                self.client.edit().await?.rename(target, &label).await?;
+                self.editor(target).await?.rename(target, &label).await?;
             }
             Close {
                 target,
                 expected,
                 version,
-            } => self.close(target, expected, version).await?,
+            } => {
+                let removal = self.close(target, expected, version).await?;
+                let addresses = removal.addresses().clone();
+                self.closing.extend(addresses.iter().cloned());
+                // A shell can take seconds to handle HUP. Keep serving edits
+                // and hide pending stops from the synthetic Unplaced group.
+                self.cleanup.push(tokio::spawn(
+                    async move { (addresses, removal.finish().await) },
+                ));
+            }
             Divider(id, ratio) => {
                 let d = self
                     .projection
                     .dividers
                     .get(&id)
                     .context("Divider disappeared")?;
-                self.client
-                    .edit()
+                self.editor(hc::Target::Pane(&d.parent))
                     .await?
                     .resize_pixels(&d.parent, &d.left, &d.right, ratio, d.pixels)
                     .await?;
@@ -743,12 +782,34 @@ impl Core {
         loop {
             tokio::select! {
                 r=requests.recv(rx)=>{
-                    let Some(req)=r else{return Ok(())};
+                    let Some(req)=r else{
+                        // main bounds shutdown. Keep our event sender alive
+                        // until pending stop RPCs have had a chance to run.
+                        while self.cleanup.next().await.is_some() {}
+                        return Ok(())
+                    };
                     if matches!(req,Request::Reconnect){return Ok(())}
                     if matches!(req,Request::Attach(..)|Request::Resize(..)|Request::Visibility(_,Some(_))){
                         publish.get_or_insert(Instant::now()+Duration::from_millis(30));
                     }
-                    if let Err(e)=self.request(req,tx).await {tx.send(Event::Error(e.to_string())).await?;}
+                    let edit=matches!(req, Request::CreateSession | Request::CreateTab(_)
+                        | Request::Split(..) | Request::Close{..} | Request::Rename(..)
+                        | Request::Divider(..));
+                    if let Err(e)=self.request(req,tx).await {
+                        tx.send(Event::Error(e.to_string())).await?;
+                    } else if edit {
+                        self.model.reload(&self.client).await?;
+                        self.publish(tx).await?;
+                        publish=None;
+                    }
+                }
+                Some(done)=self.cleanup.next(), if !self.cleanup.is_empty()=>{
+                    let (addresses,result)=done?;
+                    self.closing.retain(|a|!addresses.contains(a));
+                    if let Err(e)=result {tx.send(Event::Error(e.to_string())).await?;}
+                    self.model.reload(&self.client).await?;
+                    self.publish(tx).await?;
+                    publish=None;
                 }
                 _=sleep_until(publish.unwrap_or_else(Instant::now)), if publish.is_some()=>{
                     self.publish(tx).await?;

@@ -302,7 +302,11 @@ def servers():
                         value=good,
                     )
                     until(lambda: "expected spaces array" not in t.screen(), "tree recovery")
-                    t.key("q")
+                    t.key("esc", "q")
+                    time.sleep(0.15)
+                    assert "No terminal tabs" in t.screen()
+                    assert "q to quit" not in t.screen()
+                    prefix(t, "d")
                     until(
                         lambda: (
                             t.server.poll() is not None or not Path(t.env["HOME"], "control").exists()

@@ -18,7 +18,7 @@ async-trait = "0.1"
 base64 = "0.22"
 bitflags = "2"
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.29", features = ["event-stream"] }
+crossterm = "0.29"
 flate2 = "1"
 futures-util = "0.3"
 nix = { version = "0.31", features = ["poll"] }
@@ -26,6 +26,7 @@ png = "0.18"
 portable-pty = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "underline-color"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "time"] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "signal", "time", "net"] }
 toml = "1"
+unicode-properties = "0.1"
 unicode-width = "0.2"

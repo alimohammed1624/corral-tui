@@ -25,6 +25,8 @@ pub struct Server {
     loaded: bool,
     version: Option<u64>,
     next_version: Option<u64>,
+    desktop: HashMap<Id, usize>,
+    next_desktop: HashMap<Id, usize>,
     problem: Option<String>,
     limits: HashMap<Id, Cap>,
 }
@@ -54,12 +56,19 @@ impl Server {
 struct Confirmation {
     target: Target,
     label: String,
+    desktop: usize,
     expected: HashSet<Id>,
     version: Option<u64>,
 }
 impl Confirmation {
     fn valid(&self, tree: &[Session]) -> bool {
         self.target.terminals(tree).as_ref() == Some(&self.expected)
+    }
+    fn desktop_count(target: &Target, server: &Server) -> usize {
+        let id = match target {
+            Target::Session(id) | Target::Tab(id) | Target::Pane(id) => id,
+        };
+        server.desktop.get(id).copied().unwrap_or_default()
     }
 }
 fn target_name<'a>(target: &Target, tree: &'a [Session]) -> Option<&'a str> {
@@ -95,14 +104,7 @@ struct Capture {
 impl Capture {
     fn report(&self, event: MouseEvent) -> Vec<u8> {
         let coord = |n: u16, start: u16, extent: u16, offset: u16| {
-            let max = if self.mode.sgr_mouse {
-                u16::MAX
-            } else if self.mode.utf8_mouse {
-                2015
-            } else {
-                223
-            };
-            (n.saturating_sub(start).min(extent - 1) + 1 + offset).min(max)
+            n.saturating_sub(start).min(extent - 1) + 1 + offset
         };
         input::mouse(
             event,
@@ -132,13 +134,17 @@ pub struct App {
     pub cursor: Option<Cursor>,
     pub clipboard: Option<String>,
     pub quit: bool,
+    quit_hint: bool,
     pub dirty: bool,
     pub kitty: bool,
     pub cell: (u16, u16),
     pub local_demo: bool,
     prefix: char,
     pending: bool,
-    forwarded: HashSet<K>,
+    forwarded: HashSet<u32>,
+    pub enhanced_keyboard: bool,
+    legacy_guard: Option<(u32, u8, Instant)>,
+    paste: Option<(usize, Id, bool)>,
     sidebar: u16,
     hide_sidebar: bool,
     zoom: bool,
@@ -165,6 +171,8 @@ impl App {
                 loaded: false,
                 version: None,
                 next_version: None,
+                desktop: HashMap::new(),
+                next_desktop: HashMap::new(),
                 problem: None,
                 limits: HashMap::new(),
             })
@@ -184,6 +192,7 @@ impl App {
             cursor: None,
             clipboard: None,
             quit: false,
+            quit_hint: false,
             dirty: true,
             kitty: false,
             cell: (8, 16),
@@ -191,6 +200,9 @@ impl App {
             prefix,
             pending: false,
             forwarded: HashSet::new(),
+            enhanced_keyboard: false,
+            legacy_guard: None,
+            paste: None,
             sidebar,
             hide_sidebar: false,
             zoom: false,
@@ -264,10 +276,10 @@ impl App {
                 .find(|s| s.tabs.is_empty() && Some(&s.id) == self.focus.as_ref())
         })
     }
-    pub fn report_all_keys(&self) -> bool {
-        !self.pending
-            && matches!(self.overlay, Overlay::None)
-            && self.screen().is_some_and(|s| s.modes().keyboard & 8 != 0)
+    fn can_quit_empty(&self) -> bool {
+        self.servers
+            .iter()
+            .all(|s| matches!(s.connection, Connection::Disconnected(_)))
     }
     fn screen(&self) -> Option<&Screen> {
         self.screens.get(self.focus.as_ref()?)
@@ -354,10 +366,15 @@ impl App {
                     if self.waiting == Some(i) {
                         self.waiting = None;
                     }
+                    if self.paste_backend() == Some(i) {
+                        self.paste = None
+                    }
                     self.servers[i].problem = None;
                     self.servers[i].loaded = false;
                     self.servers[i].version = None;
                     self.servers[i].next_version = None;
+                    self.servers[i].desktop.clear();
+                    self.servers[i].next_desktop.clear();
                     if self.active == i || matches!(self.overlay, Overlay::Switch(..)) {
                         self.cancel_overlay("Backend disconnected");
                     }
@@ -390,6 +407,7 @@ impl App {
                     }
                 }
             }
+            Event::DesktopContent(counts) => self.servers[i].next_desktop = counts,
             Event::TreeVersion(v) => self.servers[i].next_version = Some(v),
             Event::Tree(sessions) => {
                 if self.active == i {
@@ -426,6 +444,7 @@ impl App {
                 server.sessions = sessions;
                 server.loaded = true;
                 server.version = server.next_version.take();
+                server.desktop = std::mem::take(&mut server.next_desktop);
                 let panes: Vec<_> = server.panes().map(|p| p.id.clone()).collect();
                 if panes.iter().any(|id| id.backend != server.host.id) {
                     server.sessions.clear();
@@ -434,6 +453,13 @@ impl App {
                 }
                 for id in prev.iter().filter(|id| !panes.contains(id)) {
                     self.screens.remove(id);
+                    if self
+                        .paste
+                        .as_ref()
+                        .is_some_and(|(_, target, _)| target == id)
+                    {
+                        self.paste = None
+                    }
                     self.hidden.retain(|p| p != id);
                     if self.attached.remove(id).is_some() {
                         self.outbox.push((i, Request::Detach(id.clone())))
@@ -525,7 +551,15 @@ impl App {
         if !bytes.is_empty()
             && let Some(id) = self.focus.clone()
         {
-            self.request(Cap::INPUT, Request::Input(id, bytes))
+            if let Some((i, Request::Input(target, data))) = self.outbox.last_mut()
+                && *i == self.active
+                && target == &id
+                && data.len() + bytes.len() <= 65536
+            {
+                data.extend(bytes);
+            } else {
+                self.request(Cap::INPUT, Request::Input(id, bytes))
+            }
         }
     }
     fn cycle(&mut self, delta: isize, panes: bool) {
@@ -565,7 +599,9 @@ impl App {
             let label = target_name(&target, &server.sessions)
                 .unwrap_or_default()
                 .to_owned();
+            let desktop = Confirmation::desktop_count(&target, server);
             self.overlay = Overlay::Confirm(Confirmation {
+                desktop,
                 target,
                 label,
                 expected,
@@ -583,16 +619,6 @@ impl App {
     fn command(&mut self, key: KeyEvent) {
         self.pending = false;
         let focus = self.focus.clone().filter(|_| self.current().is_some());
-        if is_prefix(key, self.prefix) {
-            if let Some(s) = self.screen() {
-                let data = input::key(key, s.modes());
-                if s.modes().keyboard & 2 != 0 {
-                    self.forwarded.insert(key.code);
-                }
-                self.send(data);
-            }
-            return;
-        }
         match key.code {
             K::Char('d' | 'q') => self.quit = true,
             K::Char('?') | K::F(1) => self.overlay = Overlay::Help,
@@ -764,9 +790,15 @@ impl App {
             Overlay::Help if !matches!(k, K::Esc | K::Enter | K::Char('q' | '?')) => {
                 self.overlay = Overlay::Help
             }
-            Overlay::Confirm(prompt) if matches!(k, K::Char('y' | 'Y')) => {
+            Overlay::Confirm(prompt) if k == K::Char('y') => {
                 if !prompt.valid(&self.servers[self.active].sessions) {
                     self.overlay = Overlay::Cancelled("Close target changed or disappeared");
+                    return;
+                }
+                if prompt.desktop
+                    != Confirmation::desktop_count(&prompt.target, &self.servers[self.active])
+                {
+                    self.notice("Desktop content changed, review and try again");
                     return;
                 }
                 let Confirmation {
@@ -883,8 +915,10 @@ impl App {
                 kind: M::Up(capture.button),
                 ..capture.last
             });
-            self.outbox
-                .push((self.active, Request::Pointer(capture.id, data)));
+            if !data.is_empty() {
+                self.outbox
+                    .push((self.active, Request::Pointer(capture.id, data)));
+            }
         }
     }
     fn mouse(&mut self, event: MouseEvent) {
@@ -988,7 +1022,9 @@ impl App {
                     last: event,
                 };
                 let data = capture.report(event);
-                self.capture = Some(capture);
+                if !data.is_empty() {
+                    self.capture = Some(capture);
+                }
                 data
             } else {
                 input::mouse(
@@ -1020,69 +1056,145 @@ impl App {
             }
         }
     }
-    pub fn input(&mut self, event: Input) {
+    pub fn paste_backend(&self) -> Option<usize> {
+        self.paste.as_ref().map(|(i, _, _)| *i)
+    }
+    pub fn outer(&mut self, event: input::Outer) {
+        use input::Outer;
         self.dirty = true;
-        // A cancellation is modal. Keystrokes already in flight (including
-        // releases and paste) must not become input to a newly focused PTY.
-        if matches!(self.overlay, Overlay::Cancelled(_)) {
-            if matches!(
-                event,
-                Input::Key(KeyEvent {
-                    kind: KeyEventKind::Press,
-                    code: K::Esc | K::Enter,
-                    ..
-                })
-            ) {
-                self.overlay = Overlay::None;
-                self.quit =
-                    self.local_demo && self.servers.iter().all(|s| s.panes().next().is_none());
+        match event {
+            Outer::Key(k) => self.handle_key(k),
+            Outer::Event(e) => self.input(e),
+            Outer::PasteStart => {
+                self.paste = None;
+                if matches!(self.overlay, Overlay::None)
+                    && !self.pending
+                    && self.supports(Cap::INPUT)
+                    && let (Some(id), Some(screen)) = (self.focus.clone(), self.screen())
+                {
+                    let bracket = screen.modes().bracketed_paste;
+                    self.paste = Some((self.active, id, bracket));
+                    if bracket {
+                        self.send(b"\x1b[200~".to_vec())
+                    }
+                }
+            }
+            Outer::Paste(text) => {
+                if let Some((i, id, bracket)) = &self.paste {
+                    let data = if *bracket {
+                        text.replace(['\x1b', '\u{9b}'], "").into_bytes()
+                    } else {
+                        input::paste(&text, Modes::default())
+                    };
+                    if !data.is_empty() {
+                        self.outbox.push((*i, Request::Input(id.clone(), data)))
+                    }
+                } else if let Overlay::Switch(s, _) | Overlay::Rename(_, s) = &mut self.overlay {
+                    s.extend(clean(&text).chars().take(200usize.saturating_sub(s.len())));
+                }
+            }
+            Outer::PasteEnd => {
+                if let Some((i, id, true)) = self.paste.take() {
+                    self.outbox
+                        .push((i, Request::Input(id, b"\x1b[201~".to_vec())))
+                }
+            }
+        }
+    }
+    fn handle_key(&mut self, key: input::Key) {
+        // Only a fresh press can transfer ownership. In particular a repeat
+        // following an Enter that dismissed an overlay is never a new key.
+        if key.kind != KeyEventKind::Press {
+            let owned = if key.kind == KeyEventKind::Release {
+                self.forwarded.remove(&key.number)
+            } else {
+                self.forwarded.contains(&key.number)
+            };
+            if owned && let Some(s) = self.screen() {
+                self.send(key.encode(s.modes()))
             }
             return;
         }
-        match event {
-            Input::Key(key) => {
-                if matches!(key.code, K::Modifier(_))
-                    && (self.pending || !matches!(self.overlay, Overlay::None))
-                {
-                    return;
+        self.forwarded.remove(&key.number);
+        let legacy = !self.enhanced_keyboard && !key.enhanced;
+        if let Some((number, mods, at)) = self.legacy_guard.take()
+            && legacy
+            && key.number == number
+            && key.modifiers == mods
+            && at.elapsed() < Duration::from_millis(650)
+        {
+            self.legacy_guard = Some((number, mods, Instant::now()));
+            return;
+        }
+        let shortcut = key.ui(true);
+        if key.modifier_only() && (self.pending || !matches!(self.overlay, Overlay::None)) {
+            return;
+        }
+        if !matches!(self.overlay, Overlay::None) {
+            match self.overlay {
+                Overlay::Cancelled(_) => {
+                    if shortcut.modifiers.is_empty() && matches!(shortcut.code, K::Esc | K::Enter) {
+                        self.overlay = Overlay::None
+                    }
                 }
-                if key.kind == KeyEventKind::Release {
-                    if self.forwarded.remove(&key.code)
-                        && let Some(s) = self.screen()
+                Overlay::Confirm(_) => {
+                    if shortcut.modifiers.is_empty()
+                        && matches!(shortcut.code, K::Char('y' | 'n') | K::Esc)
                     {
-                        self.send(input::key(key, s.modes()));
+                        self.overlay_key(shortcut.code)
                     }
-                    return;
                 }
-                self.forwarded.remove(&key.code);
-                if !matches!(self.overlay, Overlay::None) {
-                    self.overlay_key(key.code)
-                } else if self.pending {
-                    self.command(key)
-                } else if is_prefix(key, self.prefix) {
-                    self.pending = true;
-                    self.message = None
-                } else if self.current().is_none() && matches!(key.code, K::Char('q') | K::Esc) {
-                    self.quit = true
-                } else if let Some(s) = self.focused_mut() {
-                    s.bottom();
-                    let bytes = input::key(key, s.modes());
-                    if s.modes().keyboard & 2 != 0 {
-                        self.forwarded.insert(key.code);
+                Overlay::Rename(..) | Overlay::Switch(..) => {
+                    if key.text.is_empty() {
+                        self.overlay_key(key.ui(false).code)
+                    } else {
+                        for c in key.text.chars() {
+                            self.overlay_key(K::Char(c))
+                        }
                     }
-                    self.send(bytes)
                 }
+                _ => self.overlay_key(shortcut.code),
             }
-            Input::Mouse(event) => self.mouse(event),
-            Input::Paste(text) => match &mut self.overlay {
-                Overlay::Switch(s, _) | Overlay::Rename(_, s) => s.push_str(&clean(&text)),
-                Overlay::None => {
-                    if let Some(s) = self.screen() {
-                        self.send(input::paste(&text, s.modes()))
-                    }
+        } else if self.pending && !is_prefix(shortcut, self.prefix) {
+            self.command(shortcut)
+        } else if !self.pending && is_prefix(shortcut, self.prefix) {
+            self.pending = true;
+            self.message = None;
+            return;
+        } else if self.quit_hint
+            && self.can_quit_empty()
+            && shortcut.code == K::Char('q')
+            && shortcut.modifiers.is_empty()
+        {
+            self.quit = true
+        } else {
+            self.pending = false;
+            if let Some(s) = self.focused_mut() {
+                s.bottom();
+                let modes = s.modes();
+                if (self.enhanced_keyboard || key.enhanced || modes.keyboard & 2 != 0)
+                    && self.forwarded.len() < 256
+                {
+                    self.forwarded.insert(key.number);
                 }
-                _ => {}
-            },
+                self.send(key.encode(modes));
+            }
+            return;
+        }
+        if legacy && matches!(self.overlay, Overlay::None) {
+            self.legacy_guard = Some((key.number, key.modifiers, Instant::now()));
+        }
+    }
+    pub fn input(&mut self, event: Input) {
+        self.dirty = true;
+        match event {
+            Input::Key(key) => self.handle_key(key.into()),
+            Input::Mouse(event) => self.mouse(event),
+            Input::Paste(text) => {
+                self.outer(input::Outer::PasteStart);
+                self.outer(input::Outer::Paste(text));
+                self.outer(input::Outer::PasteEnd);
+            }
             Input::FocusGained => self.focus_event(true),
             Input::FocusLost => {
                 self.release_pointer();

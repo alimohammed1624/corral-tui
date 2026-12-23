@@ -16,7 +16,37 @@ use alacritty_terminal::{
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::{cell::RefCell, rc::Rc, time::Instant};
-use unicode_width::UnicodeWidthStr;
+use unicode_properties::{GeneralCategoryGroup, UnicodeEmoji, UnicodeGeneralCategory};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Terminal columns belong to the cluster's base. Summing the widths of
+/// spacing marks or conjunct consonants overcounts many Indic graphemes.
+pub(crate) fn cell_width(text: &str) -> usize {
+    let mut chars = text.chars();
+    let Some(base) = chars.next() else { return 0 };
+    if ('\u{1f1e6}'..='\u{1f1ff}').contains(&base) {
+        return 2;
+    }
+    if let Some(vs @ ('\u{fe0e}' | '\u{fe0f}')) = chars.next() {
+        if vs == '\u{fe0e}' && base.is_emoji_char() {
+            return 1;
+        }
+        return text[..base.len_utf8() + vs.len_utf8()].width().clamp(1, 2);
+    }
+    base.width().unwrap_or(0)
+}
+// Some spacing marks (notably Myanmar vowel signs) have a UAX #29
+// boundary but still occupy the preceding cell in Kitty.
+fn single_cluster(text: &str) -> bool {
+    Span::raw(text)
+        .styled_graphemes(Style::default())
+        .skip(1)
+        .all(|g| {
+            g.symbol
+                .chars()
+                .all(|c| c.general_category_group() == GeneralCategoryGroup::Mark)
+        })
+}
 
 impl Dimensions for Size {
     fn screen_lines(&self) -> usize {
@@ -331,6 +361,21 @@ impl Screen {
             bytes = &bytes[n..];
         }
     }
+    // Reuse the VT's insert-mode, margins, autowrap and scrolling rules
+    // when a cluster needs two columns but its leading scalar took one.
+    fn reserve_wide(&mut self) -> Option<Point> {
+        self.text("界".as_bytes());
+        let grid = self.term.grid();
+        let mut start = grid.cursor.point;
+        start.column.0 = start
+            .column
+            .0
+            .saturating_sub(if grid.cursor.input_needs_wrap { 1 } else { 2 });
+        grid[start]
+            .flags
+            .contains(Flags::WIDE_CHAR)
+            .then_some(start)
+    }
     fn extend_cluster(&mut self, c: char) -> bool {
         if self.parser.sync_timeout().sync_timeout().is_some() {
             return false;
@@ -351,17 +396,32 @@ impl Screen {
         let mut symbol = prev.c.to_string();
         symbol.extend(extra);
         symbol.push(c);
-        if Span::raw(&symbol)
-            .styled_graphemes(Style::default())
-            .count()
-            != 1
-        {
+        if !single_cluster(&symbol) {
             return false;
         }
-        if extra.len() == 32 {
+        if extra.len() >= 64 {
+            // Bound malicious combining runs, marking truncation visibly.
+            if extra.len() == 64 {
+                self.term.grid_mut()[point].push_zerowidth('�')
+            }
             return true;
         }
-        if symbol.width() == 2 && !prev.flags.contains(Flags::WIDE_CHAR) {
+        let width = cell_width(&symbol);
+        if width == 1 && prev.flags.contains(Flags::WIDE_CHAR) {
+            // Text-presentation VS15 releases the second cell, including
+            // when the wide glyph just filled the last column.
+            let grid = self.term.grid_mut();
+            let mut spacer = point;
+            spacer.column.0 += 1;
+            if spacer.column.0 < grid.columns()
+                && grid[spacer].flags.contains(Flags::WIDE_CHAR_SPACER)
+            {
+                grid[point].flags.remove(Flags::WIDE_CHAR);
+                grid[spacer].flags.remove(Flags::WIDE_CHAR_SPACER);
+                grid.cursor.point = spacer;
+                grid.cursor.input_needs_wrap = false;
+            }
+        } else if width == 2 && !prev.flags.contains(Flags::WIDE_CHAR) {
             // VS16, regional indicators and keycaps can promote a narrow
             // base. Let the normal wide-cell path handle wrapping and insert
             // mode, then replace its lead cell with the original cluster.
@@ -369,18 +429,11 @@ impl Screen {
             let cursor = &mut self.term.grid_mut().cursor;
             cursor.point = point;
             cursor.input_needs_wrap = false;
-            self.text("界".as_bytes());
-            let grid = self.term.grid_mut();
-            let mut start = grid.cursor.point;
-            start.column.0 = start
-                .column
-                .0
-                .saturating_sub(if grid.cursor.input_needs_wrap { 1 } else { 2 });
-            if !grid[start].flags.contains(Flags::WIDE_CHAR) {
+            let Some(start) = self.reserve_wide() else {
                 return true;
-            }
+            };
             cell.flags.insert(Flags::WIDE_CHAR);
-            grid[start] = cell;
+            self.term.grid_mut()[start] = cell;
             point = start;
         }
         self.term.grid_mut()[point].push_zerowidth(c);
@@ -397,9 +450,16 @@ impl Screen {
                 if let Some(c) = observe.1
                     && !c.is_ascii()
                     && chunk == c.encode_utf8(&mut [0; 4]).as_bytes()
-                    && self.extend_cluster(c)
                 {
-                    continue;
+                    if self.extend_cluster(c) {
+                        continue;
+                    }
+                    if ('\u{1f1e6}'..='\u{1f1ff}').contains(&c) && c.width() != Some(2) {
+                        if let Some(start) = self.reserve_wide() {
+                            self.term.grid_mut()[start].c = c
+                        }
+                        continue;
+                    }
                 }
                 if let Some(effect) = observe.0 {
                     self.text(&chunk[..n - 1]);
@@ -634,7 +694,9 @@ impl Screen {
                 .zip(run.cells)
             {
                 cell.text = clean(&cell.text);
-                if cell.text.width() > 2 || cell.text.contains('\u{10eeee}') {
+                if (!cell.text.is_empty() && !single_cluster(&cell.text))
+                    || cell.text.contains('\u{10eeee}')
+                {
                     cell.text = "�".into()
                 }
                 *dest = cell;
@@ -701,7 +763,7 @@ impl Screen {
                     .iter()
                     .copied()
                     .filter(|&c| crate::printable(c))
-                    .take(32),
+                    .take(65),
             )
         }
         if c.c == '\u{10eeee}' {
@@ -774,7 +836,7 @@ impl Screen {
             } else {
                 &cell.text
             });
-            x += if cell.text.width() == 2 { 2 } else { 1 };
+            x += if cell_width(&cell.text) == 2 { 2 } else { 1 };
         }
         text.trim_end().to_string()
     }

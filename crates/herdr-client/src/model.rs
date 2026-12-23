@@ -65,6 +65,19 @@ impl Model {
         self.index();
         Ok(())
     }
+    /// Immediately reflect a local edit without replacing the subscription
+    /// or skipping queued lifecycle events (in particular, restarts).
+    pub async fn reload(&mut self, c: &Client) -> Result<()> {
+        self.terminals = c
+            .list(false)
+            .await?
+            .terminals
+            .into_iter()
+            .map(|t| (t.address.clone(), Arc::new(t)))
+            .collect();
+        self.refresh(c).await
+    }
+
     fn index(&mut self) {
         let mut refs = HashSet::new();
         self.layout.visit(|node| {

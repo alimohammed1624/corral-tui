@@ -112,7 +112,13 @@ pub fn spans(children: &[&Node], available: f64) -> Vec<f64> {
     out
 }
 
+const BLOCK_KEYS: [&str; 5] = ["terminal", "mod", "tab", "context", "agent"];
+
 impl Node {
+    /// Desktop leaves, including content another client understands.
+    pub fn is_block(&self) -> bool {
+        matches!(self.kind, Kind::Block { .. } | Kind::Unknown)
+    }
     pub fn children(&self) -> &[Node] {
         match &self.kind {
             Kind::Row { children } | Kind::Column { children } | Kind::Stack { children, .. } => {
@@ -128,11 +134,18 @@ impl Node {
             None
         }
     }
+    fn opaque(&self) -> bool {
+        match &self.kind {
+            Kind::Unknown => true,
+            Kind::Block { content } => !BLOCK_KEYS.iter().any(|key| content.get(*key).is_some()),
+            _ => false,
+        }
+    }
     fn validate(&self, ids: &mut HashSet<String>, strict: bool) -> Result<()> {
         unique(ids, &self.id)?;
         if let Kind::Block { content } = &self.kind {
             let mut found = false;
-            for key in ["terminal", "mod", "tab", "context", "agent"] {
+            for key in BLOCK_KEYS {
                 if let Some(v) = content.get(key) {
                     if found || v.as_str().is_none_or(str::is_empty) {
                         return Err(invalid("ambiguous or invalid block"));
@@ -310,7 +323,7 @@ pub struct Editor {
 impl Client {
     pub async fn edit(&self) -> Result<Editor> {
         let base = self.doc_get(LAYOUT).await?;
-        Layout::parse(&base.value)?;
+        Layout::project(&base.value)?;
         Ok(Editor {
             client: self.clone(),
             base,
@@ -343,12 +356,13 @@ impl Editor {
     async fn apply(mut self, edit: impl Fn(&mut Value, &Layout) -> Result<()>) -> Result<u64> {
         for attempt in 0..8 {
             let mut doc = self.base.value;
-            let layout = Layout::parse(&doc)?;
+            let layout = Layout::project(&doc)?;
             if doc.is_null() {
                 doc = json!({"spaces":[]});
             }
+            let protected = opaque_nodes(&doc, &layout);
             edit(&mut doc, &layout)?;
-            Layout::parse(&doc)?;
+            protect(protected, &doc, &Layout::project(&doc)?)?;
             match self.client.doc_set(LAYOUT, &doc, self.base.version).await {
                 Err(e) if e.is_conflict() && attempt < 7 => {
                     self.base = self.client.doc_get(LAYOUT).await?
@@ -360,7 +374,9 @@ impl Editor {
     }
 
     pub async fn rename(self, target: Target<'_>, name: &str) -> Result<u64> {
+        let selected = self.selection(target)?;
         self.apply(|doc, layout| {
+            selected.check(doc, layout, target)?;
             let field = if matches!(target, Target::Pane(_)) {
                 "title"
             } else {
@@ -399,12 +415,16 @@ impl Editor {
         .await
     }
 
-    pub async fn create_tab(self, space: &str, name: &str, run: Run) -> Result<Created> {
-        let layout = Layout::parse(&self.base.value)?;
-        layout.path(Target::Space(space))?;
+    pub async fn create_tab(mut self, space: &str, name: &str, run: Run) -> Result<Created> {
+        let layout = Layout::project(&self.base.value)?;
+        let identity = space_identity(&self.base.value, &layout.path(Target::Space(space))?)?;
+        self.base = self.client.doc_get(LAYOUT).await?;
         let tab = fresh();
         let tab_id = tab.clone();
         self.place(space.into(), tab, run, |doc, layout, block| {
+            if space_identity(doc, &layout.path(Target::Space(space))?)? != identity {
+                return Err(invalid("space replaced"));
+            }
             let s = target_mut(doc, layout, Target::Space(space))?;
             array(&mut s["tabs"])?.push(json!({"id":tab_id,"name":name,
                 "root":{"id":tab_id,"type":"row","children":[block]}}));
@@ -414,7 +434,7 @@ impl Editor {
     }
 
     pub async fn split(mut self, pane: &str, axis: Axis, run: Run) -> Result<Created> {
-        let layout = Layout::parse(&self.base.value)?;
+        let layout = Layout::project(&self.base.value)?;
         let (space, tab) = layout
             .spaces
             .iter()
@@ -425,16 +445,8 @@ impl Editor {
                     .map(|t| (s.id.clone(), t.id.clone()))
             })
             .ok_or_else(|| invalid("pane missing"))?;
-        let path = layout.path(Target::Pane(pane))?;
-        let original = &self
-            .base
-            .value
-            .pointer(&path)
-            .ok_or_else(|| invalid("pane missing"))?["content"];
-        if original.is_null() {
-            return Err(invalid("expected block"));
-        }
-        let address = original["terminal"].clone();
+        let selected = selection(&self.base.value, &layout, Target::Pane(pane))?;
+        selected.terminal()?;
         // Refresh held editors before starting a process. A concurrent edit
         // *after* this check still has to pass the CAS retry below.
         self.base = self.client.doc_get(LAYOUT).await?;
@@ -445,12 +457,7 @@ impl Editor {
         };
         self.place(space, tab, run, |doc, layout, mut block| {
             let path = layout.path(Target::Pane(pane))?;
-            let node = doc
-                .pointer_mut(&path)
-                .ok_or_else(|| invalid("pane missing"))?;
-            if node["type"] != "block" || node["content"]["terminal"] != address {
-                return Err(invalid("pane replaced"));
-            }
+            selected.check(doc, layout, Target::Pane(pane))?;
             if let Some((parent, index)) = path.rsplit_once("/children/")
                 && let Some(parent) = doc.pointer_mut(parent)
                 && parent["type"] == kind
@@ -496,16 +503,17 @@ impl Editor {
             .or_insert_with(|| "0".into());
         let pane = fresh();
         let mut trial = self.base.value.clone();
-        let layout = Layout::parse(&trial)?;
+        let layout = Layout::project(&trial)?;
         if trial.is_null() {
             trial = json!({"spaces":[]});
         }
+        let protected = opaque_nodes(&trial, &layout);
         insert(
             &mut trial,
             &layout,
             json!({"id":pane,"type":"block","content":{"terminal":"pending"}}),
         )?;
-        Layout::parse(&trial)?;
+        protect(protected, &trial, &Layout::project(&trial)?)?;
         let terminal = self.client.run(&run).await?.address;
         let version = self
             .apply(|doc, layout| {
@@ -533,10 +541,15 @@ impl Editor {
     /// unrelated changes, but never silently expand a destructive selection.
     /// A failed kill leaves a discoverable unplaced terminal.
     pub async fn close_group(self, target: Target<'_>) -> Result<u64> {
+        self.remove_group(target).await?.finish().await
+    }
+
+    /// Commit the document first. The caller must run Removal::finish.
+    pub async fn remove_group(self, target: Target<'_>) -> Result<Removal> {
         if matches!(target, Target::Pane(_)) {
             return Err(invalid("expected tab or space"));
         }
-        let layout = Layout::parse(&self.base.value)?;
+        let layout = Layout::project(&self.base.value)?;
         let selected = selection(&self.base.value, &layout, target)?;
         let mut addresses = HashSet::new();
         for space in &layout.spaces {
@@ -560,27 +573,46 @@ impl Editor {
                 let (parent, index) = path
                     .rsplit_once('/')
                     .ok_or_else(|| invalid("missing parent"))?;
-                let items = array(
-                    doc.pointer_mut(parent)
-                        .ok_or_else(|| invalid("missing group"))?,
-                )?;
-                items.remove(
-                    index
-                        .parse::<usize>()
-                        .map_err(|_| invalid("invalid index"))?,
-                );
+                let i = index
+                    .parse::<usize>()
+                    .map_err(|_| invalid("invalid index"))?;
+                let (owner, key) = parent
+                    .rsplit_once('/')
+                    .ok_or_else(|| invalid("missing group"))?;
+                let group = doc
+                    .pointer_mut(owner)
+                    .ok_or_else(|| invalid("missing parent"))?;
+                let removed = array(&mut group[key])?.remove(i);
+                if group["active"] == removed["id"] {
+                    group["active"] = survivor(&group[key], i);
+                }
                 Ok(())
             })
             .await?;
-        kill_unplaced(&client, addresses).await?;
-        Ok(version)
+        Ok(Removal {
+            client,
+            addresses,
+            version,
+        })
+    }
+
+    fn selection(&self, target: Target<'_>) -> Result<Selection> {
+        selection(
+            &self.base.value,
+            &Layout::project(&self.base.value)?,
+            target,
+        )
     }
 
     /// Match the selection shown when a prompt opened, including opaque
     /// desktop fields. The CAS retries repeat this check on fresh JSON.
     pub fn verify(&self, shown: &Document, target: Target<'_>) -> Result<()> {
-        if selection(&shown.value, &Layout::parse(&shown.value)?, target)?
-            != selection(&self.base.value, &Layout::parse(&self.base.value)?, target)?
+        if selection(&shown.value, &Layout::project(&shown.value)?, target)?
+            != selection(
+                &self.base.value,
+                &Layout::project(&self.base.value)?,
+                target,
+            )?
         {
             return Err(invalid("selection changed, review and try again"));
         }
@@ -607,7 +639,9 @@ impl Editor {
         ratio: u16,
         available: f64,
     ) -> Result<u64> {
+        let selected = self.selection(Target::Pane(parent))?;
         self.apply(|doc, layout| {
+            selected.check(doc, layout, Target::Pane(parent))?;
             let node = target_mut(doc, layout, Target::Pane(parent))?;
             if !matches!(node["type"].as_str(), Some("row" | "column")) {
                 return Err(invalid("expected row or column"));
@@ -659,21 +693,55 @@ impl Editor {
         .await
     }
 
+    /// Schedule a live unplaced terminal for the same final sharing check
+    /// as a terminal just removed from the layout.
+    pub fn unplaced(self, address: &str) -> Result<Removal> {
+        let mut placed = false;
+        Layout::project(&self.base.value)?.visit(|n| placed |= n.terminal() == Some(address));
+        if placed {
+            return Err(invalid("terminal now placed"));
+        }
+        Ok(Removal {
+            client: self.client,
+            version: self.base.version,
+            addresses: HashSet::from([address.into()]),
+        })
+    }
+
     /// Remove a block by CAS first. No RPC failure can leave a dangling
     /// reference to a terminal we killed before its removal was committed.
     pub async fn close(self, pane: &str) -> Result<u64> {
+        self.remove(pane).await?.finish().await
+    }
+
+    /// Commit the document first. The caller must run Removal::finish.
+    pub async fn remove(self, pane: &str) -> Result<Removal> {
         let target = Target::Pane(pane);
-        let layout = Layout::parse(&self.base.value)?;
+        let layout = Layout::project(&self.base.value)?;
         let selected = selection(&self.base.value, &layout, target)?;
-        let address = selected["content"]["terminal"]
-            .as_str()
-            .ok_or_else(|| invalid("expected terminal block"))?
-            .to_owned();
+        let address = selected.terminal()?.to_owned();
+        // The adapter uses a separate, confirmed group removal for a
+        // tab's final block. Never turn a split close into an empty tab
+        // if another client closes its sibling during a CAS retry.
+        let last = |layout: &Layout| {
+            let mut other = false;
+            if let Some(tab) = layout
+                .spaces
+                .iter()
+                .flat_map(|s| &s.tabs)
+                .find(|t| selected.tab.as_ref().is_some_and(|id| id == &t.id))
+            {
+                tab.root
+                    .visit(&mut |n| other |= n.id != pane && n.is_block());
+            }
+            !other
+        };
+        let was_last = last(&layout);
         let client = self.client.clone();
         let version = self
             .apply(|doc, layout| {
                 let path = layout.path(target)?;
-                if selection(doc, layout, target)? != selected {
+                if selection(doc, layout, target)? != selected || was_last != last(layout) {
                     return Err(invalid("pane changed, review and try again"));
                 }
                 if let Some((parent, index)) = path.rsplit_once("/children/") {
@@ -688,6 +756,7 @@ impl Editor {
                     let removed = children.remove(i);
                     if !stack
                         && let Some(next) = children.get_mut(i.saturating_sub(1))
+                        && !serde_json::from_value::<Node>(next.clone())?.opaque()
                         && removed["size"]["px"].is_null()
                         && next["size"]["px"].is_null()
                     {
@@ -704,12 +773,76 @@ impl Editor {
                     fields.insert("type".into(), "row".into());
                     fields.insert("children".into(), json!([]));
                 }
+                let (tab, _) = path
+                    .split_once("/root")
+                    .ok_or_else(|| invalid("missing tab"))?;
+                repair_tab(
+                    doc.pointer_mut(tab).ok_or_else(|| invalid("missing tab"))?,
+                    pane,
+                )?;
                 Ok(())
             })
             .await?;
-        kill_unplaced(&client, HashSet::from([address])).await?;
-        Ok(version)
+        Ok(Removal {
+            client,
+            addresses: HashSet::from([address]),
+            version,
+        })
     }
+}
+
+#[must_use = "finish the removal to shut down unplaced terminals"]
+pub struct Removal {
+    client: Client,
+    addresses: HashSet<String>,
+    version: u64,
+}
+impl Removal {
+    pub fn addresses(&self) -> &HashSet<String> {
+        &self.addresses
+    }
+    pub async fn finish(self) -> Result<u64> {
+        kill_unplaced(&self.client, self.addresses).await?;
+        Ok(self.version)
+    }
+}
+
+fn survivor(items: &Value, index: usize) -> Value {
+    items
+        .as_array()
+        .and_then(|a| a.get(index).or(a.last()))
+        .map_or(Value::Null, |v| v["id"].clone())
+}
+
+fn repair_tab(tab: &mut Value, removed: &str) -> Result<()> {
+    let root: Node = serde_json::from_value(tab["root"].clone())?;
+    let mut here = vec![];
+    root.visit(&mut |n| {
+        if n.is_block() {
+            here.push(Value::from(n.id.clone()));
+        }
+    });
+    if tab["zoomed"] == removed || (here.len() < 2 && tab["zoomed"].is_string()) {
+        tab["zoomed"] = Value::Null;
+    }
+    let focused = tab["focused"] == removed;
+    let mut previous = None;
+    if let Some(before) = tab.get_mut("before") {
+        if let Some(history) = before.as_array_mut() {
+            history.retain(|v| v != removed && (!focused || here.contains(v)));
+            if focused {
+                previous = history.pop();
+            }
+        } else if before == removed {
+            *before = Value::Null;
+        }
+    }
+    if focused {
+        tab["focused"] = previous
+            .or_else(|| here.first().cloned())
+            .unwrap_or_default();
+    }
+    Ok(())
 }
 
 fn collapse(doc: &mut Value, path: &str) -> Result<()> {
@@ -738,6 +871,12 @@ fn collapse(doc: &mut Value, path: &str) -> Result<()> {
     {
         return Ok(());
     }
+    let mut opaque = false;
+    serde_json::from_value::<Node>(node["children"][0].clone())?
+        .visit(&mut |n| opaque |= n.opaque());
+    if opaque {
+        return Ok(());
+    }
     let mut only = node["children"][0].take();
     let child_id = only["id"]
         .as_str()
@@ -756,7 +895,7 @@ fn collapse(doc: &mut Value, path: &str) -> Result<()> {
 
 // Strip only known presentation fields at schema-defined locations. Never
 // descend into a block's opaque content or arbitrary extension objects.
-fn selection(doc: &Value, layout: &Layout, target: Target<'_>) -> Result<Value> {
+fn selection(doc: &Value, layout: &Layout, target: Target<'_>) -> Result<Selection> {
     fn strip(v: &mut Value, kind: &str) {
         let Some(obj) = v.as_object_mut() else { return };
         if kind == "node" {
@@ -807,37 +946,149 @@ fn selection(doc: &Value, layout: &Layout, target: Target<'_>) -> Result<Value> 
             Target::Pane(_) => "node",
         },
     );
-    Ok(selected)
+    let path = layout.path(target)?;
+    let space = space_identity(doc, &path)?;
+    let tab = path
+        .split_once("/root")
+        .and_then(|(p, _)| doc.pointer(p))
+        .map(|t| t["id"].clone());
+    Ok(Selection {
+        space,
+        tab,
+        value: selected,
+    })
+}
+
+fn space_identity(doc: &Value, path: &str) -> Result<Value> {
+    let path = path.split_once("/tabs").map_or(path, |(p, _)| p);
+    let s = doc.pointer(path).ok_or_else(|| invalid("missing space"))?;
+    Ok(json!([s["id"], s["machine"], s["folder"]]))
+}
+
+#[derive(PartialEq)]
+struct Selection {
+    space: Value,
+    tab: Option<Value>,
+    value: Value,
+}
+impl Selection {
+    fn terminal(&self) -> Result<&str> {
+        let node: Node = serde_json::from_value(self.value.clone())?;
+        if node.opaque() {
+            return Err(opaque_error(&node.id, &self.value));
+        }
+        self.value["content"]["terminal"]
+            .as_str()
+            .ok_or_else(|| invalid("expected terminal block"))
+    }
+    fn check(&self, doc: &Value, layout: &Layout, target: Target<'_>) -> Result<()> {
+        if *self != selection(doc, layout, target)? {
+            return Err(invalid("selection changed, review and try again"));
+        }
+        Ok(())
+    }
+}
+
+// Ignore shifts in array indices. Opaque leaves must remain identical, under
+// the same containers, including on a retry against a newer desktop document.
+type Opaque = std::collections::HashMap<String, (Vec<String>, Value)>;
+fn opaque_nodes(doc: &Value, layout: &Layout) -> Opaque {
+    fn walk(node: &Node, raw: &Value, path: &mut Vec<String>, out: &mut Opaque) {
+        if node.opaque() {
+            out.insert(node.id.clone(), (path.clone(), raw.clone()));
+        }
+        path.push(node.id.clone());
+        for (i, c) in node.children().iter().enumerate() {
+            walk(c, &raw["children"][i], path, out);
+        }
+        path.pop();
+    }
+    let mut out = Opaque::new();
+    for (i, s) in layout.spaces.iter().enumerate() {
+        for (j, t) in s.tabs.iter().enumerate() {
+            walk(
+                &t.root,
+                &doc["spaces"][i]["tabs"][j]["root"],
+                &mut vec![s.id.clone(), t.id.clone()],
+                &mut out,
+            );
+        }
+    }
+    out
+}
+fn opaque_error(id: &str, raw: &Value) -> Error {
+    let kind = raw["content"]
+        .as_object()
+        .and_then(|o| o.keys().next().map(String::as_str))
+        .or_else(|| raw["type"].as_str())
+        .unwrap_or("unknown");
+    invalid(&format!("unknown desktop content {kind} in block {id}"))
+}
+
+fn protect(before: Opaque, doc: &Value, layout: &Layout) -> Result<()> {
+    if before.is_empty() {
+        return Ok(());
+    }
+    let after = opaque_nodes(doc, layout);
+    for (id, original) in before {
+        if after.get(&id) != Some(&original) {
+            return Err(opaque_error(&id, &original.1));
+        }
+    }
+    Ok(())
 }
 
 async fn kill_unplaced(client: &Client, addresses: HashSet<String>) -> Result<()> {
+    // A terminal can take seconds to process a hangup. Start independent
+    // stops concurrently, leaving room for edits on the same connection.
+    let mut tasks = tokio::task::JoinSet::new();
     let mut failure = None;
     // Document strings are untrusted selectors. Kill only exact, live addresses.
-    for record in client.list(false).await?.terminals {
-        if record.state == "live" && addresses.contains(&record.address) {
-            let mut shared = false;
-            Layout::parse(&client.doc_get(LAYOUT).await?.value)?
-                .visit(|n| shared |= n.terminal() == Some(&record.address));
-            if !shared && let Err(source) = client.kill(&record.address).await {
-                failure = Some(Error::CloseFailed {
-                    address: record.address,
-                    source: Box::new(source),
-                });
-            }
+    let mut live = client
+        .list(false)
+        .await?
+        .terminals
+        .into_iter()
+        .filter(|t| t.state == "live" && addresses.contains(&t.address));
+    loop {
+        while tasks.len() < 16 {
+            let Some(record) = live.next() else { break };
+            let c = client.clone();
+            tasks.spawn(async move {
+                let address = record.address;
+                let mut shared = false;
+                Layout::project(&c.doc_get(LAYOUT).await?.value)?
+                    .visit(|n| shared |= n.terminal() == Some(&address));
+                if !shared {
+                    c.kill(&address)
+                        .await
+                        .map_err(|source| Error::CloseFailed {
+                            address,
+                            source: Box::new(source),
+                        })?;
+                }
+                Ok(())
+            });
+        }
+        match tasks.join_next().await {
+            None => break,
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(e))) => failure = Some(e),
+            Some(Err(_)) => failure = Some(Error::Protocol("terminal shutdown task failed")),
         }
     }
     failure.map_or(Ok(()), Err)
 }
 
 fn update_active(doc: &mut Value, path: &str, pane: &str, replacement: Option<&str>) {
-    if let Some((parent, _)) = path.rsplit_once("/children/")
+    if let Some((parent, index)) = path.rsplit_once("/children/")
         && let Some(v) = doc.pointer_mut(parent)
         && v["type"] == "stack"
         && v["active"] == pane
     {
         v["active"] = replacement
             .map(Value::from)
-            .unwrap_or_else(|| v["children"][0]["id"].clone());
+            .unwrap_or_else(|| survivor(&v["children"], index.parse().unwrap_or_default()));
     }
 }
 
@@ -870,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_unknown_leaves_but_edits_fail_closed() {
+    fn strict_parse_rejects_opaque_leaves_but_projection_preserves_them() {
         for leaf in [
             json!({"id":"u","type":"block","content":{"future":{"one":true}}}),
             json!({"id":"u","type":"future"}),

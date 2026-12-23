@@ -639,6 +639,15 @@ fn empty_session_quit_tree_problem_and_prefix_encoding() {
     app.event(0, Event::TreeProblem(None));
     assert!(!render(&mut app).contains("layout invalid"));
     key(&mut app, 'q');
+    assert!(!app.quit);
+    app.event(
+        0,
+        Event::Connection(Connection::Disconnected("gone".into())),
+    );
+    assert!(render(&mut app).contains("q to quit"));
+    app.input(Input::Key(KeyEvent::new(KeyCode::Esc, Mod::NONE)));
+    assert!(!app.quit);
+    key(&mut app, 'q');
     assert!(app.quit);
     let mut app = tree_app(1);
     app.event(
@@ -859,4 +868,227 @@ fn disconnected_tree_does_not_cover_the_connection_state() {
     assert!(render(&mut app).contains("Loading sessions"));
     app.event(0, Event::Tree(sessions(1)));
     assert!(!render(&mut app).contains("Loading sessions"));
+}
+
+fn tty_bytes(app: &mut App, bytes: &[u8]) {
+    input::Parser::default().push(bytes, |e| app.outer(e))
+}
+#[test]
+fn incremental_tty_keys_focus_mouse_queries_and_limits() {
+    use input::Outer;
+    let data = "\x1b[1092:1060:97;194:2;1060:769u\x1b[1092::97;1:3u\x1b[<16;242;5m\x1b[I\x1b[O\x1b_Gi=42;OK\x1b\\\x1b[?31u\x1b[?62;22cß\x1bOA";
+    let mut parser = input::Parser::default();
+    let mut events = vec![];
+    for b in data.bytes() {
+        parser.push(&[b], |e| events.push(e))
+    }
+    assert_eq!(events.len(), 7);
+    let Outer::Key(k) = &events[0] else { panic!() };
+    assert_eq!(
+        (
+            k.number,
+            k.shifted,
+            k.base,
+            k.modifiers,
+            k.kind,
+            k.text.as_str()
+        ),
+        (
+            1092,
+            Some('Ф'),
+            Some('a'),
+            193,
+            KeyEventKind::Repeat,
+            "Ф\u{301}"
+        )
+    );
+    let mode = Modes {
+        keyboard: 31,
+        ..Default::default()
+    };
+    assert_eq!(k.encode(mode), b"\x1b[1092:1060:97;194:2;1060:769u");
+    let Outer::Key(up) = &events[1] else { panic!() };
+    assert_eq!(up.encode(mode), b"\x1b[1092::97;1:3u");
+    assert!(
+        matches!(&events[2],Outer::Event(Input::Mouse(m)) if m.column==241 && m.row==4 && m.modifiers==Mod::CONTROL)
+    );
+    assert_eq!(events[3], Outer::Event(Input::FocusGained));
+    assert_eq!(events[4], Outer::Event(Input::FocusLost));
+    assert!(matches!(&events[5],Outer::Key(k) if k.text=="ß"));
+    assert!(matches!(&events[6],Outer::Key(k) if k.ui(true).code==KeyCode::Up));
+    events.clear();
+    let junk = format!(
+        "\x1b[{}u\x1b]{}\x07\x1b[<0;0;2M\x1b[97;999u\x1b[1114112uz",
+        "1".repeat(100_000),
+        "z".repeat(100_000)
+    );
+    parser.push(junk.as_bytes(), |e| events.push(e));
+    assert!(matches!(events.as_slice(),[Outer::Key(k)] if k.text=="z"));
+}
+
+#[test]
+fn streamed_large_paste_stays_bracketed_and_does_not_execute_shortcuts() {
+    let mut app = tree_app(1);
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(b"\x1b[?2004h".to_vec())),
+    );
+    app.outbox.clear();
+    let payload = "🐈\r\n\x02d\x1b[201-".repeat(220_000);
+    let wire = format!("\x1b[200~{payload}\x1b[201~");
+    let mut parser = input::Parser::default();
+    for chunk in wire.as_bytes().chunks(3) {
+        parser.push(chunk, |e| app.outer(e))
+    }
+    let mut actual = vec![];
+    for (_, r) in &app.outbox {
+        let Request::Input(_, b) = r else { panic!() };
+        assert!(b.len() <= 65536);
+        std::str::from_utf8(b).unwrap();
+        actual.extend_from_slice(b);
+    }
+    assert!(!app.quit);
+    assert_eq!(
+        actual,
+        input::paste(
+            &payload,
+            Modes {
+                bracketed_paste: true,
+                ..Default::default()
+            }
+        )
+    );
+}
+#[test]
+fn russian_shortcuts_and_overlay_ownership() {
+    let mut app = tree_app(1);
+    app.enhanced_keyboard = true;
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(b"\x1b[>31u".to_vec())),
+    );
+    app.outbox.clear();
+    // Russian Ctrl+и, ч on the physical Ctrl+B, X keys.
+    tty_bytes(
+        &mut app,
+        b"\x1b[1080::98;5u\x1b[1080::98;1:3u\x1b[1095::120;;1095u\x1b[1095::120;1:3u",
+    );
+    assert!(render(&mut app).contains("Close pane?"));
+    tty_bytes(
+        &mut app,
+        b"\x1b[121;5u\x1b[121:89;2;89u\x1b[13u\x1b[97;;97u\x1b[121;1:2;121u",
+    );
+    assert!(render(&mut app).contains("Close pane?"));
+    tty_bytes(
+        &mut app,
+        b"\x1b[110;;110u\x1b[110;1:2;110u\x1b[110;1:3u\x1b[97;1:2;97u\x1b[97;1:3u",
+    );
+    assert!(!render(&mut app).contains("Close pane?"));
+    assert!(app.outbox.is_empty());
+    let press = b"\x1b[97;;97u\x1b[97;1:2;97u\x1b[97;1:3u";
+    tty_bytes(&mut app, press);
+    assert!(matches!(&app.outbox[..],[(0,Request::Input(_,data))] if data==press));
+}
+#[test]
+fn prompt_counts_and_legacy_repeat_guard() {
+    let mut app = tree_app(1);
+    app.event(
+        0,
+        Event::DesktopContent([(Id::new("demo", "tab1"), 2)].into()),
+    );
+    app.event(0, Event::Tree(sessions(1)));
+    tty_bytes(&mut app, b"\x02&");
+    assert!(render(&mut app).contains("2 desktop-only"));
+    app.event(0, Event::Tree(sessions(1)));
+    app.outbox.clear();
+    tty_bytes(&mut app, b"yyyyyyy");
+    assert!(app.outbox.is_empty());
+    assert!(render(&mut app).contains("review and try again"));
+    tty_bytes(&mut app, b"\x02xnnnnn");
+    assert!(app.outbox.is_empty());
+    tty_bytes(&mut app, b"\x02?\r\r\r\r");
+    assert!(app.outbox.is_empty());
+    tty_bytes(&mut app, b"\x02zzzzz");
+    assert!(app.outbox.is_empty());
+    tty_bytes(&mut app, b"a");
+    assert!(matches!(&app.outbox[..],[(0,Request::Input(_,data))] if data==b"a"));
+}
+
+#[test]
+fn disconnected_with_other_healthy_never_quits_on_escape_or_q() {
+    let mut app = App::new(
+        ["demo", "healthy"]
+            .map(|id| Host {
+                id: id.into(),
+                title: id.into(),
+                capabilities: Capabilities::all(),
+            })
+            .to_vec(),
+        'b',
+        24,
+    );
+    app.event(0, Event::Connection(Connection::Connected));
+    app.event(0, Event::Tree(sessions(1)));
+    render(&mut app);
+    app.event(1, Event::Connection(Connection::Connected));
+    app.event(1, Event::Tree(vec![]));
+    app.event(
+        0,
+        Event::Connection(Connection::Disconnected("gone".into())),
+    );
+    assert!(!render(&mut app).contains("q to quit"));
+    app.input(Input::Key(KeyEvent::new(KeyCode::Esc, Mod::NONE)));
+    key(&mut app, 'q');
+    assert!(!app.quit);
+    prefix(&mut app);
+    key(&mut app, 'w');
+    assert!(render(&mut app).contains("Switch"));
+}
+
+#[test]
+fn visibility_restores_current_size_and_single_focus_transition() {
+    let mut app = tree_app(2);
+    for i in [1, 2] {
+        app.event(
+            0,
+            Event::Terminal(Id::new("demo", i), Output::Live(b"\x1b[?1004h".to_vec())),
+        );
+        app.outbox.clear();
+        prefix(&mut app);
+        key(&mut app, 'n');
+        let mut term = Terminal::new(TestBackend::new(108, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+    }
+    let events = app
+        .outbox
+        .iter()
+        .filter_map(|(_, r)| {
+            if let Request::FocusReport(id, on) = r {
+                Some((id.local.as_str(), *on))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(events, [("2", false), ("1", true)]);
+    assert!(app.outbox.iter().any(|(_,r)|matches!(r,Request::Visibility(id,Some(size)) if id.local=="1" && (size.cols,size.rows)==(82,26))));
+}
+#[test]
+fn cluster_advance_matches_kitty_even_for_multiple_spacing_marks() {
+    for (text, columns) in [
+        ("हिन्दी क्षि", 4),
+        ("한글", 4),
+        ("😀︎", 1),
+        ("🇦", 2),
+        ("น้ำ", 1),
+        ("ကျေးဇူးတင်ပါတယ်", 7),
+        ("বাংলা ক্ষি", 4),
+    ] {
+        let mut s = Screen::new(size());
+        for b in text.bytes() {
+            s.apply(Output::Live(vec![b]));
+        }
+        assert_eq!(s.line(0), text);
+        assert_eq!(s.cursor().unwrap().x, columns, "{text}");
+    }
 }

@@ -5,7 +5,11 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use corral_rex as api;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+};
 use tokio::sync::watch;
 
 pub struct Rex {
@@ -62,6 +66,7 @@ struct Stream {
 }
 struct Divider {
     sid: String,
+    split: String,
     before: String,
     after: String,
     direction: api::Direction,
@@ -159,6 +164,34 @@ fn legacy_mouse(data: &[u8]) -> Option<api::Input<'static>> {
     })
 }
 
+// Rex addresses a divider by two anchor blocks. Bind the UI drag to the
+// actual split and its two subtrees too, so a moved anchor cannot redirect it.
+fn split_key(split: &api::Split) -> String {
+    fn visit(s: &api::Split, key: &mut DefaultHasher) {
+        (&s.split_id, &s.direction).hash(key);
+        for node in [&s.before, &s.after] {
+            if let Some(child) = &node.split {
+                visit(child, key);
+            } else {
+                node.block_id.hash(key);
+            }
+        }
+    }
+    let mut key = DefaultHasher::new();
+    visit(split, &mut key);
+    format!("{}:{}", key.finish(), split.split_id)
+}
+
+fn has_split(node: &api::Node, split: &str, key: &str) -> bool {
+    node.split.as_ref().is_some_and(|s| {
+        if s.split_id == split {
+            split_key(s) == key
+        } else {
+            has_split(&s.before, split, key) || has_split(&s.after, split, key)
+        }
+    })
+}
+
 impl Control {
     fn project(&mut self, sid: &str, layer: &api::Layer, node: &api::Node) -> Option<Layout> {
         if let Some(split) = &node.split {
@@ -166,7 +199,7 @@ impl Control {
             let right = self.project(sid, layer, &split.after);
             return match (left, right) {
                 (Some(first), Some(second)) => {
-                    let id = Id::new(&self.name, &split.split_id);
+                    let id = Id::new(&self.name, split_key(split));
                     let axis = if split.direction == "horizontal" {
                         Axis::Columns
                     } else {
@@ -176,6 +209,7 @@ impl Control {
                         id.clone(),
                         Divider {
                             sid: sid.into(),
+                            split: split.split_id.clone(),
                             before: first.panes().last()?.id.local.clone(),
                             after: second.panes().first()?.id.local.clone(),
                             direction: direction(axis),
@@ -304,6 +338,7 @@ impl Control {
         use Request::*;
         let c = &self.client;
         let typed = matches!(req, Input(..));
+        let reveal = matches!(req, Visibility(_, Some(_)));
         match req {
             List | Subscribe => self.publish(tx).await?,
             Reconnect | AutomaticInput(..) => {}
@@ -321,12 +356,10 @@ impl Control {
                     },
                 );
             }
-            Visibility(id, size) => {
+            Visibility(id, None) => {
                 if let Some(s) = self.streams.get_mut(&id) {
-                    s.visible = size.is_some();
-                    if let Some(size) = size {
-                        s.desired = size;
-                    } else if std::mem::take(&mut s.claimed) {
+                    s.visible = false;
+                    if std::mem::take(&mut s.claimed) {
                         c.disown_block(&s.sid, &id.local).await?;
                     }
                 }
@@ -343,10 +376,13 @@ impl Control {
                     }
                 }
             }
-            Resize(id, size) => {
-                if let Some(s) = self.streams.get_mut(&id) {
+            Visibility(id, Some(size)) | Resize(id, size) => {
+                if let Some(s) = self.streams.get_mut(&id).filter(|s| reveal || s.visible) {
+                    s.visible = true;
+                    // An unowned Rex stream stays at the server's size.
+                    // claim() submits this new grid before taking control.
                     s.desired = size;
-                    if s.visible && s.claimed && server::usable(size) {
+                    if s.claimed && server::usable(size) {
                         c.resize(
                             &s.sid,
                             &id.local,
@@ -457,6 +493,15 @@ impl Control {
             },
             Divider(id, ratio) => {
                 let d = self.dividers.get(&id).context("Divider disappeared")?;
+                let view = c.view(&d.sid).await?;
+                ensure!(
+                    view.windows
+                        .iter()
+                        .flat_map(|w| &w.layers)
+                        .filter_map(|l| l.layout.as_ref())
+                        .any(|root| has_split(root, &d.split, &id.local)),
+                    "Divider changed, review and try again"
+                );
                 c.resize_pane(
                     &d.sid,
                     &d.before,

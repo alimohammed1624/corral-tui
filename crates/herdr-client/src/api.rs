@@ -232,7 +232,7 @@ impl Client {
     /// Low-level opaque document CAS. Use the layout operations for herdr-app.
     pub async fn doc_set(&self, name: &str, value: &Value, version: u64) -> Result<u64> {
         if name == crate::LAYOUT {
-            crate::Layout::parse(value)?;
+            crate::Layout::project(value)?;
         }
         #[derive(Deserialize)]
         struct Written {

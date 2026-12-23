@@ -1,5 +1,5 @@
 use crate::{Error, Model, Result, Transport, model, transport::*};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -250,18 +250,48 @@ async fn drive(
 ) -> Result<()> {
     let mut pending: Option<oneshot::Sender<Result<Response>>> = None;
     let mut last_seq = 0;
-    let mut expires = None;
+    let mut expires: Option<Instant> = None;
+    // Check the control socket even when there are no RPCs. Inbound traffic
+    // (including pong) proves liveness, but cannot extend an RPC deadline.
+    const IDLE: Duration = Duration::from_secs(5);
+    const GRACE: Duration = Duration::from_secs(6);
+    let mut idle = Instant::now() + IDLE;
+    let mut probing = false;
     loop {
+        let deadline = expires.map_or(idle, |rpc| rpc.min(idle));
         let msg = tokio::select! {
             call=requests.recv(), if pending.is_none()=>{
                 let call=call.ok_or(Error::Disconnected)?;
                 if call.reply.is_closed(){continue}
-                timeout(DEADLINE,ws.send(Message::text(call.wire))).await??;
+                let write_deadline=if probing {idle} else {idle+GRACE};
+                timeout_at(write_deadline,ws.send(Message::text(call.wire))).await??;
                 pending=Some(call.reply);
                 expires=Some(Instant::now()+DEADLINE);
                 continue
             },
-            msg=async{match expires{Some(at)=>timeout_at(at,read_json(ws)).await?,None=>read_json(ws).await}}=>msg?,
+            _=tokio::time::sleep_until(deadline)=>{
+                if probing || expires==Some(deadline) { return Err(Error::Timeout) }
+                probing=true;
+                idle=Instant::now()+GRACE;
+                timeout_at(idle,ws.send(Message::Ping(Default::default()))).await??;
+                continue
+            },
+            msg=ws.next()=>msg.ok_or(Error::Disconnected)??,
+        };
+        probing = false;
+        idle = Instant::now() + IDLE;
+        let msg: Value = match msg {
+            Message::Text(text) => serde_json::from_str(&text)?,
+            Message::Pong(_) => continue,
+            Message::Ping(_) => {
+                timeout(GRACE, ws.flush()).await??;
+                continue;
+            }
+            Message::Close(Some(frame)) => {
+                return Err(Error::Closed(frame.code.into(), frame.reason.to_string()));
+            }
+            Message::Close(None) => return Err(Error::Disconnected),
+            _ => return Err(Error::Protocol("expected text")),
         };
         match msg["type"].as_str() {
             Some("response") if msg["id"] == "1" => {

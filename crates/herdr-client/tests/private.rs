@@ -742,3 +742,331 @@ async fn verified_selection_and_mixed_divider() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn rebound_block_is_never_a_retry_target() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("work", program("cat"))
+        .await
+        .unwrap();
+    let second = a
+        .edit()
+        .await
+        .unwrap()
+        .split(&first.pane, Axis::Row, program("cat"))
+        .await
+        .unwrap();
+    let third = b.run(&program("cat")).await.unwrap();
+    let shown = a.doc_get(LAYOUT).await.unwrap();
+    let rename = a.edit().await.unwrap();
+    let split = a.edit().await.unwrap();
+    let divider = a.edit().await.unwrap();
+    let close = a.edit().await.unwrap();
+    let tab = a.edit().await.unwrap();
+    let space = a.edit().await.unwrap();
+    let mut changed = shown.value.clone();
+    changed["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["terminal"] =
+        third.address.into();
+    b.doc_set(LAYOUT, &changed, shown.version).await.unwrap();
+    let target = Target::Pane(&first.pane);
+    assert!(a.edit().await.unwrap().verify(&shown, target).is_err());
+    let (r, s, d, c, t, g) = tokio::join!(
+        rename.rename(target, "wrong"),
+        split.split(&first.pane, Axis::Row, program("cat")),
+        divider.resize(
+            &first.tab,
+            std::slice::from_ref(&first.pane),
+            std::slice::from_ref(&second.pane),
+            400
+        ),
+        close.close(&first.pane),
+        tab.rename(Target::Tab(&first.tab), "wrong"),
+        space.close_group(Target::Space(&first.space))
+    );
+    assert!(r.is_err() && s.is_err() && d.is_err() && c.is_err() && t.is_err() && g.is_err());
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, changed);
+    assert_eq!(a.list(false).await.unwrap().terminals.len(), 3);
+}
+
+#[tokio::test]
+async fn concurrent_editors_preserve_opaque_content_and_focus_history() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let c = core.endpoint().connect().await.unwrap();
+    let d = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("work", program("cat"))
+        .await
+        .unwrap();
+    let second = a
+        .edit()
+        .await
+        .unwrap()
+        .split(&first.pane, Axis::Row, program("cat"))
+        .await
+        .unwrap();
+    let future = json!({"id":"opaque","type":"block","content":{"future_browser":{"tabs":[1,2,3],"title":"x"}},"size":{"weight":42},"annotations":{"a":1}});
+    let mut doc = a.doc_get(LAYOUT).await.unwrap();
+    let tab = &mut doc.value["spaces"][0]["tabs"][0];
+    tab["root"]["children"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, future.clone());
+    tab["focused"] = json!(second.pane);
+    tab["before"] = json!(["opaque", first.pane, "gone"]);
+    tab["zoomed"] = json!(second.pane);
+    doc.value["spaces"][0]["active"] = json!(first.tab);
+    doc.value["active"] = json!(first.space);
+    a.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+    for i in 0..8 {
+        let ea = a.edit().await.unwrap();
+        let eb = b.edit().await.unwrap();
+        let ec = c.edit().await.unwrap();
+        let ed = d.edit().await.unwrap();
+        let labels = [format!("A{i}"), format!("B{i}"), format!("C{i}")];
+        let (r1, r2, r3, r4) = tokio::join!(
+            ea.rename(Target::Space(&first.space), &labels[0]),
+            eb.rename(Target::Tab(&first.tab), &labels[1]),
+            ec.rename(Target::Pane(&first.pane), &labels[2]),
+            ed.resize(
+                &first.tab,
+                std::slice::from_ref(&first.pane),
+                std::slice::from_ref(&second.pane),
+                530 + i
+            )
+        );
+        r1.unwrap();
+        r2.unwrap();
+        r3.unwrap();
+        r4.unwrap();
+        let doc = a.doc_get(LAYOUT).await.unwrap();
+        let sp = &doc.value["spaces"][0];
+        assert_eq!(sp["name"], labels[0]);
+        assert_eq!(sp["tabs"][0]["name"], labels[1]);
+        assert_eq!(sp["tabs"][0]["root"]["children"][0]["title"], labels[2]);
+        assert_eq!(sp["tabs"][0]["root"]["children"][1], future);
+    }
+    let tab = Target::Tab(&first.tab);
+    let err = a
+        .edit()
+        .await
+        .unwrap()
+        .close_group(tab)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("future_browser") && err.contains("opaque"),
+        "{err}"
+    );
+    assert!(
+        b.edit()
+            .await
+            .unwrap()
+            .rename(Target::Pane("opaque"), "bad")
+            .await
+            .is_err()
+    );
+    let split = a
+        .edit()
+        .await
+        .unwrap()
+        .split(&first.pane, Axis::Column, program("cat"))
+        .await
+        .unwrap();
+    b.edit().await.unwrap().close(&split.pane).await.unwrap();
+    c.edit().await.unwrap().close(&second.pane).await.unwrap();
+    let doc = a.doc_get(LAYOUT).await.unwrap();
+    let tab = &doc.value["spaces"][0]["tabs"][0];
+    assert_eq!(tab["root"]["children"][1], future);
+    assert_eq!(tab["focused"], first.pane);
+    assert_eq!(tab["before"], json!(["opaque"]));
+    assert!(tab["zoomed"].is_null());
+    let extra = d
+        .edit()
+        .await
+        .unwrap()
+        .create_tab(&first.space, "more", program("cat"))
+        .await
+        .unwrap();
+    d.edit()
+        .await
+        .unwrap()
+        .close_group(Target::Tab(&extra.tab))
+        .await
+        .unwrap();
+    assert_eq!(a.list(false).await.unwrap().terminals.len(), 1);
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, doc.value);
+}
+
+#[tokio::test]
+async fn stack_wrap_unwrap_and_active_successors() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let spaces = json!({"active":"b","spaces":[
+        {"id":"a","tabs":[]},
+        {"id":"b","active":"two","tabs":[
+            {"id":"one","root":{"id":"one","type":"row","children":[]}},
+            {"id":"two","focused":"y","zoomed":"x","before":["x"],"root":{"id":"two","type":"stack","active":"y","children":[
+                {"id":"x","type":"block","content":{"terminal":"t199"}},
+                {"id":"y","type":"block","content":{"terminal":"t200"}}
+            ]}},
+            {"id":"three","root":{"id":"three","type":"row","children":[]}}]},
+        {"id":"c","tabs":[]}
+    ]});
+    a.doc_set(LAYOUT, &spaces, 0).await.unwrap();
+    let created = a
+        .edit()
+        .await
+        .unwrap()
+        .split("y", Axis::Column, program("cat"))
+        .await
+        .unwrap();
+    let doc = a.doc_get(LAYOUT).await.unwrap();
+    let root = &doc.value["spaces"][1]["tabs"][1]["root"];
+    assert_eq!(root["active"], root["children"][1]["id"]);
+    a.edit().await.unwrap().close(&created.pane).await.unwrap();
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, spaces);
+    a.edit().await.unwrap().close("y").await.unwrap();
+    let doc = a.doc_get(LAYOUT).await.unwrap();
+    let tab = &doc.value["spaces"][1]["tabs"][1];
+    assert_eq!(tab["root"]["active"], "x");
+    assert_eq!(tab["focused"], "x");
+    assert!(tab["zoomed"].is_null());
+    a.edit()
+        .await
+        .unwrap()
+        .close_group(Target::Tab("two"))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.doc_get(LAYOUT).await.unwrap().value["spaces"][1]["active"],
+        "three"
+    );
+    a.edit()
+        .await
+        .unwrap()
+        .close_group(Target::Space("b"))
+        .await
+        .unwrap();
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value["active"], "c");
+    for id in ["c", "a"] {
+        a.edit()
+            .await
+            .unwrap()
+            .close_group(Target::Space(id))
+            .await
+            .unwrap();
+    }
+    assert!(a.doc_get(LAYOUT).await.unwrap().value["active"].is_null());
+}
+
+#[tokio::test]
+async fn racing_splits_and_closes_keep_the_survivor_and_refuse_a_moved_pane() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let c = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("work", program("cat"))
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        let ea = a.edit().await.unwrap();
+        let eb = b.edit().await.unwrap();
+        let ec = c.edit().await.unwrap();
+        let (left, middle, right) = tokio::join!(
+            ea.split(&first.pane, Axis::Row, program("cat")),
+            eb.split(&first.pane, Axis::Column, program("cat")),
+            ec.split(&first.pane, Axis::Row, program("cat"))
+        );
+        let (left, middle, right) = (left.unwrap(), middle.unwrap(), right.unwrap());
+        let ea = a.edit().await.unwrap();
+        let eb = b.edit().await.unwrap();
+        let ec = c.edit().await.unwrap();
+        let (l, m, r) = tokio::join!(
+            ea.close(&left.pane),
+            eb.close(&middle.pane),
+            ec.close(&right.pane)
+        );
+        l.unwrap();
+        m.unwrap();
+        r.unwrap();
+        let doc = b.doc_get(LAYOUT).await.unwrap();
+        let mut addresses = vec![];
+        Layout::parse(&doc.value).unwrap().visit(|n| {
+            if let Some(addr) = n.terminal() {
+                addresses.push(addr.to_owned())
+            }
+        });
+        assert_eq!(addresses, [first.terminal.as_str()]);
+        assert_eq!(c.list(false).await.unwrap().terminals.len(), 1);
+    }
+
+    let held = a.edit().await.unwrap();
+    let moved = b.edit().await.unwrap();
+    let mut doc = c.doc_get(LAYOUT).await.unwrap();
+    doc.value["spaces"][0]["folder"] = "/tmp".into();
+    doc.value["spaces"][0]["tabs"][0]["id"] = "new-tab".into();
+    c.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+    assert!(
+        held.create_tab(&first.space, "wrong", program("cat"))
+            .await
+            .is_err()
+    );
+    assert!(
+        moved
+            .rename(Target::Pane(&first.pane), "wrong")
+            .await
+            .is_err()
+    );
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, doc.value);
+    assert_eq!(a.list(false).await.unwrap().terminals.len(), 1);
+}
+
+#[tokio::test]
+async fn last_pane_race_and_reuse_during_removal() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("work", program("cat"))
+        .await
+        .unwrap();
+    let second = b
+        .edit()
+        .await
+        .unwrap()
+        .split(&first.pane, Axis::Row, program("cat"))
+        .await
+        .unwrap();
+    let stale = a.edit().await.unwrap();
+    let removal = b.edit().await.unwrap().remove(&second.pane).await.unwrap();
+    assert!(stale.close(&first.pane).await.is_err());
+    let mut doc = a.doc_get(LAYOUT).await.unwrap();
+    let children = doc.value["spaces"][0]["tabs"][0]["root"]["children"]
+        .as_array_mut()
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0]["content"]["terminal"], first.terminal);
+    children.push(json!({"id":"back","type":"block","content":{"terminal":second.terminal}}));
+    a.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+    removal.finish().await.unwrap();
+    assert_eq!(a.list(false).await.unwrap().terminals.len(), 2);
+}

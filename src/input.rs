@@ -1,183 +1,340 @@
+//! Decode the outer terminal once. Keep the physical key independent of its
+//! associated text until either the UI or a pane has taken ownership.
+mod parser;
+pub use parser::{Outer, Parser};
+
 use crate::backend::{Modes, Mouse};
 use crossterm::event::{
     KeyCode::{self, *},
-    KeyEvent, KeyEventKind, KeyEventState as State, KeyModifiers as Mod, MouseButton, MouseEvent,
+    KeyEvent, KeyEventKind as Kind, KeyEventState as State, KeyModifiers as Mod, MouseButton,
+    MouseEvent,
     MouseEventKind::{
         Down as Press, Drag, Moved, ScrollDown, ScrollLeft, ScrollRight, ScrollUp, Up as Release,
     },
 };
 
-pub fn key(event: KeyEvent, m: Modes) -> Vec<u8> {
-    let flags = m.keyboard;
-    let release = event.kind == KeyEventKind::Release;
-    if release && flags & 2 == 0 {
-        return vec![];
-    }
-    let mods = event.modifiers;
-    let alt = mods.contains(Mod::ALT);
-    let ctrl = mods.contains(Mod::CONTROL);
-    let shift = mods.contains(Mod::SHIFT);
-    let n = 1
-        + u16::from(shift)
-        + 2 * u16::from(alt)
-        + 4 * u16::from(ctrl)
-        + 8 * u16::from(mods.contains(Mod::SUPER))
-        + 16 * u16::from(mods.contains(Mod::HYPER))
-        + 32 * u16::from(mods.contains(Mod::META));
-    let kind = match event.kind {
-        KeyEventKind::Press => "",
-        KeyEventKind::Repeat if flags & 2 != 0 => ":2",
-        KeyEventKind::Repeat => "",
-        KeyEventKind::Release => ":3",
-    };
-    let locks = 64 * u16::from(event.state.contains(State::CAPS_LOCK))
-        + 128 * u16::from(event.state.contains(State::NUM_LOCK));
-    let param = format!("{}{kind}", if flags == 0 { n } else { n + locks });
-    let modified = n > 1 || !kind.is_empty();
-    let all = flags & 8 != 0;
-    let disambiguate = flags & 1 != 0;
-    let keypad = if flags != 0 && event.state.contains(State::KEYPAD) {
-        match event.code {
-            Char(c @ '0'..='9') => Some(57399 + c as u32 - '0' as u32),
-            code => [
-                Char('.'),
-                Char('/'),
-                Char('*'),
-                Char('-'),
-                Char('+'),
-                Enter,
-                Char('='),
-                Char(','),
-                Left,
-                Right,
-                Up,
-                Down,
-                PageUp,
-                PageDown,
-                Home,
-                End,
-                Insert,
-                Delete,
-                KeypadBegin,
-            ]
+/// Numbers follow the Kitty keyboard protocol, including functional keys.
+/// The modifier bit order is Kitty's (not Crossterm's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    pub number: u32,
+    pub shifted: Option<char>,
+    pub base: Option<char>,
+    pub modifiers: u8,
+    pub kind: Kind,
+    pub text: String,
+    pub enhanced: bool,
+}
+
+const KEYPAD: [KeyCode; 29] = [
+    Char('0'),
+    Char('1'),
+    Char('2'),
+    Char('3'),
+    Char('4'),
+    Char('5'),
+    Char('6'),
+    Char('7'),
+    Char('8'),
+    Char('9'),
+    Char('.'),
+    Char('/'),
+    Char('*'),
+    Char('-'),
+    Char('+'),
+    Enter,
+    Char('='),
+    Char(','),
+    Left,
+    Right,
+    KeyCode::Up,
+    KeyCode::Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Insert,
+    Delete,
+    KeypadBegin,
+];
+const FUNCTIONS: [KeyCode; 16] = [
+    Insert,
+    Delete,
+    Left,
+    Right,
+    KeyCode::Up,
+    KeyCode::Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    CapsLock,
+    ScrollLock,
+    NumLock,
+    PrintScreen,
+    Pause,
+    Menu,
+];
+const FN_TILDE: [u32; 12] = [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24];
+
+fn number(code: KeyCode) -> u32 {
+    match code {
+        Esc => 27,
+        Enter => 13,
+        Tab | BackTab => 9,
+        Backspace => 127,
+        Char(c) => c as u32,
+        F(n) => 57363 + u32::from(n),
+        _ => FUNCTIONS
             .iter()
-            .position(|k| *k == code)
-            .map(|n| 57409 + n as u32),
-        }
-    } else {
-        None
-    };
-    let special = keypad.or(match event.code {
-        Char(c) if all || (disambiguate && !(mods - Mod::SHIFT).is_empty()) => {
-            Some(c.to_ascii_lowercase() as u32)
-        }
-        Esc if all || disambiguate => Some(27),
-        Enter if all || disambiguate && n > 1 => Some(13),
-        Tab | BackTab if all || disambiguate && n > 1 => Some(9),
-        Backspace if all || disambiguate && n > 1 => Some(127),
-        F(f @ 13..=35) if flags != 0 => Some(57363 + u32::from(f)),
-        CapsLock if all => Some(57358),
-        ScrollLock if all => Some(57359),
-        NumLock if all => Some(57360),
-        PrintScreen if all => Some(57361),
-        Pause if all => Some(57362),
-        Menu if all => Some(57363),
-        _ => None,
-    });
-    if let Some(code) = special {
-        let text = if let Char(c) = event.code
-            && flags & 16 != 0
-            && !release
-            && !ctrl
-            && !alt
-        {
-            format!(";{}", c as u32)
-        } else {
-            String::new()
-        };
-        let shifted = if let Char(c) = event.code
-            && shift
-            && flags & 4 != 0
-            && c as u32 != code
-        {
-            format!(":{}", c as u32)
-        } else {
-            String::new()
-        };
-        let extra = if modified || locks != 0 || !text.is_empty() {
-            format!(";{param}{text}")
-        } else {
-            String::new()
-        };
-        return format!("\x1b[{code}{shifted}{extra}u").into_bytes();
+            .position(|&k| k == code)
+            .map_or(0, |i| 57348 + i as u32),
     }
-    let literal = match event.code {
-        Char(c) if ctrl => match c.to_ascii_uppercase() {
-            '@' | ' ' | '2' => Some('\0'),
-            'A'..='_' => Some((c.to_ascii_uppercase() as u8 & 31) as char),
-            '3' => Some('\x1b'),
-            '4' => Some('\x1c'),
-            '5' => Some('\x1d'),
-            '6' => Some('\x1e'),
-            '7' | '/' => Some('\x1f'),
-            '8' | '?' => Some('\x7f'),
-            _ => Some(c),
-        },
-        Char(c) => Some(c),
-        Enter => Some('\r'),
-        Tab => Some('\t'),
-        Backspace => Some(if ctrl { '\x08' } else { '\x7f' }),
-        Esc => Some('\x1b'),
-        Null => Some('\0'),
-        _ => None,
-    };
-    if let Some(c) = literal {
-        if release {
+}
+// These bit layouts differ only by the transposition of Alt and Ctrl.
+fn modifiers(bits: u8) -> Mod {
+    Mod::from_bits_retain(bits & 0x39 | ((bits & 2) << 1) | ((bits & 4) >> 1))
+}
+impl From<KeyEvent> for Key {
+    fn from(k: KeyEvent) -> Self {
+        let mut number = number(k.code);
+        if k.state.contains(State::KEYPAD)
+            && let Some(i) = KEYPAD.iter().position(|&code| code == k.code)
+        {
+            number = 57399 + i as u32;
+        }
+        let text = if let Char(c) = k.code
+            && k.kind != Kind::Release
+            && (k.modifiers - Mod::SHIFT).is_empty()
+        {
+            c.to_string()
+        } else {
+            String::new()
+        };
+        Self {
+            number,
+            shifted: None,
+            base: None,
+            modifiers: modifiers(k.modifiers.bits()).bits()
+                | if k.code == BackTab { 1 } else { 0 }
+                | (64 * u8::from(k.state.contains(State::CAPS_LOCK)))
+                | (128 * u8::from(k.state.contains(State::NUM_LOCK))),
+            kind: k.kind,
+            text,
+            enhanced: false,
+        }
+    }
+}
+fn shifted_base(c: char) -> char {
+    const BASE: &str = r#"`1234567890-=[]\;',./"#;
+    const SHIFT: &str = r#"~!@#$%^&*()_+{}|:"<>?"#;
+    BASE.find(c)
+        .map_or_else(|| c.to_ascii_uppercase(), |i| SHIFT.as_bytes()[i] as char)
+}
+impl Key {
+    fn code(&self) -> KeyCode {
+        match self.number {
+            27 => Esc,
+            13 => Enter,
+            9 => Tab,
+            127 => Backspace,
+            n @ 57348..=57363 => FUNCTIONS[(n - 57348) as usize],
+            n @ 57364..=57398 => F((n - 57363) as u8),
+            n @ 57399..=57427 => KEYPAD[(n - 57399) as usize],
+            57428..=57454 => Null,
+            n => char::from_u32(n).map_or(Null, Char),
+        }
+    }
+    pub fn modifier_only(&self) -> bool {
+        matches!(self.number,57358..=57360|57441..=57454)
+    }
+    /// For non-Latin shortcuts use the physical base layout. Text editing
+    /// instead uses the composed text, including AltGr and dead keys.
+    pub fn ui(&self, shortcut: bool) -> KeyEvent {
+        let mut code = self.code();
+        if let Char(c) = code {
+            let actual = self.text.chars().next().or(self.shifted).unwrap_or(c);
+            let ch = if shortcut
+                && !c.is_ascii_alphabetic()
+                && let Some(base) = self.base
+            {
+                if self.modifiers & 1 != 0 {
+                    shifted_base(base)
+                } else {
+                    base
+                }
+            } else {
+                actual
+            };
+            code = Char(ch);
+        }
+        KeyEvent::new_with_kind(code, modifiers(self.modifiers), self.kind)
+    }
+    pub fn encode(&self, m: Modes) -> Vec<u8> {
+        let flags = m.keyboard;
+        let all = flags & 8 != 0;
+        let disambiguate = all || flags & 1 != 0;
+        let release = self.kind == Kind::Release;
+        if (release && flags & 2 == 0) || (!all && self.modifier_only()) {
             return vec![];
         }
-        return format!("{}{c}", if alt { "\x1b" } else { "" }).into_bytes();
-    }
-    let suffix = match event.code {
-        KeyCode::Up => 'A',
-        KeyCode::Down => 'B',
-        Right => 'C',
-        Left => 'D',
-        Home => 'H',
-        End => 'F',
-        BackTab => 'Z',
-        F(f @ 1..=4) => (b'P' + f - 1) as char,
-        _ => {
-            let code = match event.code {
+        let mods = self.modifiers & 63;
+        let code = self.code();
+        let keypad = matches!(self.number, 57399..=57427);
+        let special = matches!(code, Enter | Tab | Backspace) && !keypad;
+        if !all {
+            if release && special {
+                return vec![];
+            }
+            if !release && !self.text.is_empty() {
+                return self.text.as_bytes().to_vec();
+            }
+            if !release
+                && (special && mods == 0
+                    || !disambiguate && matches!(code, Enter | Tab | Backspace | Esc) && mods < 8)
+            {
+                let mut bytes = Vec::new();
+                if mods & 2 != 0 {
+                    bytes.push(27)
+                }
+                match code {
+                    Tab if mods & 1 != 0 => bytes.extend_from_slice(b"\x1b[Z"),
+                    Backspace if mods & 4 != 0 => bytes.push(8),
+                    _ => bytes.push(number(code) as u8),
+                }
+                return bytes;
+            }
+            if !release
+                && !disambiguate
+                && let Char(c) = code
+                && mods <= 7
+            {
+                let base = if c.is_ascii() {
+                    c
+                } else {
+                    self.base.unwrap_or(c)
+                };
+                if (mods == 3 && !self.shifted.unwrap_or(c).is_ascii() || mods == 5 || mods == 7)
+                    && c != ' '
+                {
+                    return self.csi(flags, mods);
+                }
+                let value = if mods & 4 != 0 {
+                    control(base)
+                } else if mods & 1 != 0 {
+                    self.shifted.unwrap_or_else(|| c.to_ascii_uppercase())
+                } else {
+                    base
+                };
+                return format!("{}{value}", if mods & 2 != 0 { "\x1b" } else { "" }).into_bytes();
+            }
+        }
+        let report_mods = if disambiguate { self.modifiers } else { mods };
+        let plain = report_mods == 0 && (!release && (self.kind != Kind::Repeat || flags & 2 == 0));
+        if code == KeypadBegin || !(keypad && disambiguate) {
+            let suffix = match code {
+                KeypadBegin => 'E',
+                KeyCode::Up => 'A',
+                KeyCode::Down => 'B',
+                Right => 'C',
+                Left => 'D',
+                Home => 'H',
+                End => 'F',
+                F(n @ 1..=4) if n != 3 || (!disambiguate && plain) => (b'P' + n - 1) as char,
+                _ => '\0',
+            };
+            if suffix != '\0' {
+                return if plain {
+                    format!(
+                        "\x1b{}{suffix}",
+                        if !disambiguate && (m.application_cursor || matches!(code, F(_))) {
+                            "O"
+                        } else {
+                            "["
+                        }
+                    )
+                } else {
+                    format!("\x1b[1;{}{suffix}", self.param(flags, report_mods))
+                }
+                .into_bytes();
+            }
+            let tilde = match code {
                 Insert => 2,
                 Delete => 3,
                 PageUp => 5,
                 PageDown => 6,
-                F(f @ 5..=20) => [
-                    15, 17, 18, 19, 20, 21, 23, 24, 25, 26, 28, 29, 31, 32, 33, 34,
-                ][(f - 5) as usize],
-                _ => return vec![],
+                Menu if !disambiguate => 29,
+                F(n @ 1..=12) => FN_TILDE[usize::from(n) - 1],
+                _ => 0,
             };
-            return if modified {
-                format!("\x1b[{code};{param}~")
-            } else {
-                format!("\x1b[{code}~")
+            if tilde > 0 {
+                return if plain {
+                    format!("\x1b[{tilde}~")
+                } else {
+                    format!("\x1b[{tilde};{}~", self.param(flags, report_mods))
+                }
+                .into_bytes();
             }
-            .into_bytes();
         }
-    };
-    if event.code == BackTab && n <= 2 {
-        return b"\x1b[Z".to_vec();
+        self.csi(flags, report_mods)
     }
-    if modified {
-        format!("\x1b[1;{param}{suffix}")
-    } else if m.application_cursor || matches!(event.code, F(_)) {
-        format!("\x1bO{suffix}")
-    } else {
-        format!("\x1b[{suffix}")
+    fn param(&self, flags: u8, mods: u8) -> String {
+        let kind = match self.kind {
+            Kind::Release => ":3",
+            Kind::Repeat if flags & 2 != 0 => ":2",
+            _ => "",
+        };
+        if mods == 0 && kind.is_empty() {
+            String::new()
+        } else {
+            format!("{}{kind}", u16::from(mods) + 1)
+        }
     }
-    .into_bytes()
+    fn csi(&self, flags: u8, mods: u8) -> Vec<u8> {
+        use std::fmt::Write;
+        let mut out = format!("\x1b[{}", self.number);
+        if flags & 4 != 0 {
+            if self.shifted.is_some() || self.base.is_some() {
+                out.push(':')
+            }
+            if let Some(c) = self.shifted {
+                write!(out, "{}", c as u32).unwrap()
+            }
+            if let Some(c) = self.base {
+                write!(out, ":{}", c as u32).unwrap()
+            }
+        }
+        let param = self.param(flags, mods);
+        let text = flags & 16 != 0 && !self.text.is_empty() && self.kind != Kind::Release;
+        if !param.is_empty() || text {
+            out.push(';');
+            out.push_str(&param);
+        }
+        if text {
+            for (i, c) in self.text.chars().enumerate() {
+                write!(out, "{}{}", if i == 0 { ';' } else { ':' }, c as u32).unwrap();
+            }
+        }
+        out.push('u');
+        out.into_bytes()
+    }
 }
-
+fn control(c: char) -> char {
+    match c.to_ascii_uppercase() {
+        '@' | ' ' | '2' => '\0',
+        'A'..='_' => (c.to_ascii_uppercase() as u8 & 31) as char,
+        '3' => '\x1b',
+        '4' => '\x1c',
+        '5' => '\x1d',
+        '6' | '~' => '\x1e',
+        '7' | '/' => '\x1f',
+        '8' | '?' => '\x7f',
+        _ => c,
+    }
+}
+pub fn key(event: KeyEvent, mode: Modes) -> Vec<u8> {
+    Key::from(event).encode(mode)
+}
 pub fn paste(s: &str, mode: Modes) -> Vec<u8> {
     if mode.bracketed_paste {
         format!("\x1b[200~{}\x1b[201~", s.replace(['\x1b', '\u{9b}'], "")).into_bytes()

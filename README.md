@@ -76,12 +76,14 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
 - herdr-core shares the desktop layout. Focus stays local. Closing the last
   block removes its tab and keeps the space. Exited tabs remain closable.
   Unplaced terminals are listed separately. Stacks appear side by side.
-  Desktop-only blocks are hidden, but closing a whole tab or space removes
-  them too. An unreadable layout leaves the last good view with a warning.
+  Close prompts count hidden desktop items in a tab or space. Unknown
+  blocks stay untouched. Edits elsewhere work, but Corral refuses to remove
+  or move an unknown block. An unreadable layout leaves the last good view
+  with a warning.
 - Close checks the selection again. herdr-core uses a versioned document
-  write before stopping terminals. A failed stop can leave an unplaced
-  shell. Rex has no conditional close, so another client can still change
-  a window between the final check and the close request.
+  write, then stops unshared terminals in the background. A failed stop can
+  leave an unplaced shell. Rex has no conditional close or divider edit, so
+  another client can still change a window after the final check.
 - Kitty displays live inline PNG, RGB(A) and Unicode placeholder graphics.
   Images survive tab switches while cached. **herdr-core never replays
   images** after eviction or reconnect. Rex restores visible pinned RGB(A)
@@ -98,5 +100,5 @@ Run `cargo test --workspace` for Rust tests. After a debug build,
 real kitty. See [harness requirements](tests/e2e/README.md).
 Add `--ssh` to include a throwaway loopback SSH server as an ordinary user.
 Run the same script with `--regressions` for close conflicts, sizing,
-Rex input and a simulated frozen connection. `corral_graphics.py` and
+input ordering, focus and frozen connections. `corral_graphics.py` and
 `corral_fidelity.py` in the same folder cover images, input and exit.

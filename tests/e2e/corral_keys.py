@@ -1,0 +1,287 @@
+"""Compare raw input in private Kitty windows directly and via corral --demo."""
+
+import argparse
+import concurrent.futures
+import os
+import re
+import shlex
+import time
+import tty
+from pathlib import Path
+
+from harness import Terminal
+
+HERE = Path(__file__).resolve()
+FLAGS = (31, 15, 8, 5, 3, 1, 0, "app")
+# X keycodes avoid xdotool adding extraneous modifiers for aliases like F1 or KP_5.
+KEYS = {
+    "us": """
+        a shift+a alt+a ctrl+a ctrl+shift+d alt+shift+d ctrl+alt+shift+d ctrl+alt+d super+a
+        super+shift+a super+ctrl+a 1 shift+1 ctrl+1 ctrl+2 ctrl+3 ctrl+4 ctrl+5 ctrl+6 ctrl+7 ctrl+8
+        ctrl+9 ctrl+0 ctrl+semicolon ctrl+period ctrl+slash ctrl+minus alt+shift+1 ctrl+bracketleft
+        ctrl+shift+space ctrl+shift+minus alt+shift+slash ctrl+shift+bracketleft alt+shift+semicolon
+        ctrl+alt+slash Return shift+Return ctrl+Return alt+Return Tab shift+Tab ctrl+Tab BackSpace
+        ctrl+BackSpace alt+BackSpace alt+shift+BackSpace ctrl+shift+BackSpace Escape shift+Escape
+        space ctrl+space shift+space Up shift+Up ctrl+Up alt+Left ctrl+shift+Left Home End Prior
+        Insert Delete 67 shift+67 69 71 ctrl+71 96 191 84 104 86 83 Shift_L Control_L Menu Caps_Lock
+        a shift+a alt+a ctrl+a Up Caps_Lock 77 84 104 86 83 Up ctrl+a 77
+    """,
+    "ru": """
+        Cyrillic_ef shift+Cyrillic_ef ctrl+Cyrillic_es ctrl+shift+Cyrillic_es alt+Cyrillic_ef
+        alt+shift+Cyrillic_ef shift+3 shift+61 Cyrillic_be Caps_Lock Cyrillic_ef shift+Cyrillic_ef
+        ctrl+Cyrillic_es Caps_Lock
+    """,
+    "de": """
+        y z shift+z ctrl+z shift+7 ISO_Level3_Shift+q dead_acute,e adiaeresis ctrl+adiaeresis
+        alt+adiaeresis shift+adiaeresis
+    """,
+}
+
+CORPUS = (
+    "हिन्दी क्षि",
+    "தமிழ் கி க்ஷ",
+    "తెలుగు ಕನ್ನಡ",
+    "नमस्ते दुनिया",
+    "ကျေးဇူးတင်ပါတယ်",
+    "हिन्दुस्तान नमस्ते",
+    "ગુજરાતી ક્ષિ",
+    "বাংলা ক্ষি",
+    "الْعَرَبِيَّة لا",
+    "ภาษาไทย น้ำ",
+    "한글",
+    "Z͑̔áçô",
+    "👩‍💻👨‍👩‍👧‍👦🇩🇪❤️👋🏿1️⃣",
+    "·Ω─○±ø",
+    "🇦",
+    "☀️♥︎",
+    "😀︎",
+)
+MICE = {"legacy": "", "utf8": "\033[?1005h", "sgr": "\033[?1006h"}
+
+
+def capture(dest, name, setup):
+    os.write(1, (setup + "\033[2J\033[HREADY-" + str(name) + "-").encode())
+    data = bytearray()
+    while not data.endswith(b"END-TEST"):
+        data.extend(os.read(0, 65536))
+    (dest / str(name)).write_bytes(data[:-8])
+
+
+def fixture(dest):
+    tty.setraw(0)
+    if dest.name == "actions":
+        capture(dest, "keys", "\033[=3u")
+        capture(dest, "paste", "\033[=0u\033[?2004h")
+    elif dest.name.startswith("other"):
+        os.write(1, b"\033[2J\033[H")
+        cprs = []
+        for line in CORPUS:
+            os.write(1, (line + "|\033[6n").encode())
+            answer = bytearray()
+            while not answer.endswith(b"R"):
+                answer.extend(os.read(0, 256))
+            cprs.append(bytes(answer))
+            os.write(1, b"\r\n")
+        (dest / "cprs").write_bytes(b"\n".join(cprs))
+        os.write(1, b"CORPUS-END")
+        os.read(0, 256)
+        for name, mode in MICE.items():
+            capture(dest, name, "\033[?1005l\033[?1006l\033[?1002h" + mode)
+    else:
+        for f in FLAGS:
+            setup = "\033[?1h\033=" if f == "app" else ""
+            capture(dest, f, f"\033[={0 if f == 'app' else f}u{setup}")
+    time.sleep(10)
+
+
+def launch(t, cmd):
+    t.wait_for("@demo")
+    # A physical Return can be released after the fixture enabled flag 2.
+    # Submit the shell command as one write before starting the key matrix.
+    t._remote(
+        "send-text", "--bracketed-paste=disable", "--", "\033[200~" + shlex.join(cmd) + "\033[201~\r"
+    )
+
+
+def run(layout, inside):
+    dest = OUT / (layout + ("-pane" if inside else "-direct"))
+    dest.mkdir(exist_ok=True)
+    # A reused evidence directory must not satisfy a new completion check.
+    (dest / ("sgr" if layout == "other" else "app")).unlink(missing_ok=True)
+    cmd = ["python3", str(HERE), "--fixture", str(dest)]
+    with Terminal([BINARY, "--demo"] if inside else cmd, cols=100, rows=26) as t:
+
+        def send(text):
+            t._remote(
+                "send-text",
+                "--bracketed-paste=enable" if inside else "--bracketed-paste=disable",
+                "--",
+                text,
+            )
+
+        if inside:
+            launch(t, cmd)
+        if layout == "other":
+            t.wait_for("CORPUS-END")
+            t.settle()
+            png = t.screenshot(dest / "text.png")
+            w, h = t.cell
+            region = f"{40 * w}x{len(CORPUS) * h}+{25 * w if inside else 0}+{2 * h if inside else 0}"
+            (dest / "text.rgb").write_bytes(
+                t._run("convert", png, "-crop", region, "+repage", "-depth", 8, "rgb:-")
+            )
+            (dest / "text").write_text(t.screen())
+            if inside:
+                t.key("ctrl+b", "b")
+            t.resize(250, 26)
+            send("NEXT")
+            w, h = t.cell
+
+            def point(x, y):
+                return (x - 1 + int(inside)) * w + w // 2, (y - 1 + 2 * int(inside)) * h + h // 2
+
+            for name in MICE:
+                t.wait_for(f"READY-{name}-")
+                t.click(*point(7, 3))
+                t.drag(*point(3, 5), *point(99, 2))
+                t._x("keydown", "Control_L")
+                t.click(*point(11, 8))
+                t._x("keyup", "Control_L")
+                t.wheel(*point(24, 6), 1)
+                t.wheel(*point(24, 6), -1)
+                t.click(*point(178, 7), 3)
+                t.click(*point(223, 4))
+                t.click(*point(242, 4))
+                time.sleep(0.10)
+                send("END-TEST")
+            t._wait(lambda _: (dest / "sgr").exists(), "fixture finished", 4)
+            return
+        t._run("setxkbmap", "-layout", layout)
+        if layout == "us":
+            # Fixed keycode avoids transient XKB remaps for F13.
+            t._run("xmodmap", "-e", "keycode 191 = F13")
+        for f in FLAGS:
+            try:
+                t.wait_for(f"READY-{f}-")
+            except TimeoutError:
+                print(layout, inside, f, t.screen())
+                raise
+            t._x("key", "--delay", 10, *[x for k in KEYS[layout].split() for x in (*k.split(","), "75")])
+            time.sleep(0.10)
+            send("END-TEST")
+        t._wait(lambda _: (dest / "app").exists(), "fixture finished", 4)
+
+
+def actions():
+    dest = OUT / "actions"
+    dest.mkdir(exist_ok=True)
+    (dest / "paste").unlink(missing_ok=True)
+    with Terminal([BINARY, "--demo"], cols=100, rows=26) as t:
+
+        def raw(s):
+            t._remote("send-text", "--bracketed-paste=disable", "--", s)
+
+        def hold(key):
+            t._x("keydown", key, "sleep", ".96", "keyup", key)
+
+        launch(t, ["python3", str(HERE), "--fixture", str(dest)])
+        t.wait_for("READY-keys-")
+        t._run("setxkbmap", "-layout", "ru")
+        t.key("ctrl+Cyrillic_i", "shift+61")
+        t.wait_for("Help")
+        t.key("Escape")
+        t.key("ctrl+Cyrillic_i", "Cyrillic_che")
+        t.wait_for("Close pane?")
+        t._run("setxkbmap", "-layout", "us")
+        t.key("ctrl+y", "shift+y", "Return", "a", "b")
+        time.sleep(0.1)
+        assert "Close pane?" in t.screen()
+        t.screenshot(dest / "confirm.png")
+        hold("n")
+        t.key("ctrl+b", "w")
+        t.wait_for("Switch")
+        hold("Return")
+        t.key("ctrl+b", "c")
+        t.wait_for("2 shell")
+        t.key("ctrl+b", "x")
+        t.wait_for("Close pane?")
+        hold("y")
+        t.wait_for("READY-keys-")
+        raw("END-TEST")
+        t.wait_for("READY-paste-")
+        leaked = (dest / "keys").read_bytes()
+        assert not leaked, leaked
+        chunk = "ab😀क्षिф" * 2048
+        raw("\033[20")
+        raw("0~")
+        for _ in range(64):
+            raw(chunk)
+        raw("\033[201")
+        raw("~END-TEST")
+        t._wait(lambda _: (dest / "paste").exists(), "streamed paste", 6)
+        expected = ("\033[200~" + chunk * 64 + "\033[201~").encode()
+        received = (dest / "paste").read_bytes()
+        assert received == expected, (len(expected), len(received))
+        print(f"held keys stayed in overlays, {len(received)} paste bytes preserved")
+
+
+def compare():
+    diffs = []
+    for layout, keys in KEYS.items():
+        for f in FLAGS:
+
+            def events(tag, layout=layout, f=f):
+                raw = (OUT / (layout + "-" + tag) / str(f)).read_bytes()
+                return re.split(rb"\x1b\[20(?:;\d+)?~(?:\x1b\[20;\d+:3~)?", raw)
+
+            a, b = events("direct"), events("pane")
+            if not len(a) == len(b) == len(keys.split()) + 1:
+                diffs.append(f"{layout} {f} missing delim {len(a)} {len(b)}")
+                continue
+            for k, u, v in zip(keys.split(), a, b):
+                if u != v:
+                    diffs.append(f"{layout} {f} {k} {u!r} != {v!r}")
+    for name in ("cprs", *MICE):
+        a, b = [(OUT / ("other-" + tag) / name).read_bytes() for tag in ("direct", "pane")]
+        if a != b:
+            diffs.append(f"{name} {a!r} != {b!r}")
+    if (OUT / "other-pane/text.rgb").read_bytes() != (OUT / "other-direct/text.rgb").read_bytes():
+        diffs.append("corpus pixels differ")
+    for tag in ("direct", "pane"):
+        visible = (OUT / ("other-" + tag) / "text").read_text()
+        for line in CORPUS:
+            if line + "|" not in visible:
+                diffs.append(f"{tag} missing {line}")
+    print("\n".join(diffs))
+    print(
+        sum(len(s.split()) for s in KEYS.values()) * len(FLAGS), "key cases,", len(diffs), "differences"
+    )
+    assert not diffs
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=Path(os.getenv("CARGO_TARGET_DIR", HERE.parents[2] / "target")) / "debug/corral",
+    )
+    parser.add_argument("--fixture", type=Path)
+    parser.add_argument("--out", type=Path, default=HERE.parent / "artifacts/corral-keys")
+    args = parser.parse_args()
+    if args.fixture:
+        fixture(args.fixture)
+    else:
+        OUT = args.out.resolve()
+        OUT.mkdir(parents=True, exist_ok=True)
+        BINARY = args.binary.resolve()
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            futures = [
+                pool.submit(run, layout, inside)
+                for layout in (*KEYS, "other")
+                for inside in (False, True)
+            ]
+            futures.append(pool.submit(actions))
+            for job in futures:
+                job.result()
+        compare()
