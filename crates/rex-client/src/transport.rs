@@ -1,5 +1,8 @@
+#[path = "../../ssh_stderr.rs"]
+mod ssh_stderr;
 use crate::{Error, Result};
 use futures_util::{SinkExt, StreamExt};
+use ssh_stderr::Diagnostic;
 use std::{
     env,
     path::{Path, PathBuf},
@@ -35,7 +38,7 @@ pub struct Transport {
 struct Tunnel {
     host: String,
     remote: String,
-    child: Option<Child>,
+    child: Option<(Child, Diagnostic)>,
     _dir: tempfile::TempDir,
 }
 
@@ -101,14 +104,14 @@ impl Transport {
     pub async fn local_path(&self) -> Result<&Path> {
         if let Some(lock) = &self.tunnel {
             let mut t = lock.lock().await;
-            if let Some(child) = &mut t.child
+            if let Some((child, _)) = &mut t.child
                 && child.try_wait()?.is_some()
             {
                 t.child = None;
             }
             if t.child.is_none() {
                 let _ = std::fs::remove_file(&self.path);
-                let child = Command::new("ssh")
+                let mut child = Command::new("ssh")
                     .args([
                         "-NT",
                         "-oBatchMode=yes",
@@ -124,15 +127,21 @@ impl Transport {
                     .arg(&t.host)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()?;
-                t.child = Some(child);
+                let stderr = Diagnostic::capture(child.stderr.take().expect("piped stderr"));
+                t.child = Some((child, stderr));
             }
             while !self.path.exists() {
-                if let Some(child) = &mut t.child
+                if let Some((child, _)) = &mut t.child
                     && child.try_wait()?.is_some()
                 {
+                    if let Some((_, stderr)) = t.child.take()
+                        && let Some(reason) = stderr.finish().await
+                    {
+                        return Err(std::io::Error::other(format!("SSH · {reason}")).into());
+                    }
                     return Err(Error::Protocol("SSH forwarding failed"));
                 }
                 sleep(Duration::from_millis(25)).await;

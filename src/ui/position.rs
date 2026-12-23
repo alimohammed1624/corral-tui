@@ -47,7 +47,7 @@ impl Saved {
             .iter()
             .find(|t| self.tab.as_ref() == Some(&Key::from(&t.id)));
         let Some(tab) = tab else {
-            return Some(session_focus(session));
+            return session.tabs.first().and_then(tab_focus);
         };
         tab_focus(tab)
     }
@@ -201,10 +201,16 @@ impl App {
             !s.loaded && matches!(s.connection, Connection::Connecting | Connection::Connected)
         };
         let saved = self.saved_server();
-        let first = self
+        let live = self
             .servers
             .iter()
-            .position(|s| loaded(s) && !s.sessions.is_empty())
+            .position(|s| loaded(s) && s.panes().next().is_some());
+        let first = live
+            .or_else(|| {
+                self.servers
+                    .iter()
+                    .position(|s| loaded(s) && !s.sessions.is_empty())
+            })
             .or_else(|| self.servers.iter().position(loaded));
         let Some(first) = first else {
             self.position.acted |= acted;
@@ -216,7 +222,7 @@ impl App {
         let wait = restored.is_none()
             && (saved.is_some_and(|i| pending(&self.servers[i]))
                 || self.servers[..first].iter().any(pending)
-                || self.servers[first].sessions.is_empty() && self.servers.iter().any(pending));
+                || live.is_none() && self.servers.iter().any(pending));
         if !acted
             && wait
             && Instant::now()
@@ -231,7 +237,10 @@ impl App {
             self.restore_zoom(i, &id);
             (i, Some(id))
         } else {
-            let i = if self.position.acted && loaded(&self.servers[self.active]) {
+            let i = if self.position.acted
+                && loaded(&self.servers[self.active])
+                && self.servers[self.active].panes().next().is_some()
+            {
                 self.active
             } else {
                 first
@@ -254,9 +263,13 @@ impl App {
         if saved.is_some_and(|i| loaded(&self.servers[i])) {
             self.position.restore_by = None;
         }
-        self.initial_selection = false;
-        self.set_selection(i, target, false);
-        self.dirty = true;
+        // An empty screen is provisional while a slower server connects.
+        // Commit it on user action, just like any other startup choice.
+        if self.active != i || self.focus != target {
+            self.set_selection(i, target, false);
+            self.dirty = true;
+        }
+        self.initial_selection = !acted && live.is_none() && self.servers.iter().any(pending);
     }
 }
 

@@ -460,6 +460,14 @@ impl Screen {
         if size == self.size {
             return;
         }
+        // Only an actual server resize moves pins. Panning a smaller
+        // viewport or rewrapping a frozen copy must keep the original anchor.
+        if self.quirks.clamp_image_columns && !self.frozen && size.cols < self.size.cols {
+            self.graphics.clamp_columns(size.cols);
+            for page in self.primary.iter_mut().chain(&mut self.vt.images) {
+                page.clamp_columns(size.cols);
+            }
+        }
         if self.term.mode().contains(Mode::ALT_SCREEN) {
             // Term::resize always pulls history into the inactive primary
             // grid. Resize that page with the same rules as a visible one.

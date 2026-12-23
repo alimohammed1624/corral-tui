@@ -172,7 +172,34 @@ impl Client {
         target: CloseTarget<'_>,
         expected: &HashSet<&str>,
     ) -> Result<()> {
+        self.close_selection(sid, target, expected, false).await
+    }
+
+    /// The user also confirmed removal of the containing session.
+    pub async fn close_last(
+        &self,
+        sid: &str,
+        target: CloseTarget<'_>,
+        expected: &HashSet<&str>,
+    ) -> Result<()> {
+        self.close_selection(sid, target, expected, true).await
+    }
+
+    async fn close_selection(
+        &self,
+        sid: &str,
+        target: CloseTarget<'_>,
+        expected: &HashSet<&str>,
+        last: bool,
+    ) -> Result<()> {
         let fresh = self.view(sid).await?;
+        if last
+            && (fresh.windows.len() != 1
+                || fresh.blocks().count() != expected.len()
+                || expected.is_empty())
+        {
+            return Err(Error::SelectionChanged);
+        }
         let mut actual = HashSet::new();
         let mut found = matches!(target, CloseTarget::Session);
         for window in &fresh.windows {
@@ -195,7 +222,7 @@ impl Client {
         if !found || actual != *expected {
             return Err(Error::SelectionChanged);
         }
-        if let CloseTarget::Block(id) = target {
+        if !last && let CloseTarget::Block(id) = target {
             return self.close_block(sid, id).await;
         }
         if let CloseTarget::Window(id) = target
@@ -220,7 +247,7 @@ impl Client {
             outcome = outcome.and(result);
         }
         outcome?;
-        if let CloseTarget::Window(id) = target {
+        if !last && let CloseTarget::Window(id) = target {
             return if self
                 .view(sid)
                 .await?
@@ -240,14 +267,35 @@ impl Client {
             #[serde(default, deserialize_with = "nullable")]
             blocks: Vec<serde::de::IgnoredAny>,
         }
-        let (view, all) = tokio::try_join!(biased;
+        #[derive(Deserialize)]
+        struct Clients {
+            clients: Vec<Peer>,
+        }
+        #[derive(Deserialize)]
+        struct Peer {
+            client_id: String,
+        }
+        let (view, all, peers) = tokio::try_join!(biased;
             self.view(sid),
-            self.typed::<Blocks>("session.list_blocks", json!({"session_id":sid}))
+            self.typed::<Blocks>("session.list_blocks", json!({"session_id":sid})),
+            async { self.typed::<Clients>("client.list",json!({"session_id":sid})).await.map_err(|_|Error::SessionUncertain) }
         )?;
         if !view.windows.is_empty() || !all.blocks.is_empty() {
             return Err(Error::BlocksKept);
         }
-        self.destroy(sid).await
+        match &*self.connection().borrow() {
+            crate::Connection::Connected { client_id, .. } if !client_id.is_empty() => {
+                if peers
+                    .clients
+                    .iter()
+                    .any(|peer| peer.client_id != *client_id)
+                {
+                    return Err(Error::SessionShared);
+                }
+            }
+            _ => return Err(Error::SessionUncertain),
+        }
+        self.destroy_empty(sid).await
     }
 
     pub async fn destroy(&self, sid: &str) -> Result<()> {

@@ -44,6 +44,8 @@ pub enum Error {
         "terminal {address} started, layout write failed or could not be confirmed; check for an orphan: {source}"
     )]
     Unplaced { address: String, source: Box<Error> },
+    #[error("Kept terminal {0} · activity or layout changed while closing")]
+    Kept(String),
     #[error("layout updated but terminal {address} may still be running: {source}")]
     CloseFailed { address: String, source: Box<Error> },
 }

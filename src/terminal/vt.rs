@@ -276,6 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn only_live_rex_resizes_move_image_pins_to_the_right_edge() {
+        for rex in [false, true] {
+            let mut live = page("\x1b[1;10H\x1b_Ga=T,i=1,c=2,r=1,s=1,v=1,f=24,C=1;AAAA\x1b\\");
+            live.quirks.clamp_image_columns = rex;
+            let mut frozen = live.freeze();
+            for screen in [&mut live, &mut frozen] {
+                screen.resize(Size::new(6, 6));
+                screen.resize(Size::new(12, 6));
+                let images =
+                    screen
+                        .graphics
+                        .visible(ratatui::layout::Rect::new(0, 0, 12, 6), 0, false);
+                assert_eq!(images[0].area.x, if rex && !screen.frozen { 5 } else { 9 });
+            }
+        }
+    }
+
+    #[test]
     fn pending_wrap_obeys_the_operation() {
         for op in ["K", "J", "X", "P", "3P", "@", "?K"] {
             let s = page(&format!("abcdefghijkl\x1b[{op}Z"));

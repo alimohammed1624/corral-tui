@@ -70,14 +70,21 @@ pub(crate) struct Rpc {
 struct Call {
     id: u64,
     independent: bool,
+    guarded_session: Option<String>,
     wire: String,
     reply: oneshot::Sender<Result<Response>>,
 }
 impl Rpc {
     pub async fn call(&self, method: &str, payload: Value) -> Result<Response> {
-        self.enqueue(method, payload, true).await
+        self.enqueue(method, payload, true, None).await
     }
-    async fn enqueue(&self, method: &str, payload: Value, internal: bool) -> Result<Response> {
+    async fn enqueue(
+        &self,
+        method: &str,
+        payload: Value,
+        internal: bool,
+        guarded_session: Option<String>,
+    ) -> Result<Response> {
         // Rex replies out of order. Pipeline independent model reads,
         // never dependent writes (terminal.write is NOT an ordered RPC).
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -87,6 +94,8 @@ impl Rpc {
             "session.view"
                 | "com.superlogical.terminal.title"
                 | "com.superlogical.terminal.program_status"
+                | "client.list"
+                | "session.list_blocks"
                 | "data.connect"
                 | "block.close"
                 | "session.focus_block"
@@ -103,6 +112,7 @@ impl Rpc {
         let call = Call {
             id,
             independent,
+            guarded_session,
             wire,
             reply,
         };
@@ -172,6 +182,10 @@ impl Client {
                     Ok((mut ws, info, limit)) => {
                         let (tx, mut requests) = mpsc::channel(32);
                         let rpc = Rpc { tx, limit };
+                        let Connection::Connected { ref client_id, .. } = info else {
+                            unreachable!()
+                        };
+                        let client_id = client_id.clone();
                         let events = publish.events.subscribe();
                         let follow = async {
                             let follower = model::Follower::load(&rpc).await?;
@@ -189,7 +203,7 @@ impl Client {
                                 let _=timeout(Duration::from_secs(1),ws.close(None)).await;
                                 return
                             },
-                            err=drive(&mut ws,&mut requests,&publish.events,generation)=>err,
+                            err=drive(&mut ws,&mut requests,&publish.events,generation,&client_id)=>err,
                             err=follow=>err,
                         }
                     }
@@ -234,7 +248,18 @@ impl Client {
     /// Low-level Rex RPC for extensions. Errors on disconnect, never retries.
     pub async fn call(&self, method: &str, payload: Value) -> Result<Response> {
         let rpc = self.0.route.borrow().clone().ok_or(Error::Disconnected)?;
-        rpc.enqueue(method, payload, false).await
+        rpc.enqueue(method, payload, false, None).await
+    }
+    pub(crate) async fn destroy_empty(&self, sid: &str) -> Result<()> {
+        let rpc = self.0.route.borrow().clone().ok_or(Error::Disconnected)?;
+        rpc.enqueue(
+            "session.destroy",
+            json!({"session_id":sid}),
+            false,
+            Some(sid.into()),
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -287,7 +312,13 @@ async fn drive(
     requests: &mut mpsc::Receiver<Call>,
     events: &broadcast::Sender<Arc<Event>>,
     generation: u64,
+    client_id: &str,
 ) -> Result<()> {
+    // Observe the control feed directly. A model follower may still be
+    // processing an older revision while the final request waits to write.
+    let mut recent = BTreeMap::<String, Instant>::new();
+    let mut gap = None;
+    const RECENT: Duration = Duration::from_secs(60);
     let mut pending = BTreeMap::new();
     let mut serial = None;
     let mut last_seq = 0;
@@ -304,6 +335,17 @@ async fn drive(
             call=requests.recv(), if serial.is_none() && pending.len() < 32=>{
                 let call=call.ok_or(Error::Disconnected)?;
                 if call.reply.is_closed(){continue}
+                if let Some(sid) = &call.guarded_session {
+                    let reason = if recent.get(sid).is_some_and(|time|time.elapsed()<RECENT) {
+                        Some(Error::SessionShared)
+                    } else if gap.is_some_and(|time:Instant|time.elapsed()<RECENT) {
+                        Some(Error::SessionUncertain)
+                    } else { None };
+                    if let Some(error) = reason {
+                        let _=call.reply.send(Err(error));
+                        continue;
+                    }
+                }
                 let write_deadline=if probing {idle} else {idle+GRACE};
                 timeout_at(write_deadline,ws.send(Message::text(call.wire))).await??;
                 if !call.independent {serial=Some(call.id);}
@@ -377,6 +419,15 @@ async fn drive(
                     event["type"].as_str().unwrap_or_default()
                 };
                 last_seq = seq;
+                if name == "event_dropped" {
+                    gap = Some(Instant::now());
+                } else if matches!(name, "client_connected" | "client_disconnected")
+                    && let Some(sid) = &session_id
+                    && event["payload"]["client_id"] != client_id
+                {
+                    recent.retain(|_, at| at.elapsed() < RECENT);
+                    recent.insert(sid.clone(), Instant::now());
+                }
                 let _ = events.send(Arc::new(Event {
                     seq,
                     generation,

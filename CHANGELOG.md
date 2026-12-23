@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.2]
+
+**Closing panes and sessions**
+
+- Closing the last Rex pane or tab asks to close the session too. Corral
+  keeps an empty session for other clients who are using it or just left.
+- A program that exits on Rex leaves its session in place. Corral marks
+  empty sessions and starts in a live pane when one is available.
+- Corral keeps a herdr-core terminal when it detects another viewer
+  resizing it or a late change to the desktop layout during a close.
+- When another client takes away your pane, typing and pastes stay blocked
+  until you press Return on its own, press Esc, click a pane or navigate.
+  After a confirmed program exit, a short pause also resumes input.
+- Close prompts and notices shorten long names in the middle so the
+  choices stay visible.
+
+**Connections**
+
+- SSH failures show the reason in Corral and in the log, including a
+  changed host key or a rejected login.
+- Connecting over SSH from tmux or screen keeps the graphics query out
+  of the pane title.
+- When a Rex pane narrows, live images now use the same right edge as
+  images restored after reconnecting.
+
 ## [0.1.1]
 
 **Copy and search**

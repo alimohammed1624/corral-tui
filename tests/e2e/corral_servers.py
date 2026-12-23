@@ -413,7 +413,7 @@ def operations(t, s, rex):
 
     def tabs():
         if rex:
-            return s.api("session.view", session_id=work["session_id"])["windows"]
+            return s.api("session.view", session_id=work["session_id"]).get("windows", [])
         return next(x["tabs"] for x in sessions() if x["id"] == work["id"])
 
     def blocks():
@@ -498,7 +498,20 @@ def operations(t, s, rex):
         until(lambda: len(sessions()) == 2, "new session after last pane")
         t.wait_for("space 2")
     close(t, "shift+x")
-    until(lambda: len(sessions()) == 1, "close session")
+    if rex:
+        # The independent CLI check of session.view briefly attaches to
+        # Rwork. Preserve the empty session for this recent client.
+        t.wait_for("Kept empty session")
+        assert not tabs()
+        shot(t, "R-recent-client")
+        prefix(t, "shift+c")
+        new = until(lambda: next((row for row in sessions() if row["session_id"] not in
+                                  (work["session_id"], s.sid)), None), "unshared session")
+        t.wait_for(new["label"])
+        close(t, "shift+x")
+        until(lambda: new not in sessions(), "close unshared session")
+    else:
+        until(lambda: len(sessions()) == 1, "close session")
     if not rex:
         assert hc_doc(s)["extra"] == 42
         until(lambda: len(s.hc("terminal.list")["terminals"]) == count, "no orphan terminals")
@@ -765,6 +778,47 @@ MaxSessions 0
     finally:
         process.terminate()
         process.wait(timeout=5)
+
+
+def ssh_failures(s):
+    """The loopback server presents a changed key, then refuses our key."""
+    d = s.root
+
+    def check(tag, reason, name):
+        with Terminal(ssh_args(tag), cols=134, rows=26) as t:
+            t.wait_for(reason)
+            until(lambda: reason in s.log(), "SSH cause in log")
+            shot(t, name)
+            detach(t)
+
+    def ssh_args(tag):
+        kind = backend(tag)
+        args = s.corral("--backend", kind, "--socket", f"{kind}=/private", "--ssh", kind + "=loop")
+        args[args.index("PATH=/usr/bin:/bin")] = f"PATH={d}:/usr/bin:/bin"
+        return args
+
+    # Simulate a resolver error locally without performing any DNS lookup.
+    wrapper = d / "ssh"
+    wrapper.write_text("""#!/bin/sh
+case " $* " in *" -oBatchMode=yes "*) ;; *) exit 1;; esac
+head -c 100000 /dev/zero >&2
+printf '\\033ssh: Could not resolve hostname loop\\007\\n' >&2
+exit 255
+""")
+    wrapper.chmod(0o700)
+    check("H", "Could not resolve hostname", "ssh-resolution")
+    assert "\x1b" not in s.log() and "\a" not in s.log()
+    if not shutil.which("sshd") or os.getuid() == 0:
+        print("SKIP loopback failures require sshd and an ordinary user")
+        return
+    with sshd(s, 0):
+        hosts = d / "known_hosts"
+        old = hosts.read_text()
+        hosts.write_text(old.split()[0] + " " + (d / "client.pub").read_text())
+        check("R", "IDENTIFICATION HAS CHANGED", "ssh-changed")
+        hosts.write_text(old)
+        (d / "client.pub").write_text("")
+        check("H", "Permission denied", "ssh-denied")
 
 
 def localhost_ssh(s):
@@ -1238,6 +1292,11 @@ def minimized(s):
         t.wait_for("Minimized")
         other.wait_for("Minimized")
         time.sleep(.65)
+        t.wait_for("Return to resume")
+        t.type("BEFOREESC")
+        t.wait_for("discarded typed input")
+        assert all("BEFOREESC" not in text(bid) for bid in (s.bid, s.ralt, floating))
+        t.key("esc")
         line(t, "echo TILED-$((6*7))")
         t.wait_for("│TILED-42")
         assert "TILED-42" in text(s.bid) and "TILED-42" not in text(floating)
@@ -2166,6 +2225,8 @@ def restart_actions(s, tag):
         # A replacement pane guards against unsolicited focus changes.
         # Check the whole interval for leaked bytes before fresh input.
         time.sleep(.65)
+        t.type("guarded")
+        t.key("enter")  # deliberate acknowledgement, consumed locally
         assert second.read_bytes() == b"", second.read_bytes()
         t.type("z")
         until(lambda: second.read_bytes() == b"z", "only new input reached replacement")
@@ -2236,6 +2297,48 @@ def mutations(s):
         for rex in (False, True):
             operations(t, s, rex)
     ui_case(s, exercise, 114)
+
+
+def rex_last(s):
+    """Last pane and last tab both require explicit session confirmation."""
+    print("R last pane and tab", flush=True)
+    s.api("block.close", session_id=s.sid, block_id=s.ralt)
+    for key, name in [("x", "Rseed"), ("shift+7", "LastTab")]:
+        if name == "LastTab":
+            s.api("session.create", label=name, initial_windows=[
+                dict(layout=dict(block=dict(flavor="com.superlogical.terminal.shell")))])
+        with Terminal(s.corral("--backend", "rex"), cols=124, rows=26) as t:
+            t.wait_for(name)
+            prefix(t, key)
+            t.wait_for("This also closes the session " + name)
+            shot(t, "R-" + ("last-pane" if key == "x" else "last-tab"))
+            t.key("y")
+            until(lambda: not s.api("session.list").get("sessions"), "last close")
+            t.wait_for("No sessions")
+            detach(t)
+
+
+def rex_empty(s):
+    """Keep a shell's empty session, but start in the one with a live pane."""
+    print("R exit and startup", flush=True)
+    s.api("block.close", session_id=s.sid, block_id=s.ralt)
+    args = s.corral("--backend", "rex")
+    with Terminal(args, cols=124, rows=26) as t:
+        t.wait_for("HISTORYEND")
+        line(t, "exit")
+        until(lambda: not s.api("session.view", session_id=s.sid).get("windows"), "shell exit")
+        t.wait_for("Rseed")
+        until(lambda: "HISTORYEND" not in t.screen(), "empty session displayed")
+        shot(t, "R-empty-after-exit")
+        detach(t)
+    options = dict(shell="none", command=["/bin/sh", "-c", "echo LIVE; exec /bin/sh"])
+    block = dict(flavor="com.superlogical.terminal.shell", options=options)
+    s.api("session.create", label="Other", initial_windows=[dict(layout=dict(block=block))])
+    with Terminal(args, cols=124, rows=26) as t:
+        t.wait_for("LIVE")
+        t.wait_for("Rseed")
+        shot(t, "R-skip-empty")
+        detach(t)
 
 
 def exit_race(s):
@@ -2377,6 +2480,12 @@ os.kill(os.getpid(), 9)
         t._remote("send-text", "--bracketed-paste=disable", "--", "BAD-TAIL\x1b[201~")
         time.sleep(.2)
         assert "BAD-TAIL" not in s.hc("terminal.read", terminal="t4")["text"]
+        t.wait_for("Return to resume")
+        t.type("BEFOREESC")
+        t.wait_for("discarded paste and typed input")
+        for terminal in s.hc("terminal.list")["terminals"]:
+            assert "BEFOREESC" not in s.hc("terminal.read", terminal=terminal["address"])["text"]
+        t.key("esc")
         line(t, "echo SURVIVED")
         t.wait_for("│SURVIVED")
         shot(t, "H-kept")
@@ -2993,7 +3102,7 @@ def main():
     OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     cases = [
-        exit_race, exit_last, exit_record, minimized, distinct_sessions, rename_replaced, rex_paste_limit,
+        rex_last, rex_empty, exit_race, exit_last, exit_record, minimized, distinct_sessions, rename_replaced, rex_paste_limit,
         desktop_focus, desktop_tab_without_focus, desktop_space_without_tab,
         outer_effects, agent_h, agent_r,
         frozen_rex, frozen, owner_redraw, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
@@ -3012,9 +3121,16 @@ def main():
             return
         cases = [delayed(tag, ms, args.ssh) for ms in [200, 50] for tag in "HR"]
     elif args.ssh:
-        cases.append(localhost_ssh)
+        cases.extend([localhost_ssh, ssh_failures])
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(isolated, cases))
+        jobs = [pool.submit(isolated, case) for case in cases]
+    failures = []
+    for case, job in zip(cases, jobs):
+        if error := job.exception():
+            error.add_note(case.__name__)
+            failures.append(error)
+    if failures:
+        raise ExceptionGroup("Server checks", failures)
     print("PASS", OUT)
 
 

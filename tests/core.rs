@@ -2912,26 +2912,105 @@ fn unmatched_or_disappeared_switch_target_cannot_dismiss_the_switcher() {
     }
 }
 #[test]
-fn automatic_focus_discards_tail_and_paste_until_intent_or_pause() {
-    for resume in ["return", "navigation", "click", "pause"] {
+fn automatic_focus_discards_tail_and_paste_until_deliberate_input() {
+    for resume in ["return", "navigation", "click", "escape", "release"] {
         let mut app = tree_app(3);
         tty_bytes(&mut app, b"first");
         let mut tree = sessions(3);
         tree[0].tabs.remove(0);
         app.event(0, Event::Tree(tree));
         render(&mut app);
-        tty_bytes(&mut app, b"suffix\x1b[200~PASTE\x1b[201~");
-        assert!(render(&mut app).contains("discarded paste"));
+        if resume == "release" {
+            app.enhanced_keyboard = true;
+            tty_bytes(&mut app, b"\x1b[97u\x1b[13u\x1b[13;1:3u");
+            assert!(render(&mut app).contains("Return to resume"));
+            tty_bytes(&mut app, b"\x1b[97;1:3u\x1b[13u");
+        } else {
+            tty_bytes(&mut app, b"suffix\rmore\x1b[200~PASTE\r\x1b[201~\r");
+            assert!(render(&mut app).contains("discarded paste"));
+            match resume {
+                "return" => {
+                    std::thread::sleep(std::time::Duration::from_millis(320));
+                    app.tick();
+                    tty_bytes(&mut app, b"\x1b[200~wrong\x1b[201~\rignored\r");
+                    assert!(render(&mut app).contains("Return to resume"));
+                    std::thread::sleep(std::time::Duration::from_millis(175));
+                    tty_bytes(&mut app, b"\r");
+                }
+                "navigation" => tty_bytes(&mut app, b"\x021"),
+                "click" => tty_bytes(&mut app, b"\x1b[<0;27;1M\x1b[<0;27;1m"),
+                _ => app.input(Input::Key(KeyEvent::new(KeyCode::Esc, Mod::NONE))),
+            }
+        }
+        assert!(!render(&mut app).contains("Return to resume"));
         assert_eq!(input_bytes(&app, 1), b"first");
         assert!(input_bytes(&app, 2).is_empty());
-        match resume {
-            "return" => tty_bytes(&mut app, b"\r"),
-            "navigation" => tty_bytes(&mut app, b"\x021"),
-            "click" => tty_bytes(&mut app, b"\x1b[<0;27;1M\x1b[<0;27;1m"),
-            _ => std::thread::sleep(std::time::Duration::from_millis(510)),
-        }
         tty_bytes(&mut app, b"next");
         assert_eq!(input_bytes(&app, 2), b"next", "{resume}");
+    }
+}
+
+#[test]
+fn a_frozen_final_frame_carries_an_exit_through_removal_only() {
+    for replace in [false, true] {
+        let mut app = tree_app(2);
+        app.event(0, Event::Tree(incarnation(false, 1)));
+        tty_bytes(&mut app, b"\x02n");
+        let old = app.focused_id().unwrap().clone();
+        app.event(0, Event::ProgramExited(old));
+        app.event(0, Event::Tree(incarnation(true, 1)));
+        assert!(app.focused_id().unwrap().exited);
+        app.event(
+            0,
+            Event::Tree(if replace {
+                incarnation(false, 2)
+            } else {
+                sessions(1)
+            }),
+        );
+        assert!(render(&mut app).contains("Focus changed"));
+        std::thread::sleep(std::time::Duration::from_millis(280));
+        app.tick();
+        assert_eq!(render(&mut app).contains("Focus changed"), replace);
+    }
+}
+
+#[test]
+fn only_an_exact_exit_in_the_next_tree_allows_a_quiet_resume() {
+    for case in ["exit", "wrong pane", "old tree", "second loss"] {
+        let mut app = tree_app(3);
+        if case != "second loss" {
+            app.event(
+                0,
+                Event::ProgramExited(Id::new("demo", if case == "wrong pane" { 3 } else { 1 })),
+            );
+        }
+        if case == "old tree" {
+            app.event(0, Event::Tree(sessions(3)));
+        }
+        let mut tree = sessions(3);
+        tree[0].tabs.remove(0);
+        app.event(0, Event::Tree(tree.clone()));
+        if case == "second loss" {
+            app.event(0, Event::ProgramExited(Id::new("demo", 2)));
+            tree[0].tabs.remove(0);
+            app.event(0, Event::Tree(tree));
+        }
+        render(&mut app);
+        tty_bytes(&mut app, b"x\x1b[200~paste\x1b[201~\r");
+        std::thread::sleep(std::time::Duration::from_millis(280));
+        app.tick();
+        assert_eq!(render(&mut app).contains("Focus changed"), case != "exit");
+        tty_bytes(&mut app, b"new");
+        assert_eq!(
+            input_bytes(&app, 2),
+            if case == "exit" {
+                b"new".as_slice()
+            } else {
+                b""
+            }
+        );
+        assert!(input_bytes(&app, 3).is_empty());
     }
 }
 
@@ -3475,6 +3554,151 @@ fn close_warning_tracks_the_session_and_cancels_if_the_effect_changes() {
                 let frame = render(&mut app);
                 assert!(frame.contains("Close ") && !frame.contains("also closes"));
             }
+        }
+    }
+}
+
+#[test]
+fn empty_saved_session_yields_to_live_panes_even_on_a_slower_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = hosts(&["rex"]);
+    first.restore_position(dir.path().into(), &["rex".into()]);
+    publish(&mut first, 0, sessions(0), "rex", 1);
+    assert!(render(&mut first).contains("No terminal tabs"));
+    first.save_position();
+    assert!(dir.path().join("position.json").exists());
+    for same in [false, true] {
+        let mut app = hosts(&["rex", "other"]);
+        app.restore_position(
+            dir.path().into(),
+            &["rex".into(), "other=herdr-core".into()],
+        );
+        let mut tree = sessions(0);
+        if same {
+            let mut live = sessions(1).remove(0);
+            live.id.local = "other".into();
+            live.title = "active".into();
+            tree.push(live);
+        }
+        publish(&mut app, 0, tree, "rex", 1);
+        if !same {
+            std::thread::sleep(std::time::Duration::from_millis(270));
+            app.tick();
+        }
+        publish(&mut app, 1, sessions(1), "other", 1);
+        assert_eq!(
+            app.focused_id(),
+            Some(&Id::new(if same { "rex" } else { "other" }, 1))
+        );
+        assert!(render(&mut app).contains("(empty) work"));
+        tty_bytes(&mut app, b"\x02w");
+        assert!(render(&mut app).contains("(empty) rex / work"));
+    }
+}
+
+#[test]
+fn extreme_labels_keep_overlays_usable_and_close_targets_intact() {
+    let long = |tag| format!("{tag}A{}Z{tag}", "界".repeat(510));
+    for command in b"x&XrtS?w[U" {
+        let mut app = App::new(
+            vec![Host {
+                id: "demo".into(),
+                title: long('H'),
+                capabilities: Capabilities::all(),
+            }],
+            'b',
+            24,
+        );
+        app.enable_updates(Default::default());
+        let mut tree = sessions(1);
+        tree[0].title = long('S');
+        tree[0].tabs[0].title = long('T');
+        let Layout::Leaf(p) = &mut tree[0].tabs[0].root else {
+            unreachable!()
+        };
+        p.title = long('P');
+        let id = Id::new("demo", "session");
+        let targets = [Id::new("demo", 1), Id::new("demo", "tab1")];
+        app.event(
+            0,
+            Event::ClosingSessions(targets.map(|t| (t, id.clone())).into()),
+        );
+        publish(&mut app, 0, tree, "demo", 1);
+        render(&mut app);
+        app.notice(&long('N'));
+        let frame = render(&mut app);
+        assert!(frame.contains("NA") && frame.contains("ZN"));
+        tty_bytes(&mut app, &[2, *command]);
+        let frame = render(&mut app);
+        assert!(!frame.contains("Enlarge"), "{frame}");
+        let tag = match command {
+            b'x' | b'r' => 'P',
+            b'&' | b't' => 'T',
+            b'X' | b'S' => 'S',
+            b'?' => {
+                assert!(frame.contains("Help"));
+                app.event(0, Event::Tree(sessions(0)));
+                let cancelled = render(&mut app);
+                assert!(cancelled.contains("Cancelled") && cancelled.contains("Esc or Enter"));
+                continue;
+            }
+            b'w' => {
+                assert!(frame.contains("Switch") && frame.contains("TA") && frame.contains("ZT"));
+                continue;
+            }
+            b'[' => {
+                assert!(frame.contains("COPY"));
+                continue;
+            }
+            b'U' => {
+                assert!(frame.contains("Update"));
+                continue;
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            frame.contains(&format!("{tag}A")) && frame.contains(&format!("Z{tag}")),
+            "{frame}"
+        );
+        if b"x&X".contains(command) {
+            assert!(frame.contains("y  Close") && frame.contains("Cancel"));
+            if *command != b'X' {
+                assert!(frame.contains("also closes the session SA") && frame.contains("ZS"));
+            }
+            let mut narrow = Terminal::new(TestBackend::new(28, 10)).unwrap();
+            narrow.draw(|f| app.draw(f)).unwrap();
+            let compact: String = narrow
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                compact.contains("y Close n Cancel") && compact.contains("Close "),
+                "{compact}"
+            );
+            tty_bytes(&mut app, b"y");
+            assert!(
+                matches!(app.outbox.last(),Some((_,Request::Close{expected,..})) if expected.contains(&Id::new("demo",1)))
+            );
+        } else {
+            assert!(frame.contains("Type to replace"));
+            tty_bytes(&mut app, b"\r");
+            assert!(
+                !app.outbox
+                    .iter()
+                    .any(|(_, r)| matches!(r, Request::Rename(..) | Request::RenameTab(..)))
+            );
+            tty_bytes(&mut app, b"\x02c");
+            tty_bytes(&mut app, &[2, *command]);
+            let pending = render(&mut app);
+            assert!(
+                pending.contains("waiting for new destination") && pending.contains("Esc cancel")
+            );
+            app.input(Input::Key(KeyEvent::new(KeyCode::Esc, Mod::NONE)));
+            tty_bytes(&mut app, b"\x02x");
+            assert!(render(&mut app).contains("Waiting for destination · Esc to cancel"));
         }
     }
 }

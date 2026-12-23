@@ -45,6 +45,10 @@ pub enum Error {
     SelectionChanged,
     #[error("Kept new or unconfirmed panes")]
     BlocksKept,
+    #[error("Kept empty session · another client is attached or was recently active")]
+    SessionShared,
+    #[error("Kept empty session · could not verify other clients")]
+    SessionUncertain,
     #[error("client queue full")]
     Busy,
     #[error("size limit exceeded")]

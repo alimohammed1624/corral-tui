@@ -341,7 +341,7 @@ def servers():
                     doc["value"]["spaces"].append({"id": "empty", "name": "Empty", "tabs": []})
                     s.hc("doc.set", name="herdr-app", **doc)
                     t.wait_for("Empty")
-                    row = next(i for i, row in enumerate(t.screen().splitlines()) if "   Empty" in row)
+                    row = next(i for i, row in enumerate(t.screen().splitlines()) if "   (empty) Empty" in row)
                     t.click(60, row * 19 + 9)
                     t.wait_for("No terminal tabs")
                     shot(t, "empty")

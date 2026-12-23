@@ -156,6 +156,9 @@ impl Editor {
         self.align();
     }
     pub fn display(&self, width: usize) -> String {
+        if self.selected {
+            return format!("› {}▏", view::middle(&self.text, width.saturating_sub(3)));
+        }
         let (before, after) = self.text.split_at(self.at);
         let mut start = before.len();
         for (index, _) in before.grapheme_indices(true).rev() {

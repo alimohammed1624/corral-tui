@@ -91,6 +91,7 @@ impl Driver for Herdr {
             exits: tokio::task::JoinSet::new(),
             exit_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             failures: HashMap::new(),
+            ended: HashSet::new(),
             projection: Projection::default(),
             completions: server::Completions::default(),
             _tunnel: tunnel,
@@ -123,6 +124,7 @@ struct Core {
     exits: tokio::task::JoinSet<ExitCheck>,
     exit_slots: Arc<tokio::sync::Semaphore>,
     failures: HashMap<String, i32>,
+    ended: HashSet<Id>,
     projection: Projection,
     completions: server::Completions,
     _tunnel: Option<corral_rex::Transport>,
@@ -508,7 +510,7 @@ impl Core {
                 match frame? {
                     hc::Output::Closed(exit) => {
                         if let Some(exit) = exit {
-                            self.record_exit(&s.io.terminal.address, &exit);
+                            self.record_exit(&id, &s.io.terminal.address, &exit);
                         }
                         break;
                     }
@@ -580,7 +582,12 @@ impl Core {
         Some(selected.unwrap_or(first).id.clone())
     }
 
-    fn record_exit(&mut self, address: &str, exit: &hc::Exit) -> bool {
+    fn record_exit(&mut self, id: &Id, address: &str, exit: &hc::Exit) -> bool {
+        // CLOSE belongs to this precise attachment, even through a model
+        // resync or a kept shell restarting at the same terminal address.
+        if exit.reason == "exited" && exit.signal.is_none() && exit.exit_code.is_some() {
+            self.ended.insert(id.clone());
+        }
         if !matches!(exit.reason.as_str(), "exited" | "killed" | "finished") {
             return false;
         }
@@ -769,6 +776,9 @@ impl Core {
         self.reconcile_exits(&projection);
         self.spans
             .retain(|id, _| projection.dividers.contains_key(id));
+        self.ended.retain(|id| {
+            self.projection.panes.contains_key(id) && !projection.panes.contains_key(id)
+        });
         self.projection = projection;
         self.hidden.retain(|key| self.desired.contains_key(key));
         tx.send(Event::TreeProblem(self.model.layout_error.clone()))
@@ -780,6 +790,9 @@ impl Core {
             self.history.observe(doc, &self.model.layout)?;
             self.document = Some(doc.clone());
             tx.send(Event::TreeVersion(doc.version)).await?;
+        }
+        for id in self.ended.drain() {
+            tx.send(Event::ProgramExited(id)).await?;
         }
         tx.send(Event::Tree(sessions)).await?;
         // Report after the focus transition, including when another
@@ -1001,7 +1014,7 @@ impl Core {
     async fn close(
         &self,
         target: Target,
-        expected: HashSet<Id>,
+        expected: &HashSet<Id>,
         version: Option<u64>,
     ) -> Result<hc::Removal> {
         const REVIEW: &str = "Selection changed, review and try again";
@@ -1015,7 +1028,7 @@ impl Core {
             edit.verify(shown, target).context(REVIEW)
         };
         let mut edit = self.client.edit().await?;
-        for pane in &expected {
+        for pane in expected {
             let (addr, _, _) = self.binding(pane).context(REVIEW)?;
             edit.expect_terminal(addr, pane.incarnation);
         }
@@ -1059,7 +1072,7 @@ impl Core {
                 }
             }
         }
-        ensure!(actual == expected, REVIEW);
+        ensure!(&actual == expected, REVIEW);
         let tab_target = |tab: &str| -> Result<Option<String>> {
             let space = layout.closing_space(&edit.base().value, tab);
             ensure!(
@@ -1163,6 +1176,21 @@ impl Core {
             hc::Event::Change(e) if e.kind == "size" => e.terminal.clone(),
             _ => None,
         };
+        if let hc::Event::Change(e) = &event
+            && e.kind == "finished"
+            && e.seq > self.model.seq
+            && e.data["reason"] == "exited"
+            && e.data["signal"].is_null()
+            && e.data["exit_code"].is_i64()
+            && let Some(addr) = &e.terminal
+            && let Some(stamp) = self.model.terminals.get(addr).and_then(|t| t.incarnation())
+        {
+            for (id, (a, _, _)) in &self.projection.panes {
+                if a == addr && id.incarnation == Some(stamp) {
+                    self.ended.insert(id.clone());
+                }
+            }
+        }
         if let hc::Event::Change(e) = &event
             && e.kind == "finished"
             && e.seq > self.model.seq
@@ -1408,15 +1436,25 @@ impl Core {
                 target,
                 expected,
                 version,
+                ..
             } => {
-                let removal = self.close(target, expected, version).await?;
+                let removal = self.close(target, &expected, version).await?;
+                // On older cores detaching the final viewer resizes the PTY
+                // to its default. Keep our attachments until the last check
+                // so that resize cannot look like another user's activity.
+                let held: Vec<_> = expected
+                    .iter()
+                    .filter_map(|id| self.streams.remove(id))
+                    .collect();
                 let addresses = removal.addresses().clone();
                 self.closing.extend(addresses.iter().cloned());
                 // A shell can take seconds to handle HUP. Keep serving edits
                 // and hide pending stops from the synthetic Unplaced group.
-                self.cleanup.push(tokio::spawn(
-                    async move { (addresses, removal.finish().await) },
-                ));
+                self.cleanup.push(tokio::spawn(async move {
+                    let result = removal.finish().await;
+                    drop(held);
+                    (addresses, result)
+                }));
             }
             DividerSpans(spans) => {
                 self.spans.extend(spans);
@@ -1590,7 +1628,7 @@ impl Core {
                         hc::Output::Closed(exit)=>{
                             let stream=self.streams.remove(&id).expect("attached stream");
                             let address = stream.io.terminal.address;
-                            if let Some(exit) = exit && self.record_exit(&address, &exit) {
+                            if let Some(exit) = exit && self.record_exit(&id,&address, &exit) {
                                 // The lifecycle event normally precedes CLOSE.
                                 // A resync can skip it, so refresh if needed.
                                 if self.model.terminals.get(&address).is_some_and(|t| t.incarnation() == id.incarnation) {

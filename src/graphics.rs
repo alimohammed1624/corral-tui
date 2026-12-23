@@ -544,6 +544,11 @@ impl Graphics {
             !p.visible.is_empty()
         });
     }
+    pub(crate) fn clamp_columns(&mut self, cols: u16) {
+        for pin in self.placements.iter_mut().filter(|p| !p.virtual_image) {
+            pin.x = pin.x.min(i32::from(cols) - 1);
+        }
+    }
     pub fn scroll(&mut self, lines: i32, alt: bool) {
         for p in &mut self.placements {
             if p.alt == alt && !p.virtual_image {

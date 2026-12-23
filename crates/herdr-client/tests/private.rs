@@ -1131,7 +1131,7 @@ async fn last_pane_race_and_reuse_during_removal() {
     assert_eq!(children[0]["content"]["terminal"], first.terminal);
     children.push(json!({"id":"back","type":"block","content":{"terminal":second.terminal}}));
     a.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
-    removal.finish().await.unwrap();
+    assert!(matches!(removal.finish().await, Err(Error::Kept(_))));
     assert_eq!(a.list(false).await.unwrap().terminals.len(), 2);
 }
 
@@ -1354,7 +1354,7 @@ async fn unknown_containers_are_local_and_protect_shared_terminals() {
         };
         doc.value["spaces"][0]["tabs"][1]["root"] = root;
         b.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
-        removal.finish().await.unwrap();
+        assert!(matches!(removal.finish().await, Err(Error::Kept(_))));
         assert_eq!(
             a.get(&live.terminal).await.unwrap().incarnation(),
             live.incarnation
@@ -1506,4 +1506,41 @@ async fn missing_requires_previous_child_and_unknown_space_content_survives() {
             "active":"s","spaces":[{"id":"s","active":null,"future":{"ids":[1,2]},"tabs":[]}]
         })
     );
+}
+
+#[tokio::test]
+async fn resized_since_edit_stays_alive_even_if_the_subscription_is_unread() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("test", program("exec cat"))
+        .await
+        .unwrap();
+    let (_, _events) = a.subscribe().await.unwrap();
+    let removal = a
+        .edit()
+        .await
+        .unwrap()
+        .remove_group(Target::Tab(&first.tab))
+        .await
+        .unwrap();
+    let viewer = b
+        .attach(&Attach::new(&first.terminal, 99, 34))
+        .await
+        .unwrap();
+    viewer.resize(99, 34).await.unwrap();
+    viewer.input(b"x").await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while b.get(&first.terminal).await.unwrap().cols != 99 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(removal.finish().await, Err(Error::Kept(_))));
+    assert_eq!(a.get(&first.terminal).await.unwrap().state, "live");
 }

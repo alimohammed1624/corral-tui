@@ -660,3 +660,38 @@ async fn checked_close_refuses_concurrent_split_and_missing_block() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn last_close_keeps_other_clients_sessions_even_after_detach() {
+    let Some(server) = Server::start().await else {
+        return;
+    };
+    let a = server.client().await;
+    let b = server.client().await;
+    for mode in ["present", "recent", "alone"] {
+        let (sid, bid) = shell(&a).await;
+        if mode != "alone" {
+            b.attach(&sid).await.unwrap();
+            if mode == "recent" {
+                b.detach(&sid).await.unwrap();
+            }
+        }
+        let result = a
+            .close_last(
+                &sid,
+                CloseTarget::Block(&bid),
+                &std::collections::HashSet::from([bid.as_str()]),
+            )
+            .await;
+        if mode == "alone" {
+            result.unwrap();
+            assert!(a.list().await.unwrap().iter().all(|s| s.session_id != sid));
+        } else {
+            assert!(
+                matches!(result, Err(Error::SessionShared)),
+                "{mode}: {result:?}"
+            );
+            assert!(a.view(&sid).await.unwrap().windows.is_empty());
+        }
+    }
+}

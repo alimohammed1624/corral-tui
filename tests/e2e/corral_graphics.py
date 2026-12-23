@@ -439,9 +439,57 @@ def delayed(binary, out):
         check(t, out, "slow-probe", expected([25]))
 
 
+def rex_narrowed(binary, out):
+    """A pin beyond the new margin lands on the last column in Rex's snapshot."""
+    from corral_servers import paste, private, seed, server_grid, server_screen, until
+
+    with private() as s:
+        seed(s)
+        image = s.root / "image.png"
+        image.write_bytes(png(200, 120, bytes.fromhex(COLORS[0] + "ff")))
+        cmd = s.corral("--backend", "rex")
+        cmd[cmd.index("--log") - 1] = binary
+        with Terminal(cmd, cols=120, rows=34, timeout=12) as t:
+            t.wait_for("HISTORYEND")
+            for key in ("-", "%", "%"):
+                prefix(t, key)
+                t.wait_for("▶ 2  shell")
+                prefix(t, "q")
+                t.key("1")
+                t.wait_for("▶ 1  shell")
+            prefix(t, "z")
+            until(lambda: server_grid(s, "R") == (94, 30), "zoomed Rex grid")
+            paste(t, f"printf '\\033[2J\\033[H'; kitten icat --transfer-mode=stream {image}; echo ICATDONE")
+            t.wait_for("│ICATDONE")
+            server_images(t, out, "R-icat-zoom", [[(620, 38, 820, 158)], [], []])
+            prefix(t, "n")
+            t.wait_for("ALTERNATE")
+            prefix(t, "p")
+            t.wait_for("│ICATDONE")
+            prefix(t, "z")
+            until(lambda: server_grid(s, "R") == (22, 14), "narrow Rex grid")
+            for state in ("narrow", "replay"):
+                if state == "replay":
+                    before = s.log().count("Connected")
+                    t.key("ctrl+b", "shift+r")
+                    until(lambda: s.log().count("Connected") > before, "reconnected")
+                t.wait_for("│ICATDONE")
+                server_images(t, out, "R-icat-" + state, [[(460, 38, 470, 158)], [], []])
+                _, y = server_screen(s, "R")["cursor"]
+                rows = t.screen().splitlines()
+                assert "│ICATDONE" in rows[2 + y - 1] and "│$ " in rows[2 + y], rows
+
+
 def fallback(binary, out):
     socket = "corral-core-" + str(os.getpid())
     base = ["tmux", "-L", socket, "-f", "/dev/null"]
+    for term in ("tmux-256color", "screen-256color"):
+        # SSH forwards TERM but usually neither TMUX nor STY.
+        cmd = base + ["new-session", "env", "-u", "TMUX", f"TERM={term}", str(binary), "--demo"]
+        with Terminal(cmd, cols=120, rows=32) as t:
+            t.wait_for("@demo")
+            title = t._run(*base, "display-message", "-p", "#{pane_title}")
+            assert b"Ga=q" not in title, title
     cmd = base + ["new-session", "-s", "graphics", str(binary), "--demo"]
     with Terminal(cmd, cols=120, rows=32) as t:
         try:
@@ -477,6 +525,7 @@ if __name__ == "__main__":
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(check, binary, out) for check in (run, controls, delayed, fallback)]
             if all(shutil.which(tool) for tool in ("herdr-core", "rex")):
+                jobs.append(pool.submit(rex_narrowed, binary, out))
                 jobs.extend(pool.submit(server_sequence, binary, out, order) for order in ("HR", "RH"))
             for job in jobs:
                 job.result()

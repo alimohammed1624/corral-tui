@@ -676,6 +676,7 @@ impl Editor {
         // The run is deliberately outside the CAS loop. A retry reuses
         // both identities, including when a sibling was just inserted.
         let client = self.client.clone();
+        let watch = client.watch_removal();
         let write = self
             .apply(|doc, layout| {
                 insert(
@@ -691,9 +692,15 @@ impl Editor {
                 // A lost response can hide a successful CAS. Recheck both
                 // the desktop and the exact child before attempting a stop.
                 let expected = Expected(HashMap::from([(terminal.clone(), incarnation)]));
-                if kill_unplaced(&client, HashSet::from([terminal.clone()]), expected)
-                    .await
-                    .is_err()
+                if kill_unplaced(
+                    &client,
+                    HashSet::from([terminal.clone()]),
+                    expected,
+                    watch,
+                    None,
+                )
+                .await
+                .is_err()
                 {
                     return Err(Error::Unplaced {
                         address: terminal,
@@ -743,6 +750,7 @@ impl Editor {
         }
         let client = self.client.clone();
         let expected = self.expected.clone();
+        let watch = client.watch_removal();
         let version = self
             .apply(|doc, layout| {
                 let path = layout.path(target)?;
@@ -758,6 +766,7 @@ impl Editor {
             })
             .await?;
         Ok(Removal {
+            watch,
             expected,
             client,
             addresses,
@@ -869,6 +878,7 @@ impl Editor {
             return Err(invalid("terminal now placed"));
         }
         Ok(Removal {
+            watch: self.client.watch_removal(),
             expected: self.expected,
             client: self.client,
             version: self.base.version,
@@ -907,6 +917,7 @@ impl Editor {
         let was_last = last(&layout);
         let client = self.client.clone();
         let expected = self.expected.clone();
+        let watch = client.watch_removal();
         let version = self
             .apply(|doc, layout| {
                 let path = layout.path(target)?;
@@ -917,6 +928,7 @@ impl Editor {
             })
             .await?;
         Ok(Removal {
+            watch,
             expected,
             client,
             addresses: HashSet::from([address]),
@@ -1087,6 +1099,7 @@ impl Client {
 
 #[must_use = "finish the removal to shut down unplaced terminals"]
 pub struct Removal {
+    watch: crate::wire::Watch,
     expected: Expected,
     client: Client,
     addresses: HashSet<String>,
@@ -1097,7 +1110,14 @@ impl Removal {
         &self.addresses
     }
     pub async fn finish(self) -> Result<u64> {
-        kill_unplaced(&self.client, self.addresses, self.expected).await?;
+        kill_unplaced(
+            &self.client,
+            self.addresses,
+            self.expected,
+            self.watch,
+            Some(self.version),
+        )
+        .await?;
         Ok(self.version)
     }
 }
@@ -1411,6 +1431,8 @@ async fn kill_unplaced(
     client: &Client,
     addresses: HashSet<String>,
     expected: Expected,
+    watch: crate::wire::Watch,
+    removed: Option<u64>,
 ) -> Result<()> {
     // A terminal can take seconds to process a hangup. Start independent
     // stops concurrently, leaving room for edits on the same connection.
@@ -1436,6 +1458,7 @@ async fn kill_unplaced(
                 continue;
             }
             let c = client.clone();
+            let watch = watch.clone();
             tasks.spawn(async move {
                 let address = record.address;
                 // Queue the document read last, alongside the final identity
@@ -1445,12 +1468,17 @@ async fn kill_unplaced(
                     return Err(invalid("Terminal replaced, shutdown skipped"));
                 }
                 if !Layout::project(&doc.value)?.references(&doc.value, &address) {
-                    c.kill(&address)
+                    c.stop_unplaced(&address, doc.version, watch)
                         .await
-                        .map_err(|source| Error::CloseFailed {
-                            address,
-                            source: Box::new(source),
+                        .map_err(|source| match source {
+                            Error::Kept(_) => source,
+                            _ => Error::CloseFailed {
+                                address,
+                                source: Box::new(source),
+                            },
                         })?;
+                } else if removed.is_some_and(|version| doc.version > version) {
+                    return Err(Error::Kept(address));
                 }
                 Ok(())
             });

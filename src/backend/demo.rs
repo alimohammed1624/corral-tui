@@ -455,6 +455,9 @@ impl Backend for Demo {
                 Some((id,bytes))=rx.recv()=>{
                     let Some(shell)=self.shells.get_mut(&id) else{continue};
                     if bytes.is_empty(){
+                        if shell.child.try_wait().is_ok_and(|s| s.is_some_and(|s| s.signal().is_none())) {
+                            events.send(Event::ProgramExited(id.clone())).await?;
+                        }
                         self.close(&Target::Pane(id));
                         events.send(Event::Tree(self.sessions.clone())).await?;
                     }else{

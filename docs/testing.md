@@ -28,13 +28,15 @@ python3 tests/e2e/corral_routing.py --out /tmp/corral-routing
   reconnect and detach. `--regressions` adds size ownership, close races,
   input ordering, agent exit, inherited directories, focus and stream loss.
   It also checks two viewers handling the same shell exit, cleanup on
-  connect and the prompt for the last tab in a space. Divider tests wait
+  connect, last-pane and last-tab prompts, and startup with an empty
+  Rex session. Divider tests wait
   for the press indicator, send 21 X11 movements, then check the stored
   position and the rendered split. Losing focus must cancel the preview
   without changing the server layout.
   The outer bell and cursor test uses util-linux `script`.
 - `--ssh` adds a throwaway loopback SSH server for an ordinary user with
-  `sshd`. `--latency` runs flows at 50 and 200 ms round trips, optionally
+  `sshd`. It checks a changed host key and a refused client key on
+  loopback, and simulates a name lookup failure without DNS. `--latency` runs flows at 50 and 200 ms round trips, optionally
   over that SSH connection with `--latency --ssh`. Use Python 3.11+.
 - `--pastes` checks zsh, Bash and Vim on both servers at 0, 200 and 800 ms
   round trips and detaching during a paste.

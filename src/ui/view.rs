@@ -147,6 +147,19 @@ fn abbreviate(text: &str, width: usize) -> String {
     }
     format!("{}…", head(text, width.saturating_sub(1)))
 }
+// Shorten only the display copy. Keep distinguishing suffixes and never
+// split a grapheme, including emoji sequences and combining accents.
+pub(super) fn middle(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let room = width - 1;
+    let start = head(text, room.div_ceil(2));
+    format!("{start}…{}", tail(text, room.saturating_sub(start.width())))
+}
 fn directory(path: &str, width: usize) -> String {
     if width < 2 || path.is_empty() {
         return String::new();
@@ -569,7 +582,11 @@ impl App {
                     selected = lines.len();
                 }
                 lines.push((
-                    format!("   {}", host.session_label(s)),
+                    if s.tabs.is_empty() {
+                        format!("   (empty) {}", host.session_label(s))
+                    } else {
+                        format!("   {}", host.session_label(s))
+                    },
                     Style::default().bold(),
                     i,
                     Some(session_focus(s)),
@@ -1040,7 +1057,7 @@ impl App {
         let width = usize::from(r.width);
         let server = self.servers.get(self.active).filter(|_| self.body.x == 0);
         let host = server.map_or_else(String::new, |s| {
-            let title = abbreviate(&clean(&s.host.title), (width / 3).max(10).min(width - 9));
+            let title = middle(&s.host.title, (width / 3).max(10).min(width - 9));
             format!(" {title} ·")
         });
         let available = width.saturating_sub(host.width());
@@ -1078,8 +1095,29 @@ impl App {
             .is_some_and(|id| self.closing.contains(id))
         {
             " Closing… · waiting for backend".to_owned()
+        } else if let Some(guard) = &self.focus_guard {
+            let what = match (guard.text, guard.paste) {
+                (true, true) => "discarded paste and typed input",
+                (false, true) => "discarded paste",
+                (true, false) => "discarded typed input",
+                _ => self
+                    .message
+                    .as_ref()
+                    .filter(|(msg, _)| {
+                        msg.starts_with("Creation failed") || msg.starts_with("Restore failed")
+                    })
+                    .map_or("input not sent", |(msg, _)| msg.as_str()),
+            };
+            let text = format!(" Focus changed · {what} · Return to resume");
+            if text.width() <= available {
+                text
+            } else if available >= 32 {
+                " Focus changed · Return to resume".into()
+            } else {
+                " Return to resume".into()
+            }
         } else if let Some((msg, _)) = &self.message {
-            format!(" {msg}")
+            format!(" {}", middle(msg, available.saturating_sub(1)))
         } else if self
             .focus
             .as_ref()
@@ -1228,6 +1266,7 @@ impl App {
                 let room = available.saturating_sub(column);
                 for (n, item) in items.into_iter().enumerate() {
                     let mut name = item.name;
+                    let has_location = item.location.is_some();
                     if name.width() > available
                         && (n != *index || self.popup_offset == 0)
                         && let Some((si, ti, pi, pane_title)) = item.location
@@ -1251,8 +1290,11 @@ impl App {
                                 break;
                             }
                             name.push_str("  ");
-                            name.push_str(&abbreviate(&clean(field), room));
+                            name.push_str(&middle(field, room));
                         }
+                    }
+                    if !has_location && (n != *index || self.popup_offset == 0) {
+                        name = middle(&name, available);
                     }
                     let path = directory(&item.cwd, room);
                     if !path.is_empty() {
@@ -1358,37 +1400,51 @@ impl App {
                 };
                 let count = prompt.expected.len();
                 let plural = |n| if n == 1 { "" } else { "s" };
-                let mut rows = vec![(
-                    format!("{count} terminal{} · {}", plural(count), prompt.label),
-                    Style::default(),
-                )];
+                let location = middle(&prompt.label, available);
+                let count = format!("{count} terminal{}", plural(count));
+                let name = middle(
+                    &prompt.name,
+                    available.saturating_sub(count.width() + 3).max(6),
+                );
+                let mut rows = vec![(format!("{count} · {name}"), Style::default())];
+                rows.push((location, muted()));
                 if let Some(id) = &prompt.closing_session {
                     let server = &self.servers[self.active];
                     let session = server.sessions.iter().find(|s| &s.id == id);
-                    let label = match session {
-                        Some(s) if server.duplicate_sessions.contains_key(id) => {
-                            server.session_label(s)
+                    let prefix = if available >= 36 {
+                        if server.duplicate_sessions.contains_key(id) {
+                            "This also closes "
+                        } else {
+                            "This also closes the session "
                         }
-                        Some(s) => format!("the session {}", s.title),
-                        None => "the session".into(),
+                    } else {
+                        "+ session "
                     };
-                    rows.push((
-                        format!("This also closes {label}"),
-                        Style::default().yellow().bold(),
-                    ));
+                    let label = session.map(|s| server.session_label(s)).unwrap_or_default();
+                    let name = middle(&label, available.saturating_sub(prefix.width()).max(6));
+                    rows.push((format!("{prefix}{name}"), Style::default().yellow().bold()));
                 }
                 if prompt.desktop > 0 {
                     rows.push((
-                        format!(
-                            "{} desktop-only item{} will also be removed",
-                            prompt.desktop,
-                            plural(prompt.desktop)
-                        ),
+                        if available < 44 {
+                            format!("+ {} desktop-only", prompt.desktop)
+                        } else {
+                            format!(
+                                "{} desktop-only item{} will also be removed",
+                                prompt.desktop,
+                                plural(prompt.desktop)
+                            )
+                        },
                         Style::default().yellow(),
                     ));
                 }
                 rows.push((
-                    "y  Close     n or Esc  Cancel".into(),
+                    match available {
+                        0..=15 => "y/n Esc",
+                        16..=28 => "y Close n Cancel",
+                        _ => "y  Close     n or Esc  Cancel",
+                    }
+                    .into(),
                     Style::default().yellow(),
                 ));
                 (format!("Close {what}?"), rows, 0)
@@ -1403,14 +1459,11 @@ impl App {
                 .into_iter()
                 .flat_map(|(s, style)| {
                     let mut rows = vec![String::new()];
-                    for ch in clean(&s).chars() {
-                        if rows.last().unwrap().width()
-                            + unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
-                            > available
-                        {
+                    for ch in clean(&s).graphemes(true) {
+                        if rows.last().unwrap().width() + ch.width() > available {
                             rows.push(String::new());
                         }
-                        rows.last_mut().unwrap().push(ch);
+                        rows.last_mut().unwrap().push_str(ch);
                     }
                     rows.into_iter().map(move |row| (row, style))
                 })

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import mmap
 import os
 import resource
 import select
@@ -807,12 +808,107 @@ def ownership(s, tag):
             s.api("block.close", session_id=s.sid, block_id=s.bid)
         t.wait_for("Focus changed")
         raw(t, "vwrong\x1b[200~PASTED\x1b[201~\r")
-        t.wait_for("discarded paste and typed input · ready")
+        t.wait_for("discarded paste and typed input · Return to resume")
         t.wait_for("ALTERNATE")
         assert "wrong" not in t.screen() and "PASTED" not in t.screen()
-        raw(t, "next")
+        time.sleep(.2)
+        raw(t, "\rnext")
         t.wait_for("HELLOnext")
         t.screenshot(OUT / f"{tag}-ownership.png")
+
+
+def long_session(s, tag):
+    name = "首" + "界" * 508 + "尾"
+    with launch(s, "--backend", backend(tag)) as t:
+        t.wait_for("HISTORYEND")
+        raw(t, "\x02S")
+        t.wait_for("Rename")
+        raw(t, f"\x1b[200~{name}\x1b[201~\r")
+        until(lambda: hc_doc(s)["spaces"][0]["name"] == name, "full session name saved")
+        t.wait_for("首界")
+        raw(t, "\x02X")
+        t.wait_for("Close session?")
+        t.wait_for("界尾")
+        assert "y  Close" in t.screen() and "Cancel" in t.screen()
+        t.screenshot(OUT / "H-long-session.png")
+        t.key("y")
+        until(lambda: not hc_doc(s)["spaces"], "closed long session")
+
+
+def remote_removal(tag, ms):
+    """Keep typing through a peer's edit. Observe every byte at the fallback."""
+    with private() as s, latency(s, ms) as sockets:
+        seed(s)
+        opts = ("--backend", backend(tag), "--socket", f"{backend(tag)}={sockets[tag]}")
+        with launch(s, *opts) as t:
+            t.wait_for("HISTORYEND", timeout=20)
+            received = sink(s, t, bracketed=True)
+            expected = b""
+            for action, key in (("pane", "%"), ("tab", "c"), ("session", "C")):
+                raw(t, f"\x02{key}echo FROM-$((23+4))\r")
+                t.wait_for("│FROM-27", timeout=20)
+                if tag == "H" and action == "pane":
+                    addr = next(p["address"] for p in s.hc("terminal.list")["terminals"]
+                                if p["address"] not in ("t1", "t2", "t3"))
+                if tag == "R" and action != "session":
+                    windows = s.api("session.view", session_id=s.sid)["windows"]
+                # A stream of physical keys straddles the loss of focus.
+                stop = threading.Event()
+
+                def type_until_stopped():
+                    while not stop.is_set():
+                        t.type("abcdefgh")
+
+                with ThreadPoolExecutor(1) as pool:
+                    typing = pool.submit(type_until_stopped)
+                    try:
+                        t.wait_for("abcdefgh")
+                        if tag == "H":
+                            if action == "pane":
+                                s.hc("terminal.kill", terminal=addr)
+                            elif action == "tab":
+                                update(s, lambda d: d["spaces"][0]["tabs"].pop())
+                            else:
+                                update(s, lambda d: d["spaces"].pop())
+                        elif action == "pane":
+                            blocks = windows[0]["layers"][0]["blocks"]
+                            other = next(b["block_id"] for b in blocks if b["block_id"] != s.bid)
+                            s.api("block.close", session_id=s.sid, block_id=other)
+                        elif action == "tab":
+                            s.api("session.close_window", session_id=s.sid, window_id=windows[-1]["window_id"])
+                        else:
+                            sessions = s.api("session.list")["sessions"]
+                            other = next(row["session_id"] for row in sessions if row["session_id"] != s.sid)
+                            s.api("session.destroy", session_id=other)
+                        t.wait_for("discarded typed input")
+                    finally:
+                        stop.set()
+                        typing.result()
+                t.wait_for("SINK-READY")
+                raw(t, "Q")
+                time.sleep(.32)
+                raw(t, "\x1b[200~echo WRONG\r\x1b[201~\rmore\r")
+                t.wait_for("discarded paste and typed input · Return to resume")
+                time.sleep(4.2 if action == "pane" and ms == 0 else .55)
+                assert "Return to resume" in t.screen()
+                raw(t, "still blocked")
+                t.screenshot(OUT / f"{tag}-{action}-guard-{ms}.png")
+                time.sleep(.2)
+                raw(t, "\rOK")
+                expected += b"OK"
+                until(lambda: len(received.read_bytes()) >= len(expected), "fresh input after Return")
+                assert received.read_bytes() == expected, (tag, ms, action, received.read_bytes())
+                until(lambda: "Return to resume" not in t.screen(), "guard dismissed")
+                print(tag, ms, "ms remote", action, "passed", flush=True)
+
+            # A verified program exit is the only timed exception.
+            raw(t, "\x02cecho SELF-$((9+8))\r")
+            t.wait_for("│SELF-17", timeout=20)
+            raw(t, "exit\r")
+            t.wait_for("SINK-READY")
+            time.sleep(.35)
+            raw(t, "fresh")
+            until(lambda: received.read_bytes() == expected + b"fresh", "resumed after exit")
 
 
 def limited_files():
@@ -820,8 +916,11 @@ def limited_files():
     # debug-only, so restrict this test to the debug binary.
     from corral_update import Handler, ThreadingHTTPServer
 
-    if "debug" not in BINARY.parts:
-        return
+    # A copied or renamed executable need not live in a Cargo profile directory.
+    with BINARY.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as binary:
+        if binary.find(b"CORRAL_TEST_UPDATE_PORT") < 0:
+            print("SKIP limited_files requires a debug build with the loopback update override", flush=True)
+            return
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, private() as s:
         seed(s)
         server.requests = []
@@ -982,11 +1081,13 @@ if __name__ == "__main__":
             for ms in (0, 50, 200)
             for tag in "HR"
         )
+        futures.extend(pool.submit(remote_removal, tag, ms) for tag in "HR" for ms in (0, 200))
         futures.extend(
             [
                 pool.submit(startup),
                 pool.submit(limited_files),
                 pool.submit(run, (incomplete_native_paste, "R")),
+                pool.submit(run, (long_session, "H")),
             ]
         )
         futures.extend(

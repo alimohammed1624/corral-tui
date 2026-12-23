@@ -276,7 +276,13 @@ fn probe(palette: &mut Palette) -> Result<Probe> {
     let mut out = io::stdout();
     // tmux and screen use APC for the window title. A graphics query
     // would show up in the status bar and cannot reach the outer emulator.
-    if env::var_os("TMUX").is_none() && env::var_os("STY").is_none() {
+    // SSH often forwards only TERM.
+    let term = env::var("TERM").unwrap_or_default();
+    if env::var_os("TMUX").is_none()
+        && env::var_os("STY").is_none()
+        && !term.starts_with("tmux")
+        && !term.starts_with("screen")
+    {
         // XTVERSION identifies the renderer even over SSH or with a
         // generic TERM. Graphics support is a separate capability.
         result.awaiting_version = true;

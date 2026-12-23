@@ -42,6 +42,7 @@ impl Backend for Rex {
         TerminalQuirks {
             pull_history_on_narrow_growth: true,
             break_wrap_above_scroll: true,
+            clamp_image_columns: true,
         }
     }
     async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
@@ -75,6 +76,8 @@ impl Driver for Rex {
             colors,
             name: self.name.clone(),
             model: client.model(),
+            lifecycle: client.events(),
+            published: HashMap::new(),
             state: client.connection(),
             client,
             streams: HashMap::new(),
@@ -91,6 +94,9 @@ struct Control {
     name: String,
     client: api::Client,
     model: watch::Receiver<Arc<api::Model>>,
+    lifecycle: tokio::sync::broadcast::Receiver<Arc<api::Event>>,
+    // First conclusive control event per published terminal block.
+    published: HashMap<String, Option<bool>>,
     state: watch::Receiver<api::Connection>,
     streams: HashMap<Id, Stream>,
     prepared: Option<(Id, api::Terminal, tokio::time::Instant)>,
@@ -330,6 +336,7 @@ impl Control {
         let model = self.model.borrow_and_update().clone();
         let mut sessions = vec![];
         let mut limits = HashMap::new();
+        let mut closing = HashMap::new();
         self.dividers.clear();
         self.completions
             .retain(|key| model.find_block(key).is_some());
@@ -423,6 +430,20 @@ impl Control {
                     focused,
                 });
             }
+            if let [tab] = tabs.as_slice()
+                && s.windows.len() == 1
+                && minimized.is_empty()
+                && !limits.contains_key(&tab.id)
+            {
+                let panes = tab.root.panes();
+                if panes.len() == s.blocks().count() {
+                    let sid = Id::new(&self.name, &s.session_id);
+                    closing.insert(tab.id.clone(), sid.clone());
+                    if let [pane] = panes.as_slice() {
+                        closing.insert(pane.id.clone(), sid);
+                    }
+                }
+            }
             tabs.extend(minimized);
             sessions.push(Session {
                 id: Id::new(&self.name, &s.session_id),
@@ -444,8 +465,14 @@ impl Control {
         });
         tx.send(Event::Limits(limits)).await?;
         // session.list reports creation/manual order, never recency.
-        let preferred = match (model.sessions.as_slice(), sessions.as_slice()) {
-            ([remote], [session]) => session
+        tx.send(Event::ClosingSessions(closing)).await?;
+        let mut live = model
+            .sessions
+            .iter()
+            .zip(&sessions)
+            .filter(|(_, s)| s.tabs.iter().any(|t| !t.id.local.starts_with("restore:")));
+        let preferred = match (live.next(), live.next()) {
+            (Some((remote, session)), None) => session
                 .tabs
                 .iter()
                 .find(|tab| Some(&tab.id.local) == remote.active_window_id.as_ref())
@@ -484,6 +511,9 @@ impl Control {
         } else {
             false
         };
+        for id in self.exited(&model) {
+            tx.send(Event::ProgramExited(id)).await?;
+        }
         tx.send(Event::Tree(sessions)).await?;
         self.publish_turns(tx).await?;
         ensure!(
@@ -492,6 +522,48 @@ impl Control {
         );
         ensure!(present, "Created terminal disappeared");
         Ok(())
+    }
+    fn exited(&mut self, model: &api::Model) -> Vec<Id> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        // Only control has a common ordering for child_exited and block_closed.
+        // A data EOF, even one with an exit code, cannot establish that order.
+        loop {
+            let event = match self.lifecycle.try_recv() {
+                Ok(e) if e.name != "event_dropped" => e,
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {
+                    for status in self.published.values_mut() {
+                        *status = Some(false);
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            };
+            if let Some(block) = event.payload["block_id"].as_str()
+                && let Some(status) = self.published.get_mut(block)
+            {
+                match event.name.as_str() {
+                    "block_event" if event.payload["name"] == "child_exited" => {
+                        status.get_or_insert(true);
+                    }
+                    "block_closed" => {
+                        status.get_or_insert(false);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut next = HashMap::new();
+        for block in model.sessions.iter().flat_map(api::Session::blocks) {
+            next.insert(
+                block.block_id.clone(),
+                self.published.remove(&block.block_id).flatten(),
+            );
+        }
+        std::mem::replace(&mut self.published, next)
+            .into_iter()
+            .filter(|(_, status)| *status == Some(true))
+            .map(|(block, _)| Id::new(&self.name, block))
+            .collect()
     }
     // Control and terminal data travel over separate sockets. Drain the
     // received PTY backlog before making the frame eligible for Seen.
@@ -961,7 +1033,10 @@ impl Control {
             }
             Create(..) => unreachable!("handled by serve"),
             Close {
-                target, expected, ..
+                target,
+                expected,
+                closing_session,
+                ..
             } => {
                 use api::CloseTarget as Close;
                 let (id, what) = match &target {
@@ -979,8 +1054,22 @@ impl Control {
                     self.session(id)?
                 };
                 let blocks = expected.iter().map(|id| id.local.as_str()).collect();
-                let result = c.close_checked(&sid, what, &blocks).await;
-                if !matches!(result, Ok(()) | Err(api::Error::BlocksKept)) {
+                let result = if let Some(confirmed) = closing_session {
+                    ensure!(
+                        confirmed == Id::new(&self.name, &sid),
+                        "Session changed, review and try again"
+                    );
+                    c.close_last(&sid, what, &blocks).await
+                } else {
+                    c.close_checked(&sid, what, &blocks).await
+                };
+                if !matches!(
+                    result,
+                    Ok(())
+                        | Err(api::Error::BlocksKept
+                            | api::Error::SessionShared
+                            | api::Error::SessionUncertain)
+                ) {
                     return Ok(result?);
                 }
                 for id in &expected {
@@ -988,7 +1077,7 @@ impl Control {
                         s.closing = true;
                     }
                 }
-                if matches!(result, Err(api::Error::BlocksKept)) {
+                if result.is_err() {
                     // Publish the surviving selection before the notice.
                     // An intermediate split would otherwise replace the
                     // notice with a warning about the displaced focus.

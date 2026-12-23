@@ -267,6 +267,8 @@ pub enum Request {
     Close {
         target: Target,
         expected: std::collections::HashSet<Id>,
+        /// Session named in the last-pane or last-tab confirmation.
+        closing_session: Option<Id>,
         /// Version bound to the tree at prompt creation.
         version: Option<u64>,
     },
@@ -320,7 +322,7 @@ pub enum Event {
     /// Complete map for the next Tree. Closing a listed pane or tab will
     /// also remove its session. Name it in the prompt and cancel on change.
     ClosingSessions(std::collections::HashMap<Id, Id>),
-    /// When available, immediately precedes the one Tree it describes.
+    /// Version of the next Tree, before any ProgramExited notifications.
     TreeVersion(u64),
     /// Server-reported active pane for the next tree. Never an instruction to claim it.
     Preferred(Option<Id>),
@@ -330,6 +332,9 @@ pub enum Event {
     /// failed or refused restore instead emits exactly one Error for the
     /// request, including when the connection is interrupted. Never retry.
     Restoring(Id, Id),
+    /// Immediately before the Tree that retires this incarnation. Only
+    /// a confirmed program exit, never a kill, close or lost connection.
+    ProgramExited(Id),
     Tree(Vec<Session>),
     /// Complete set of attached agent turns, ordered after their PTY output.
     AgentTurns(std::collections::HashMap<Id, u64>),
@@ -457,6 +462,11 @@ pub struct TerminalQuirks {
     /// that wrap. Both preserve it on LF, IND, writes at column 1 and
     /// erasure of the continuation.
     pub break_wrap_above_scroll: bool,
+    /// Rex clamps pinned images to the new right margin on resize. For
+    /// example, a pin at column 38 in a 94-column grid moves to column 22
+    /// when narrowed to 22. Herdr-core omits images from its replay, so
+    /// keep their original columns in the live viewer and clip to the grid.
+    pub clamp_image_columns: bool,
 }
 
 /// Shared layouts get one edit at release. Keep pointer movement local

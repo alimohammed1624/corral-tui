@@ -52,6 +52,7 @@ pub struct Server {
     next_desktop: HashMap<Id, usize>,
     closing_sessions: HashMap<Id, Id>,
     next_closing_sessions: HashMap<Id, Id>,
+    next_exits: HashSet<Id>,
     problem: Option<String>,
     limits: HashMap<Id, Cap>,
 }
@@ -124,6 +125,7 @@ fn replaced(target: &Target, prior: &HashSet<Id>, new: &[Session]) -> bool {
 struct Confirmation {
     target: Target,
     label: String,
+    name: String,
     desktop: usize,
     closing_session: Option<Id>,
     expected: HashSet<Id>,
@@ -219,17 +221,34 @@ struct LegacyClose {
     repeats: usize,
     target: Option<Id>,
 }
-#[derive(Clone, Copy)]
-enum GuardedInput {
-    Text,
-    Paste,
-    Return,
-}
 struct FocusGuard {
-    interrupted_prefix: bool,
+    program_exited: bool,
     last: Instant,
+    // Kitty reports physical releases. Legacy text and paste delimiters
+    // have no release, so require a gap before a standalone Return.
+    held: HashSet<u32>,
+    unframed: Option<Instant>,
     text: bool,
     paste: bool,
+    pasting: bool,
+}
+impl FocusGuard {
+    fn expired(&self) -> bool {
+        self.program_exited && !self.pasting && self.last.elapsed() >= Duration::from_millis(250)
+    }
+    fn paste(&mut self, ongoing: bool) {
+        self.paste = true;
+        self.pasting = ongoing;
+        self.last = Instant::now();
+        self.unframed = Some(self.last);
+    }
+    fn standalone(&self) -> bool {
+        self.held.is_empty()
+            && !self.pasting
+            && self
+                .unframed
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(150))
+    }
 }
 const REPEAT_GAP: Duration = Duration::from_millis(70);
 pub struct App {
@@ -284,6 +303,8 @@ pub struct App {
     presented: bool,
     switch_lost: bool,
     focus_guard: Option<FocusGuard>,
+    // herdr-core may publish a frozen final frame between exit and removal.
+    exited_focus: Option<Id>,
     popup_offset: usize,
     overlay_keys: HashSet<u32>,
     tiles: Tiles,
@@ -343,6 +364,7 @@ impl App {
                 next_desktop: HashMap::new(),
                 closing_sessions: HashMap::new(),
                 next_closing_sessions: HashMap::new(),
+                next_exits: HashSet::new(),
                 problem: None,
                 limits: HashMap::new(),
             })
@@ -399,6 +421,7 @@ impl App {
             presented: false,
             switch_lost: false,
             focus_guard: None,
+            exited_focus: None,
             popup_offset: 0,
             overlay_keys: HashSet::new(),
             tiles: Tiles::default(),
@@ -438,7 +461,10 @@ impl App {
         })
     }
     pub fn notice(&mut self, text: &str) {
-        self.message = Some((clean(text), Instant::now() + Duration::from_secs(4)));
+        self.message = Some((
+            clean(&view::middle(text, 512)),
+            Instant::now() + Duration::from_secs(4),
+        ));
         self.dirty = true
     }
     fn request(&mut self, cap: Cap, req: Request) {
@@ -475,7 +501,8 @@ impl App {
         {
             self.notice(&format!(
                 "{} is offline · Ctrl-{} R to reconnect",
-                server.host.title, self.prefix
+                view::middle(&server.host.title, 24),
+                self.prefix
             ));
             return;
         }
@@ -536,51 +563,53 @@ impl App {
             self.release_queued(&Destination::Creating(token));
         }
     }
-    // Retain input ownership across an unsolicited transfer. Ordinary
-    // keystrokes extend the quiet period. Prefix commands remain available.
-    fn guard_focus(&mut self) {
-        let interrupted_prefix = self.pending || self.numbered.is_some();
+    fn guard_focus(&mut self, program_exited: bool, pasting: bool) {
         self.numbered = None;
         self.pending = false;
         self.legacy_guard = None;
         self.cancel_drag("focus changed");
         self.overlay_keys.clear();
-        self.focus_guard = Some(FocusGuard {
-            interrupted_prefix,
+        // A second disappearance must never weaken a guard already in force.
+        let guard = self.focus_guard.get_or_insert_with(|| FocusGuard {
+            program_exited,
             last: Instant::now(),
+            held: HashSet::new(),
+            unframed: None,
             text: false,
             paste: false,
+            pasting: false,
         });
-        if !self.message.as_ref().is_some_and(|(text, _)| {
-            text.starts_with("Creation failed") || text.starts_with("Restore failed")
-        }) {
-            self.notice("Focus changed · input not sent until Return, navigation or a short pause");
+        guard.program_exited &= program_exited;
+        if pasting {
+            guard.paste(true);
+        }
+        guard.last = Instant::now();
+    }
+    fn expire_focus_guard(&mut self) {
+        if self.focus_guard.as_ref().is_some_and(FocusGuard::expired) {
+            self.focus_guard = None;
+            self.dirty = true;
         }
     }
-    fn discard_after_move(&mut self, input: GuardedInput) -> bool {
-        let Some(mut guard) = self.focus_guard.take() else {
+    fn discard_after_move(&mut self, key: &input::Key) -> bool {
+        let Some(guard) = &mut self.focus_guard else {
             return false;
         };
-        if !guard.interrupted_prefix && guard.last.elapsed() >= Duration::from_millis(250) {
-            return false;
-        }
-        guard.interrupted_prefix = false;
-        guard.text |= matches!(input, GuardedInput::Text);
-        guard.paste |= matches!(input, GuardedInput::Paste);
-        let what = match (guard.text, guard.paste) {
-            (true, true) => "paste and typed input",
-            (false, true) => "paste",
-            (true, false) => "typed input",
-            _ => "Return",
-        };
-        let hint = if matches!(input, GuardedInput::Return) {
-            "ready"
+        let shortcut = key.ui(true);
+        if key.kind == KeyEventKind::Press
+            && shortcut.modifiers.is_empty()
+            && (shortcut.code == K::Esc || shortcut.code == K::Enter && guard.standalone())
+        {
+            self.focus_guard = None;
         } else {
             guard.last = Instant::now();
-            self.focus_guard = Some(guard);
-            "Return to resume"
-        };
-        self.notice(&format!("Focus changed · discarded {what} · {hint}"));
+            guard.text = true;
+            if self.enhanced_keyboard && key.enhanced && guard.held.len() < 256 {
+                guard.held.insert(key.number);
+            } else {
+                guard.unframed = Some(guard.last);
+            }
+        }
         true
     }
     fn select(&mut self, server: usize, id: Option<Id>) {
@@ -622,6 +651,7 @@ impl App {
         }
     }
     fn set_selection(&mut self, server: usize, id: Option<Id>, explicit: bool) {
+        self.exited_focus = None;
         self.cancel_drag("selection changed");
         self.reveal_selection = true;
         self.initial_selection &= !explicit && id.is_none();
@@ -731,6 +761,7 @@ impl App {
                         self.captures.clear();
                         self.cancel_selection();
                         self.pending_focus = None;
+                        self.exited_focus = None;
                         self.cancel_drag("connection lost");
                         self.forwarded.clear();
                     }
@@ -747,6 +778,7 @@ impl App {
                     self.servers[i].next_desktop.clear();
                     self.servers[i].closing_sessions.clear();
                     self.servers[i].next_closing_sessions.clear();
+                    self.servers[i].next_exits.clear();
                     if self.active == i
                         && !matches!(self.overlay, Overlay::Switch(..) | Overlay::Update)
                     {
@@ -913,8 +945,16 @@ impl App {
             Event::DesktopContent(counts) => self.servers[i].next_desktop = counts,
             Event::TreeVersion(v) => self.servers[i].next_version = Some(v),
             Event::AgentTurns(turns) => self.servers[i].turns = turns,
+            Event::ProgramExited(id) => {
+                self.servers[i].next_exits.insert(id);
+            }
             Event::Tree(mut sessions) => {
                 let departed = (self.active == i).then(|| self.focus.clone()).flatten();
+                let exits = std::mem::take(&mut self.servers[i].next_exits);
+                let pasting = self.route.paste.is_some();
+                let program_exited = departed
+                    .as_ref()
+                    .is_some_and(|id| exits.contains(id) || self.exited_focus.as_ref() == Some(id));
                 let restored = self.servers[i].restore.take_if(|r| r.new.is_some());
                 let follow_restore = restored.as_ref().is_some_and(|r| {
                     departed.as_ref() == Some(&r.old) && self.route.follow == Some(r.token)
@@ -1136,11 +1176,22 @@ impl App {
                     self.created(i, restore.token, Ok(new));
                 }
                 if !requested && departed.is_some() && self.focus != departed {
-                    if self.focus.as_ref().is_some_and(|id| id.exited) {
+                    if let Some(id) = self.focus.as_ref().filter(|id| id.exited) {
+                        self.exited_focus = departed
+                            .as_ref()
+                            .filter(|old| exits.contains(old) && same_address(old, id))
+                            .map(|_| id.clone());
                         self.pending = false;
                         self.legacy_guard = None;
                     } else {
-                        self.guard_focus();
+                        self.exited_focus = None;
+                        // A new program at the same address is a replacement,
+                        // even if the previous program exited normally.
+                        let replaced = departed
+                            .as_ref()
+                            .zip(self.focus.as_ref())
+                            .is_some_and(|(old, new)| same_address(old, new));
+                        self.guard_focus(program_exited && !replaced, pasting);
                     }
                 }
             }
@@ -1181,6 +1232,7 @@ impl App {
         }
     }
     pub fn tick(&mut self) {
+        self.expire_focus_guard();
         self.position_tick();
         if self.numbered.is_some_and(|until| Instant::now() >= until) {
             self.numbered = None;
@@ -1318,11 +1370,12 @@ impl App {
     }
     fn target_label(&self, target: &Target) -> String {
         let server = &self.servers[self.active];
+        let host = view::middle(&server.host.title, 14);
         for s in &server.sessions {
             if matches!(target,Target::Session(id) if *id==s.id) {
                 return match server.duplicate_sessions.get(&s.id) {
-                    Some(n) => format!("session {n} · {}", server.host.title),
-                    None => format!("{} / session", server.host.title),
+                    Some(n) => format!("session {n} · {}", host),
+                    None => format!("{} / session", host),
                 };
             }
             for (ti, t) in s.tabs.iter().enumerate() {
@@ -1330,8 +1383,8 @@ impl App {
                 if matches!(target,Target::Tab(id) if *id==t.id) {
                     return format!(
                         "{tag} · {} / {}",
-                        server.host.title,
-                        server.session_label(s)
+                        host,
+                        view::middle(&server.session_label(s), 16)
                     );
                 }
                 if let Target::Pane(id) = target
@@ -1340,8 +1393,8 @@ impl App {
                     return format!(
                         "{tag} · pane {} · {} / {}",
                         pi + 1,
-                        server.host.title,
-                        server.session_label(s)
+                        host,
+                        view::middle(&server.session_label(s), 16)
                     );
                 }
             }
@@ -1352,7 +1405,7 @@ impl App {
         let server = &self.servers[self.active];
         if let Some(expected) = target.terminals(&server.sessions) {
             let name = target_name(&target, &server.sessions).unwrap_or_default();
-            let label = format!("{} · {name}", self.target_label(&target));
+            let label = self.target_label(&target);
             let desktop = Confirmation::desktop_count(&target, server);
             self.overlay = Overlay::Confirm(Confirmation {
                 closing_session: Confirmation::closing_session(&target, &server.closing_sessions)
@@ -1360,6 +1413,7 @@ impl App {
                 desktop,
                 target,
                 label,
+                name: name.to_owned(),
                 expected,
                 version: server.version,
             });
@@ -1546,6 +1600,7 @@ impl App {
             }
             K::Char('b') => self.hide_sidebar = !self.hide_sidebar,
             k if Self::navigation(k) => {
+                self.focus_guard = None;
                 if let Some(id) = focus
                     && let Some(target) = self.navigate(self.active, &id, k)
                 {
@@ -1702,6 +1757,7 @@ impl App {
                 self.request(
                     cap,
                     Request::Close {
+                        closing_session: prompt.closing_session,
                         target,
                         expected,
                         version,
@@ -1838,7 +1894,11 @@ impl App {
                 if s.tabs.is_empty() {
                     add(
                         Some(s.id.clone()),
-                        format!("{} / {}", server.host.title, server.session_label(s)),
+                        format!(
+                            "(empty) {} / {}",
+                            server.host.title,
+                            server.session_label(s)
+                        ),
                         "",
                         None,
                     )
@@ -2202,6 +2262,13 @@ impl App {
             Outer::PasteStart => {
                 self.choose_initial(true);
                 self.route.paste = None;
+                self.expire_focus_guard();
+                if let Some(guard) = &mut self.focus_guard
+                    && matches!(self.overlay, Overlay::None | Overlay::Cancelled(_))
+                {
+                    guard.paste(true);
+                    return;
+                }
                 if self.focus.as_ref().is_some_and(|id| id.restore)
                     && self.route.follow.is_none()
                     && matches!(self.overlay, Overlay::None)
@@ -2212,7 +2279,6 @@ impl App {
                 if matches!(self.overlay, Overlay::None)
                     && !self.pending
                     && !self.route.discard_line
-                    && !self.discard_after_move(GuardedInput::Paste)
                     && let Some(dest) = self.destination()
                 {
                     self.position.user_position = true;
@@ -2240,6 +2306,11 @@ impl App {
                 }
             }
             Outer::PasteEnd => {
+                if let Some(guard) = &mut self.focus_guard
+                    && guard.pasting
+                {
+                    guard.paste(false);
+                }
                 if let Some(dest) = self.route.paste.take() {
                     self.route_input(dest, Stroke::End);
                 }
@@ -2283,6 +2354,14 @@ impl App {
         }
     }
     fn handle_key(&mut self, key: input::Key) {
+        self.expire_focus_guard();
+        if let Some(guard) = &mut self.focus_guard {
+            if key.kind == KeyEventKind::Release {
+                guard.held.remove(&key.number);
+            } else if key.kind == KeyEventKind::Repeat {
+                self.discard_after_move(&key);
+            }
+        }
         // Only a fresh press can transfer ownership. In particular a repeat
         // following an Enter that dismissed an overlay is never a new key.
         if key.kind == KeyEventKind::Release {
@@ -2366,6 +2445,7 @@ impl App {
             match self.overlay {
                 Overlay::Update => self.update_key(shortcut),
                 Overlay::Cancelled(_) => {
+                    self.discard_after_move(&key);
                     match shortcut.code {
                         K::Up | K::PageUp => {
                             self.popup_offset = self.popup_offset.saturating_sub(1)
@@ -2376,7 +2456,6 @@ impl App {
                         _ => {}
                     }
                     if shortcut.modifiers.is_empty() && matches!(shortcut.code, K::Esc | K::Enter) {
-                        self.focus_guard = None;
                         self.overlay = Overlay::None
                     }
                 }
@@ -2403,9 +2482,6 @@ impl App {
         } else if self.pending && !is_prefix(shortcut, self.prefix) {
             self.command(shortcut)
         } else if !self.pending && is_prefix(shortcut, self.prefix) {
-            if let Some(guard) = &mut self.focus_guard {
-                guard.interrupted_prefix = false;
-            }
             self.pending = true;
             self.message = None;
             return;
@@ -2417,11 +2493,7 @@ impl App {
             self.quit = true
         } else {
             self.pending = false;
-            if self.discard_after_move(if shortcut.code == K::Enter {
-                GuardedInput::Return
-            } else {
-                GuardedInput::Text
-            }) {
+            if self.discard_after_move(&key) {
                 return;
             }
             if self.route.discard_line {

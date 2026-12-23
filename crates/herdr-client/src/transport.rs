@@ -1,3 +1,6 @@
+#[path = "../../ssh_stderr.rs"]
+mod ssh_stderr;
+pub(crate) use ssh_stderr::Diagnostic;
 use std::{env, ffi::OsString, io, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{net::UnixStream, process::Command, time::timeout};
 
@@ -81,11 +84,18 @@ impl Endpoint {
                     Client::start(r, w, None).await
                 }
                 Self::Spawn { program, args } => {
-                    let mut child = Command::new(program)
+                    let mut command = Command::new(program);
+                    if std::path::Path::new(program)
+                        .file_name()
+                        .is_some_and(|p| p == "ssh")
+                    {
+                        command.args(["-T", "-oBatchMode=yes"]);
+                    }
+                    let mut child = command
                         .args(args)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::null())
+                        .stderr(Stdio::piped())
                         .kill_on_drop(true)
                         .spawn()?;
                     let r = child
@@ -93,7 +103,17 @@ impl Endpoint {
                         .take()
                         .ok_or(Error::Protocol("missing stdout"))?;
                     let w = child.stdin.take().ok_or(Error::Protocol("missing stdin"))?;
-                    Client::start(r, w, Some(child)).await
+                    let stderr = Diagnostic::capture(child.stderr.take().expect("piped stderr"));
+                    match Client::start(r, w, Some(child)).await {
+                        Ok(mut client) => {
+                            client.keep_stderr(stderr);
+                            Ok(client)
+                        }
+                        Err(error) => match stderr.finish().await {
+                            Some(reason) => Err(io::Error::other(reason).into()),
+                            None => Err(error),
+                        },
+                    }
                 }
             }
         })

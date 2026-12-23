@@ -1,14 +1,14 @@
 use crate::{Error, Hello, Result};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Child,
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, broadcast, mpsc, oneshot},
     task::AbortHandle,
     time::timeout,
 };
@@ -77,7 +77,79 @@ pub(crate) struct Response {
     pub stream: Option<Stream>,
 }
 
+// Mirror only evidence relevant to a pending removal. The UI may be
+// behind the RPC replies or waiting on an edit, so observe at ingress
+// and check again in the writer, after any outbound queue delay.
+#[derive(Clone)]
+enum Activity {
+    Layout(u64),
+    Terminal(String),
+    Missed,
+}
+
+impl Activity {
+    fn parse(line: &[u8]) -> Option<Self> {
+        let Ok(msg) = serde_json::from_slice::<Value>(line) else {
+            return Some(Self::Missed);
+        };
+        let p = &msg["params"];
+        match (msg["method"].as_str(), p["type"].as_str()) {
+            (Some("event"), Some("doc"))
+                if p["machine"].is_null() && p["data"]["name"] == crate::LAYOUT =>
+            {
+                Some(Self::Layout(
+                    p["data"]["version"].as_u64().unwrap_or(u64::MAX),
+                ))
+            }
+            (Some("event"), Some("size" | "restarted" | "created" | "lost" | "removed")) => {
+                Some(Self::Terminal(p["terminal"].as_str()?.into()))
+            }
+            (Some("missed"), _) => Some(Self::Missed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Watch(Arc<StdMutex<Observations>>);
+struct Observations {
+    events: broadcast::Receiver<Activity>,
+    active: HashSet<String>,
+    version: u64,
+    missed: bool,
+}
+struct Stop {
+    watch: Watch,
+    address: String,
+    version: u64,
+}
+impl Stop {
+    fn check(&self) -> Result<()> {
+        use broadcast::error::TryRecvError;
+        let mut seen = self.watch.0.lock().map_err(|_| Error::Disconnected)?;
+        loop {
+            match seen.events.try_recv() {
+                Ok(Activity::Layout(v)) => seen.version = seen.version.max(v),
+                Ok(Activity::Terminal(address)) => {
+                    seen.active.insert(address);
+                }
+                Err(TryRecvError::Empty) => break,
+                _ => {
+                    seen.missed = true;
+                    break;
+                }
+            }
+        }
+        if seen.missed || seen.version > self.version || seen.active.contains(&self.address) {
+            return Err(Error::Kept(self.address.clone()));
+        }
+        Ok(())
+    }
+}
+
 struct Pending {
+    subscription: bool,
+    stop: Option<Stop>,
     reply: oneshot::Sender<Result<Response>>,
     close: Option<mpsc::OwnedPermit<u32>>,
 }
@@ -87,6 +159,8 @@ struct Pending {
 type Inbox = Arc<StdMutex<VecDeque<(u64, Frame)>>>;
 
 struct Route {
+    subscription: bool,
+    address: Option<String>,
     inbox: Inbox,
     ready: mpsc::Sender<()>,
     credit: usize,
@@ -115,8 +189,8 @@ impl Route {
     }
 }
 
-#[derive(Default)]
 struct Routes {
+    activity: broadcast::Sender<Activity>,
     position: u64,
     last_channel: u32,
     calls: HashMap<u64, Pending>,
@@ -151,6 +225,8 @@ impl Routes {
                     self.streams.insert(
                         channel,
                         Route {
+                            subscription: pending.subscription,
+                            address: value["terminal"]["address"].as_str().map(str::to_owned),
                             inbox: inbox.clone(),
                             ready,
                             credit: WINDOW,
@@ -188,6 +264,24 @@ impl Routes {
             RESIZE | CONTROL | CLOSE => return Err(Error::Protocol("invalid control payload")),
             _ => return Ok(()),
         }
+        if self.activity.receiver_count() > 0 {
+            if route.subscription && frame.kind == DATA {
+                // Partial lines, malformed events and lost subscription
+                // credit are inconclusive. Err on the side of keeping it.
+                for line in frame.data.split_inclusive(|b| *b == b'\n') {
+                    if let Some(signal) = Activity::parse(line) {
+                        let _ = self.activity.send(signal);
+                    }
+                }
+            } else if route.subscription && frame.kind == CLOSE {
+                let _ = self.activity.send(Activity::Missed);
+            } else if matches!(frame.kind, RESIZE | CONTROL)
+                && let Some(addr) = &route.address
+            {
+                // A change of leader can arrive even at the same size.
+                let _ = self.activity.send(Activity::Terminal(addr.clone()));
+            }
+        }
         let closed = frame.kind == CLOSE;
         if id != self.last_channel {
             self.position += 1;
@@ -223,6 +317,12 @@ async fn writer(
         {
             let mut routes = routes.lock().await;
             if let Some((id, pending)) = msg.call {
+                if let Some(stop) = &pending.stop
+                    && let Err(error) = stop.check()
+                {
+                    let _ = pending.reply.send(Err(error));
+                    continue;
+                }
                 if routes.calls.len() >= 64 {
                     let _ = pending
                         .reply
@@ -261,6 +361,8 @@ async fn reader(mut r: impl AsyncRead + Unpin, routes: &Mutex<Routes>) -> Result
 }
 
 struct Connection {
+    activity: broadcast::Sender<Activity>,
+    _stderr: Option<crate::transport::Diagnostic>,
     hello: Hello,
     messages: mpsc::Sender<Message>,
     closes: mpsc::Sender<u32>,
@@ -308,9 +410,16 @@ impl Client {
         }
         let (messages, rx) = mpsc::channel(32);
         let (closes, close_rx) = mpsc::channel(128);
+        let activity = broadcast::channel(256).0;
+        let routes = Mutex::new(Routes {
+            activity: activity.clone(),
+            position: 0,
+            last_channel: 0,
+            calls: HashMap::new(),
+            streams: HashMap::new(),
+        });
         let task = tokio::spawn(async move {
             let _child = child;
-            let routes = Mutex::new(Routes::default());
             tokio::select! {
                 _ = reader(r,&routes) => {},
                 _ = writer(w,&routes,rx,close_rx) => {},
@@ -318,12 +427,18 @@ impl Client {
         })
         .abort_handle();
         Ok(Self(Arc::new(Connection {
+            activity,
+            _stderr: None,
             hello,
             messages,
             closes,
             task,
             next: 1.into(),
         })))
+    }
+
+    pub(crate) fn keep_stderr(&mut self, stderr: crate::transport::Diagnostic) {
+        Arc::get_mut(&mut self.0).expect("new client")._stderr = Some(stderr);
     }
 
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
@@ -334,11 +449,51 @@ impl Client {
         &self.0.hello
     }
 
+    pub(crate) fn watch_removal(&self) -> Watch {
+        Watch(Arc::new(StdMutex::new(Observations {
+            events: self.0.activity.subscribe(),
+            active: HashSet::new(),
+            version: 0,
+            missed: false,
+        })))
+    }
+
+    pub(crate) async fn stop_unplaced(
+        &self,
+        address: &str,
+        version: u64,
+        watch: Watch,
+    ) -> Result<()> {
+        let stop = Stop {
+            address: address.into(),
+            version,
+            watch,
+        };
+        self.issue(
+            "terminal.kill",
+            json!({"terminal":address}),
+            false,
+            Some(stop),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn request(
         &self,
         method: &str,
         params: Value,
         stream: bool,
+    ) -> Result<Response> {
+        self.issue(method, params, stream, None).await
+    }
+
+    async fn issue(
+        &self,
+        method: &str,
+        params: Value,
+        stream: bool,
+        stop: Option<Stop>,
     ) -> Result<Response> {
         let id = self
             .0
@@ -374,7 +529,15 @@ impl Client {
                 kind: DATA,
                 data,
             },
-            call: Some((id, Pending { reply, close })),
+            call: Some((
+                id,
+                Pending {
+                    reply,
+                    close,
+                    subscription: method == "events.subscribe",
+                    stop,
+                },
+            )),
             written: None,
         };
         timeout(Duration::from_secs(30), async {
@@ -689,6 +852,31 @@ mod tests {
             (frame.channel, frame.kind, frame.data),
             (9, DATA, b"new".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn queued_layout_change_vetoes_a_stop_after_a_stale_read() {
+        let (c, mut peer) = mock(json!([])).await;
+        let (result, ()) = tokio::join!(c.subscribe(), async {
+            Frame::read(&mut peer).await.unwrap();
+            reply(&mut peer, 1, json!({"channel":4,"seq":0,"terminals":[]})).await;
+        });
+        let (_, _events) = result.unwrap();
+        let watch = c.watch_removal();
+        // A concurrent edit was committed after doc.get ran but before
+        // its response arrived. The main subscription is still unread.
+        let (doc, ()) = tokio::join!(c.doc_get(crate::LAYOUT), async {
+            Frame::read(&mut peer).await.unwrap();
+            let change = json!({"method":"event","params":{"seq":1,"type":"doc",
+                "data":{"name":crate::LAYOUT,"version":6}}});
+            send(&mut peer, 4, DATA, format!("{change}\n").as_bytes()).await;
+            reply(&mut peer, 2, json!({"version":5,"value":null})).await;
+        });
+        let version = doc.unwrap().version;
+        tokio::select! {
+            result = c.stop_unplaced("t1", version, watch) => assert!(matches!(result, Err(Error::Kept(_)))),
+            _ = Frame::read(&mut peer) => panic!("a stale stop reached the wire"),
+        }
     }
 
     #[tokio::test]

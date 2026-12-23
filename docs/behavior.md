@@ -3,23 +3,28 @@
 ## Connecting and restoring focus
 
 Each connection retries independently. SSH uses OpenSSH batch mode to forward
-a Unix socket. Run `corral --log` to record connections and errors in
-`$XDG_STATE_HOME/corral/corral.log`. The state directory defaults to
+a Unix socket. The offline view shows a short diagnostic from SSH, including
+host key and authentication failures. Run `corral --log` to record connections
+and errors in `$XDG_STATE_HOME/corral/corral.log`. The state directory defaults to
 `~/.local/state`.
 
 Corral saves connection and selection identifiers in
 `$XDG_STATE_HOME/corral/position.json`. If the position is unavailable,
 Corral picks an available server in configuration order, preferring one
-with sessions. It uses the active pane when the server identifies one.
+with live panes. It uses the active pane when the server identifies one.
 If herdr-core omits a tab or pane selection, Corral uses the first terminal
 tab in the active space or the first live pane in that tab. Rex reports an
 active window per session, so Corral uses that hint only when there is a
-single session.
+single session with live panes. Empty sessions appear as **(empty)** in
+the sidebar and Switch. A live pane takes priority over a saved empty session.
 Starting Corral does not change desktop focus.
 
 If focus moves unexpectedly, for example when another client closes your
-pane, Corral warns you and discards typing and pastes until you pause for
-half a second. Return, a click or a navigation key also ends the pause.
+pane, Corral discards typing and pastes until you press **Return** on its
+own, press **Esc**, click a pane or navigate. Corral consumes that Return
+or Esc. A Return inside a paste or in the same burst as discarded text
+doesn’t count. Without key releases, pause at least 150 ms before Return.
+Only a confirmed program exit also lets you resume after 250 ms of quiet.
 
 ## Layout and closing
 
@@ -69,19 +74,26 @@ If the layout becomes unreadable, Corral keeps the last good view with a
 warning.
 
 Corral checks the selection again before closing. On herdr-core it writes
-the versioned document, then checks both the child identity and the latest
-layout immediately before stopping an unshared terminal. A failed stop can
-leave an unplaced shell.
+the versioned layout, then checks the child identity and layout before
+stopping an unshared terminal. It keeps the terminal if it sees a resize,
+a change of size owner, a gap in events or a newer layout than the final
+read. A kept terminal can appear under **Unplaced**. The core does not
+announce every attachment or keystroke. Another viewer can use the same
+size without sending Corral any signal.
 
-On Rex, Corral closes only the confirmed block IDs. If another client adds
-a pane during the close, Corral keeps it and tells you. Rex removes a window
-when its last block closes. For a session close, Corral also checks for
-remaining windows and detached blocks before removing the empty session.
+On Rex, closing the last pane or tab also asks to close the session.
+Corral closes the confirmed blocks, checks for windows and detached
+blocks, then checks other clients before removing the empty session.
+It keeps the session if another client is attached or listed as lost,
+if it saw another client attach or detach in the last minute, or if it
+cannot check. Even a short CLI visit can count. Rex gives no last-use
+time, so Corral can only remember activity on the current connection.
+If the program exits by itself, Corral always leaves the session in place.
 
-Neither server can combine the last check and removal in one operation.
-Another client can still place a terminal between the final layout read
-and stop, or add a block between the empty check and removal of a Rex
-session or empty window. Rex divider edits also have no version check.
+Neither server offers a conditional stop. A terminal placed after the
+last check can still be killed. A new block or attachment can still
+race removal of a Rex session or empty window, even while the request
+is in transit. Rex divider edits also have no version check.
 
 ## Pasting
 
@@ -125,10 +137,11 @@ lot and exits immediately.
   herdr-core pane whose history ends in blank lines, enlarging it can shift
   the screen. The shift can also appear when you leave a full-screen
   program after resizing. Press **Ctrl-b R** to restore the current view.
-- Corral reports the outer terminal's colors to herdr-core as display facts
-  and to Rex via `set_theme`. The servers answer OSC 10, 11 and 12 using
-  viewer defaults and program overrides. Programs cannot write directly
-  to the system clipboard through a pane.
+- Both servers use viewer defaults and program overrides for foreground,
+  background and cursor color queries (OSC 10, 11 and 12). Rex also uses
+  the outer terminal's palette for OSC 4. herdr-core has no palette field
+  in its display facts and answers OSC 4 with its own defaults.
+- Programs cannot write directly to the system clipboard through a pane.
 - A focused live pane can ring the outer bell at most once per 250 ms.
   Hidden panes keep a sidebar mark. Programs may request a cursor shape.
   On Rex attach, a saved block shape is indistinguishable from the default,
