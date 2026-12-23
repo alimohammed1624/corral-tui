@@ -154,15 +154,32 @@ impl Key {
         let mut code = self.code();
         if let Char(c) = code {
             let actual = self.text.chars().next().or(self.shifted).unwrap_or(c);
-            let ch = if shortcut
-                && !c.is_ascii_alphabetic()
-                && let Some(base) = self.base
-            {
-                if self.modifiers & 1 != 0 {
-                    shifted_base(base)
+            let shift = self.modifiers & 1 != 0;
+            let ch = if !shortcut {
+                actual
+            } else if self.enhanced && actual.is_ascii_alphabetic() {
+                // Associated text already includes Caps Lock. Only physical
+                // Shift selects the capital (potentially destructive) command.
+                if shift {
+                    actual.to_ascii_uppercase()
                 } else {
-                    base
+                    actual.to_ascii_lowercase()
                 }
+            } else if !shift
+                && let Some(d @ '0'..='9') = self.base
+                && "&é\"'(-è_çà"
+                    .chars()
+                    .nth((d.to_digit(10).unwrap() as usize + 9) % 10)
+                    == Some(c)
+            {
+                // AZERTY digit row. Pressing Shift produces the digit itself.
+                d
+            } else if let Some(base) = self.base
+                && (!actual.is_ascii() && !matches!(actual,'\u{00c0}'..='\u{024f}')
+                    // Russian comma shares the physical Shift+/ shortcut.
+                    || (c,actual,base)==('.',',','/'))
+            {
+                if shift { shifted_base(base) } else { base }
             } else {
                 actual
             };

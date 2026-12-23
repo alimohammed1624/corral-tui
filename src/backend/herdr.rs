@@ -78,6 +78,7 @@ impl Driver for Herdr {
             closing: HashSet::new(),
             cleanup: FuturesUnordered::new(),
             projection: Projection::default(),
+            completions: server::Completions::default(),
             _tunnel: tunnel,
         }))
     }
@@ -101,6 +102,7 @@ struct Core {
     closing: HashSet<String>,
     cleanup: FuturesUnordered<Cleanup>,
     projection: Projection,
+    completions: server::Completions,
     _tunnel: Option<corral_rex::Transport>,
 }
 fn display(colors: &server::Colors) -> hc::Display {
@@ -223,12 +225,11 @@ impl Stream {
         Ok(())
     }
     async fn claim(&mut self, size: Size) -> Result<()> {
-        if server::usable(size) {
-            self.io.resize(size.cols, size.rows).await?;
-            if let Some(grid) = self.legacy.as_mut() {
-                grid.submitted(size);
-                self.report().await?;
-            }
+        let size = server::grid(size);
+        self.io.resize(size.cols, size.rows).await?;
+        if let Some(grid) = self.legacy.as_mut() {
+            grid.submitted(size);
+            self.report().await?;
         }
         Ok(())
     }
@@ -249,21 +250,22 @@ struct Projection {
     dividers: HashMap<Id, Divider>,
     limits: HashMap<Id, Capabilities>,
 }
-fn pane(id: Id, label: &str, t: &hc::Terminal) -> Pane {
+// Core increments turn only when the root agent leaves working. Returning
+// to a shell can clear status before our next frame, but the turn survives.
+// A named agent alone never creates a shared turn, even at turn zero.
+fn shared_turn(t: &hc::Terminal) -> Option<u64> {
+    (t.status.is_some() || t.turn > 0).then_some(t.turn)
+}
+
+fn pane(id: Id, label: &str, t: &hc::Terminal, unread: bool) -> Pane {
     use hc::AgentState::*;
     let status = match t.agent() {
         Some(Working) => Agent::Working,
         Some(NeedsAttention) => Agent::Blocked,
-        Some(Done) => Agent::Done,
-        Some(UnknownSeen)
-            if t.status
-                .iter()
-                .chain(t.records.values())
-                .any(|s| s.state == "done") =>
-        {
-            Agent::Done
-        }
-        Some(Idle | UnknownSeen) => Agent::Idle,
+        Some(_) if unread => Agent::Done,
+        Some(Done) if t.status.is_some() => Agent::Done,
+        Some(UnknownSeen) if t.status.as_ref().is_some_and(|s| s.state == "done") => Agent::Done,
+        Some(Idle | Done | UnknownSeen) => Agent::Idle,
         None => Agent::Unknown,
     };
     let fg = t.foreground.as_ref();
@@ -372,7 +374,12 @@ impl Projection {
                 .get(addr)
                 .filter(|t| t.incarnation().is_some())
             {
-                return Some(Layout::Leaf(pane(id, label, t)));
+                return Some(Layout::Leaf(pane(
+                    id,
+                    label,
+                    t,
+                    core.completions.unread(addr),
+                )));
             }
             use Capabilities as C;
             self.limits
@@ -441,14 +448,14 @@ impl Core {
         id
     }
 
-    async fn verify_live(&self, id: &Id) -> Result<()> {
+    async fn verify_live(&self, id: &Id) -> Result<hc::Terminal> {
         let (addr, _, _) = self.binding(id)?;
         let current = self.client.get(addr).await?;
         ensure!(
             !id.exited && current.address == *addr && current.incarnation() == id.incarnation,
             "Terminal replaced, request not sent"
         );
-        Ok(())
+        Ok(current)
     }
 
     // Lifecycle notifications and terminal data use separate wire channels.
@@ -495,8 +502,24 @@ impl Core {
         Ok(())
     }
 
+    fn observe_agents(&mut self) {
+        self.completions
+            .retain(|key| self.model.terminals.contains_key(key));
+        for t in self.model.terminals.values() {
+            let done = t
+                .records
+                .iter()
+                .filter(|(_, r)| r.state == "done")
+                .map(|(id, r)| (id.clone(), Some(r.app.clone())))
+                .collect();
+            self.completions
+                .observe(&t.address, t.incarnation(), shared_turn(t), done);
+        }
+    }
+
     async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
         self.drain_ended(tx).await?;
+        self.observe_agents();
         let mut projection = Projection::default();
         let id = |s: &str| Id::new(&self.name, s);
         let mut sessions = vec![];
@@ -583,7 +606,7 @@ impl Core {
                 tabs.push(Tab {
                     id: key.clone(),
                     title: addr.clone(),
-                    root: Layout::Leaf(pane(key, "", t)),
+                    root: Layout::Leaf(pane(key, "", t, self.completions.unread(&t.address))),
                     focused: None,
                 });
             }
@@ -626,10 +649,10 @@ impl Core {
             }
             if let Some(t) = self.model.terminals.get(&stream.io.terminal.address)
                 && t.incarnation() == id.incarnation
-                && t.agent().is_some()
+                && let Some(token) = self.completions.token(&t.address)
             {
                 if stream.io.caught_up() {
-                    turns.insert(id.clone(), t.turn);
+                    turns.insert(id.clone(), token);
                 } else {
                     stream.pending_turn = true;
                 }
@@ -639,22 +662,30 @@ impl Core {
         Ok(())
     }
 
-    async fn seen(&self, id: &Id, turn: u64) -> Result<()> {
+    async fn seen(&mut self, id: &Id, token: u64, tx: &Sender<Event>) -> Result<()> {
         let Some(stream) = self.streams.get(id) else {
             return Ok(());
         };
-        if self.hidden.contains(id) || id.exited {
+        if self.hidden.contains(id) || id.exited || stream.io.is_closed() {
             return Ok(());
         }
         // Labels are last-writer-wins. Recheck the process, current turn and
         // latest shared watermark before patching only our label.
         let addr = &stream.io.terminal.address;
+        let Some((changed, shared)) = self.completions.seen(addr, token) else {
+            return Ok(());
+        };
+        let Some(turn) = shared else {
+            if changed {
+                self.publish(tx).await?;
+            }
+            return Ok(());
+        };
         let t = self.client.get(addr).await?;
         if !stream.io.is_closed()
             && t.address == *addr
             && t.incarnation() == id.incarnation
-            && t.turn == turn
-            && t.agent().is_some()
+            && shared_turn(&t) == Some(turn)
             && t.labels
                 .get("herdr.seen")
                 .and_then(|s| s.parse::<u64>().ok())
@@ -666,6 +697,9 @@ impl Core {
                     &hc::Labels::from([("herdr.seen".into(), turn.to_string())]),
                 )
                 .await?;
+        }
+        if changed {
+            self.publish(tx).await?;
         }
         Ok(())
     }
@@ -683,18 +717,9 @@ impl Core {
             .await?;
             return Ok(());
         }
-        self.verify_live(&id).await?;
-        let record = self
-            .model
-            .terminals
-            .get(addr)
-            .context("Terminal disappeared")?;
-        let (cols, rows) = if server::usable(size) {
-            (size.cols, size.rows)
-        } else {
-            (record.cols, record.rows)
-        };
-        let mut params = hc::Attach::new(addr, cols, rows);
+        let record = self.verify_live(&id).await?;
+        let size = server::grid(size);
+        let mut params = hc::Attach::new(addr, size.cols, size.rows);
         params.history = 5000;
         params.resumed = true;
         params.display = display(&self.colors);
@@ -881,25 +906,35 @@ impl Core {
 
     async fn resize(&mut self, id: &Id, size: Size) -> Result<()> {
         ensure!(!self.hidden.contains(id), "Pane hidden, resize not sent");
-        self.verify_live(id).await?;
         ensure!(
-            self.streams.contains_key(id),
+            self.streams.get(id).is_some_and(|s| !s.io.is_closed()),
             "Pane disconnected, resize not sent"
         );
-        if let Some(desired) = self.desired.get_mut(id) {
-            *desired = size;
+        let previous = self.desired.insert(id.clone(), size);
+        let size = server::grid(size);
+        if previous.map(server::grid) == Some(size) {
+            return Ok(());
         }
-        if server::usable(size)
-            && let Some(s) = self.streams.get_mut(id)
-        {
+        let current = self.verify_live(id).await?;
+        if let Some(s) = self.streams.get_mut(id) {
             if s.io.size_control() {
                 s.io.prefer_size(hc::Size {
                     cols: size.cols,
                     rows: size.rows,
                 })
                 .await?;
-            } else if s.legacy.as_ref().is_some_and(|g| g.local) {
-                s.claim(size).await?;
+            } else if let Some(g) = s.legacy.as_mut() {
+                // A size event can still be queued while we process the
+                // resize request. A foreign grid revokes our claim.
+                if !g.pending.contains(&(current.cols, current.rows))
+                    && (current.cols, current.rows) != (g.actual.cols, g.actual.rows)
+                {
+                    g.local = false;
+                    g.pending.clear();
+                }
+                if g.local {
+                    s.claim(size).await?;
+                }
             }
         }
         Ok(())
@@ -913,6 +948,8 @@ impl Core {
         if !self.model.apply_event(&self.client, event).await? {
             return Ok(false);
         }
+        // A working -> done cycle can fit inside one tree debounce.
+        self.observe_agents();
         if !missed && resized.is_none() {
             return Ok(true);
         }
@@ -961,11 +998,7 @@ impl Core {
                     cwd: Some(space.folder.clone()).filter(|s| !s.is_empty()),
                     ..Default::default()
                 };
-                self.client
-                    .edit()
-                    .await?
-                    .create_tab(&space.id, "shell", run)
-                    .await?
+                self.client.create_tab(&space.id, "shell", run).await?
             }
             Creation::Split(id, axis) => {
                 let (addr, block, tab) = self.binding(&id)?;
@@ -1055,7 +1088,7 @@ impl Core {
                     s.claim(self.desired[&id]).await?;
                 }
             }
-            Seen(id, turn) => self.seen(&id, turn).await?,
+            Seen(id, turn) => self.seen(&id, turn, tx).await?,
             FocusReport(id, on) => {
                 if self.hidden.contains(&id) {
                     return Ok(());
@@ -1145,7 +1178,7 @@ async fn read(streams: &mut HashMap<Id, Stream>) -> (Id, hc::Result<hc::Output>)
 impl Live for Core {
     async fn serve(
         mut self: Box<Self>,
-        rx: &mut Receiver<Request>,
+        rx: &inbox::Inbox,
         tx: &Sender<Event>,
         requests: &mut server::Requests,
     ) -> Result<()> {
@@ -1169,13 +1202,25 @@ impl Live for Core {
 impl Core {
     async fn process(
         &mut self,
-        rx: &mut Receiver<Request>,
+        rx: &inbox::Inbox,
         tx: &Sender<Event>,
         requests: &mut server::Requests,
     ) -> Result<()> {
         self.publish(tx).await?;
         let mut publish = None;
         loop {
+            rx.discard(tx, |id| {
+                self.streams.get(id).is_some_and(|s| {
+                    !s.io.is_closed()
+                        && self
+                            .model
+                            .terminals
+                            .get(&s.io.terminal.address)
+                            .and_then(|t| t.incarnation())
+                            == id.incarnation
+                })
+            })
+            .await?;
             tokio::select! {
                 r=requests.recv(rx)=>{
                     let Some(req)=r else{
@@ -1188,6 +1233,7 @@ impl Core {
                     if matches!(req,Request::Attach(..)|Request::Resize(..)|Request::Visibility(_,Some(_))){
                         publish.get_or_insert(Instant::now()+Duration::from_millis(30));
                     }
+                    let input = inbox::input(&req).is_some();
                     requests.start(&req);
                     if let Request::Create(_, kind) = req {
                         requests.created(tx, self.create(kind, tx).await).await?;
@@ -1197,6 +1243,7 @@ impl Core {
                     let result=self.request(req,tx,requests).await;
                     let edited=edit && result.is_ok();
                     requests.finish(tx,result).await?;
+                    if input {rx.complete(tx).await?;}
                     if edited {
                         self.model.reload(&self.client).await?;
                         self.publish(tx).await?;

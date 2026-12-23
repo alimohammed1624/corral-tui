@@ -5,6 +5,7 @@ import select
 import socket
 import socketserver
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,6 +14,7 @@ import corral_servers as fixtures
 from corral_servers import (
     backend,
     hc_doc,
+    latency,
     paste,
     paused,
     prefix,
@@ -234,6 +236,93 @@ def stall(s, tag):
         t.wait_for("ALTERNATEA")
 
 
+def sink(s, t):
+    program = s.root / "sink.py"
+    program.write_text(r"""import tty,os
+tty.setraw(0)
+with open(__file__+".bin","wb",buffering=0) as f:
+    os.write(1,b"\033[2J\033[H\033[?1002h\033[?1006hSINK-READY")
+    while chunk:=os.read(0,8192): f.write(chunk)
+""")
+    paste(t, f"exec python3 {program}")
+    t.wait_for("│SINK-READY")
+    return Path(str(program) + ".bin")
+
+
+def pressure(s, tag):
+    other = "H" if tag == "R" else "R"
+    with launch(s) as t:
+        t.wait_for("Rseed")
+        t.wait_for("Hseed")
+        switch(t, tag + "seed")
+        t.wait_for("HISTORYEND")
+        result = sink(s, t)
+        with paused(s, tag):
+            start = time.monotonic()
+            raw(
+                t,
+                "\x1b[<0;35;6M"
+                + "".join(f"\x1b[<32;{35 + i % 25};6M" for i in range(620))
+                + "\x1b[<0;46;6m\x02w",
+            )
+            t.wait_for("Switch", timeout=2)
+            raw(t, f"{other}seed\r")
+            paste(t, "echo HEALTHY-%s | sed s/%s/OK/")
+            t.wait_for("HEALTHY-OK", timeout=3)
+            elapsed = time.monotonic() - start
+            assert elapsed < 3, elapsed
+            assert "HEALTHY-OK" in "\n".join(server_screen(s, other)["screen"])
+            t.screenshot(OUT / f"{tag}-pressure.png")
+        until(lambda: result.read_bytes().endswith(b"m"), "release after pressure")
+        data = result.read_bytes()
+        assert data.startswith(b"\x1b[<0;10;4M") and data.endswith(b"\x1b[<32;29;4M\x1b[<0;21;4m"), data[
+            -80:
+        ]
+        assert data.count(b"m") == 1
+        print(tag, "620 drags, healthy echo", round(elapsed, 3), "s", flush=True)
+
+
+def drag_reconnect(s, tag):
+    with proxy(s, tag) as (opts, _, cut), launch(s, *opts) as t:
+        t.wait_for("HISTORYEND")
+        result = sink(s, t)
+        count = s.log().count("Connected")
+        raw(t, "\x1b[<0;35;6M\x1b[<32;41;6M")
+        until(lambda: result.read_bytes().endswith(b"16;4M"), "drag in progress")
+        cut()
+        until(lambda: s.log().count("Connected") > count, "reconnected", timeout=15)
+        t.wait_for("SINK-READY")
+        until(lambda: result.read_bytes().endswith(b"16;4m"), "matching release")
+        raw(t, "\x1b[<0;41;6mEND")
+        until(lambda: result.read_bytes().endswith(b"END"), "typed")
+        assert result.read_bytes() == b"\x1b[<0;10;4M\x1b[<32;16;4M\x1b[<0;16;4mEND", result.read_bytes()
+
+
+def commands(tag, ms):
+    with private() as s, latency(s, ms) as sockets:
+        seed(s)
+        with launch(s, "--backend", backend(tag), "--socket", f"{backend(tag)}={sockets[tag]}") as t:
+            t.wait_for("HISTORYEND", timeout=20)
+            original = terminals(s, tag)
+            raw(t, "\x02c\x02,build\x1b[200~-job\x1b[201~\recho A-$((1+2))\r\x02%echo B-$((2+3))\r")
+            t.wait_for("B-5", timeout=25)
+            t.wait_for("A-3")
+            t.wait_for("build-job")
+            ids = terminals(s, tag)
+            assert ids[:2] == original and len(ids) == 3, ids
+            assert "A-3" in server_screen(s, tag, ids[2])["screen"]
+            assert "A-3" not in server_screen(s, tag, ids[0])["screen"]
+            t.screenshot(OUT / f"{tag}-commands-{ms}.png")
+            raw(t, "\x02c\x02&")
+            t.wait_for("Close tab?", timeout=20)
+            assert len(terminals(s, tag)) == 4
+            t.key("y")
+            if ms == 200:
+                t.wait_for("Closing")
+            until(lambda: terminals(s, tag) == ids, "only new tab closed", timeout=15)
+            print(tag, ms, "ms command burst passed", flush=True)
+
+
 def divider(s, tag):
     addr = s.hc("terminal.run", argv=["/bin/sh"])["address"]
 
@@ -302,12 +391,13 @@ if __name__ == "__main__":
     OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     assert fixtures.HC and fixtures.REX and BINARY.is_file()
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(6) as pool:
         futures = [
             pool.submit(run, (fn, tag))
-            for fn in [race, interruption, stall, theme, divider, failed]
+            for fn in [race, interruption, stall, theme, divider, failed, pressure, drag_reconnect]
             for tag in ("H" if fn in (divider, failed) else "HR")
         ]
+        futures.extend(pool.submit(commands, tag, ms) for ms in (0, 50, 200) for tag in "HR")
         for f in futures:
             if e := f.exception():
                 print("FAIL", repr(e), flush=True)

@@ -72,12 +72,17 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
 
 - Corral streams visible panes and caches up to eight recently hidden ones.
   Hidden panes keep receiving output without resize requests. A smaller view
-  follows the cursor. Rex keeps its grid until you focus a pane or type in it.
-  Older herdr-core versions lack an ownership flag. When the grid already
-  matches on attach, Corral waits for focus or typing before resizing it.
+  follows the cursor. Grids Corral controls track each visible pane down to
+  12 columns and 3 rows. Rex keeps its grid until you focus or type. Older
+  herdr-core versions lack an ownership flag. Corral relies on the last
+  observed size change and cannot detect another viewer taking the same
+  size. If the grid already matches on attach, it waits for focus or typing.
 - Like herdr-app, Corral marks every visible agent in the focused window as
   seen, including sibling panes. It leaves hidden and covered panes unread.
-  Without focus reports, Corral assumes the window is focused.
+  Without focus reports, Corral assumes the window is focused. Only unnamed
+  herdr-core agents share seen turns with other clients through `herdr.seen`.
+  Named herdr-core agents and all Rex agents use connection-local seen state.
+  A reconnect can show their last completion again.
 - herdr-core shares the desktop layout. Focus stays local. Closing the last
   block removes its tab and keeps the space. Exited tabs remain closable.
   Unplaced terminals are listed separately. Corral shows stacked panes and
@@ -86,6 +91,8 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
   blocks stay untouched. Edits elsewhere work, but Corral refuses to remove
   or move an unknown block. An unreadable layout leaves the last good view
   with a warning.
+- On a busy machine, Rex can close a pane before sending the last output
+  when a program prints a lot and exits immediately.
 - If a pane loses its output stream, Corral marks it stale and blocks input.
   Rex tries to resume the stream. Use `Ctrl-b R` to reconnect manually.
 - Older herdr-core scrollback can keep its original line breaks after a resize.
@@ -115,6 +122,8 @@ Run `cargo test --workspace` for Rust tests. After a debug build,
 `python3 tests/e2e/corral_servers.py` exercises both private servers in
 real kitty. See [harness requirements](tests/e2e/README.md).
 Add `--ssh` to include a throwaway loopback SSH server as an ordinary user.
+Use `--latency` for 50 and 200 ms round trips over local sockets or
+`--latency --ssh` for the same flows through loopback SSH (Python 3.11+).
 Run the same script with `--regressions` for close conflicts, sizing,
 input ordering, agent status, focus, interrupted streams and frozen
 connections. In the same folder, `corral_graphics.py` covers images,

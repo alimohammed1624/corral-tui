@@ -25,6 +25,9 @@ impl Backend for Rex {
             capabilities: Capabilities::all(),
         }
     }
+    fn pull_history_on_narrow_growth(&self) -> bool {
+        true
+    }
     async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
         server::run(&*self, rx, tx, None).await
     }
@@ -53,7 +56,9 @@ impl Driver for Rex {
             state: client.connection(),
             client,
             streams: HashMap::new(),
+            retiring: tokio::task::JoinSet::new(),
             dividers: HashMap::new(),
+            completions: server::Completions::default(),
         }))
     }
 }
@@ -65,7 +70,9 @@ struct Control {
     model: watch::Receiver<Arc<api::Model>>,
     state: watch::Receiver<api::Connection>,
     streams: HashMap<Id, Stream>,
+    retiring: tokio::task::JoinSet<Option<i32>>,
     dividers: HashMap<Id, Divider>,
+    completions: server::Completions,
 }
 struct Stream {
     data: api::Terminal,
@@ -73,6 +80,8 @@ struct Stream {
     desired: Size,
     claimed: bool,
     focus_known: bool,
+    pending_turn: bool,
+    closing: bool,
     visible: bool,
 }
 struct Divider {
@@ -102,7 +111,7 @@ fn direction(axis: Axis) -> api::Direction {
     }
 }
 
-fn pane(name: &str, b: &api::Block) -> Layout {
+fn pane(name: &str, b: &api::Block, unread: bool) -> Layout {
     use api::ProgramState::*;
     let status = b
         .programs
@@ -111,7 +120,8 @@ fn pane(name: &str, b: &api::Block) -> Layout {
             Blocked | Error => Agent::Blocked,
             Working => Agent::Working,
             Idle => Agent::Idle,
-            Done => Agent::Done,
+            Done if unread => Agent::Done,
+            Done => Agent::Idle,
             Unknown => Agent::Unknown,
         })
         .max_by_key(|a| match a {
@@ -255,7 +265,7 @@ impl Control {
             .blocks
             .iter()
             .find(|b| &b.block_id == bid && b.creator_name == "com.superlogical.terminal")
-            .map(|b| pane(&self.name, b))
+            .map(|b| pane(&self.name, b, self.completions.unread(bid)))
     }
     async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
         self.publish_checked(tx, None).await
@@ -265,9 +275,20 @@ impl Control {
         let mut sessions = vec![];
         let mut limits = HashMap::new();
         self.dividers.clear();
+        self.completions
+            .retain(|key| model.find_block(key).is_some());
         for (i, s) in model.sessions.iter().enumerate() {
             let mut tabs = vec![];
             for w in &s.windows {
+                for b in w.layers.iter().flat_map(|l| &l.blocks) {
+                    let done = b
+                        .programs
+                        .iter()
+                        .filter(|p| matches!(p.state, api::ProgramState::Done))
+                        .map(|p| (p.id.clone(), p.updated_at.clone()))
+                        .collect();
+                    self.completions.observe(&b.block_id, None, None, done);
+                }
                 let mut roots = w
                     .layers
                     .iter()
@@ -325,7 +346,28 @@ impl Control {
         });
         tx.send(Event::Limits(limits)).await?;
         tx.send(Event::Tree(sessions)).await?;
+        self.publish_turns(tx).await?;
         ensure!(present, "Created terminal disappeared");
+        Ok(())
+    }
+    // Control and terminal data travel over separate sockets. Drain the
+    // received PTY backlog before making the frame eligible for Seen.
+    async fn publish_turns(&mut self, tx: &Sender<Event>) -> Result<()> {
+        let mut turns = HashMap::new();
+        for (id, s) in &mut self.streams {
+            s.pending_turn = false;
+            if s.visible
+                && self.completions.unread(&id.local)
+                && let Some(token) = self.completions.token(&id.local)
+            {
+                if s.data.caught_up() {
+                    turns.insert(id.clone(), token);
+                } else {
+                    s.pending_turn = true;
+                }
+            }
+        }
+        tx.send(Event::AgentTurns(turns)).await?;
         Ok(())
     }
     fn session(&self, id: &Id) -> Result<String> {
@@ -343,7 +385,7 @@ impl Control {
     async fn claim(&mut self, id: &Id) -> Result<()> {
         let s = self.streams.get_mut(id).context("Block not attached")?;
         ensure!(!s.data.interrupted(), "Stale pane, input not sent");
-        if !s.visible || !server::usable(s.desired) {
+        if !s.visible {
             return Ok(());
         }
         let sid = &s.sid;
@@ -494,11 +536,25 @@ impl Control {
         let reveal = matches!(req, Visibility(_, Some(_)));
         match req {
             List | Subscribe => self.publish(tx).await?,
-            Reconnect | AutomaticInput(..) | Seen(..) => {}
+            Reconnect | AutomaticInput(..) => {}
+            Seen(id, token) => {
+                if self
+                    .streams
+                    .get(&id)
+                    .is_some_and(|s| s.visible && !s.data.interrupted())
+                    && let Some((true, _)) = self.completions.seen(&id.local, token)
+                {
+                    self.publish(tx).await?;
+                }
+            }
             Attach(id, desired) => {
                 let sid = self.session(&id)?;
-                let mut data = c.terminal(&sid, &id.local).await?;
-                self.theme(&sid, &id, tx).await?;
+                if !self.streams.values().any(|stream| stream.sid == sid) {
+                    c.attach(&sid).await?;
+                }
+                let (data, theme) = tokio::join!(biased; c.terminal_attached(&sid,&id.local),self.theme(&sid,&id,tx));
+                theme?;
+                let mut data = data?;
                 tokio::time::timeout(
                     std::time::Duration::from_secs(20),
                     Self::snapshot(&mut data, tx, &id, desired),
@@ -510,9 +566,11 @@ impl Control {
                     Stream {
                         data,
                         sid,
-                        desired,
+                        desired: server::grid(desired),
                         claimed: false,
                         focus_known: false,
+                        pending_turn: false,
+                        closing: false,
                         visible: true,
                     },
                 );
@@ -528,8 +586,15 @@ impl Control {
             Detach(id) => {
                 if let Some(s) = self.streams.remove(&id) {
                     let sid = s.sid;
-                    drop(s.data);
-                    if s.claimed {
+                    let removed = self.model.borrow().find_block(&id.local).is_none();
+                    if removed && !s.closing {
+                        // Tree removal can beat the last WebSocket frames.
+                        // Finish checking for an early close off the UI path.
+                        self.retiring.spawn(final_status(s.data));
+                    } else {
+                        drop(s.data);
+                    }
+                    if s.claimed && !removed {
                         c.disown_block(&sid, &id.local).await?;
                     }
                     if !self.streams.values().any(|s| s.sid == sid) {
@@ -550,8 +615,12 @@ impl Control {
                 s.visible = true;
                 // An unowned Rex stream stays at the server's size.
                 // claim() submits this new grid before taking control.
+                let size = server::grid(size);
+                if s.desired == size {
+                    return Ok(());
+                }
                 s.desired = size;
-                if s.claimed && server::usable(size) {
+                if s.claimed {
                     c.resize(
                         &s.sid,
                         &id.local,
@@ -648,6 +717,11 @@ impl Control {
                 };
                 let blocks = expected.iter().map(|id| id.local.as_str()).collect();
                 c.close_checked(&sid, what, &blocks).await?;
+                for id in expected {
+                    if let Some(s) = self.streams.get_mut(&id) {
+                        s.closing = true;
+                    }
+                }
             }
             Rename(target, label) => match target {
                 Target::Session(id) => c.set_label(&id.local, &label).await?,
@@ -693,27 +767,56 @@ async fn read(streams: &mut HashMap<Id, Stream>) -> (Id, Option<api::Result<api:
     .await
     .0
 }
+async fn final_status(mut data: api::Terminal) -> Option<i32> {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(Ok(event)) = data.recv().await {
+            if let api::TerminalEvent::ChildExited(code) = event {
+                return data.early_close().then_some(code);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+async fn warn_early_exit(tx: &Sender<Event>, code: i32) -> Result<()> {
+    tx.send(Event::Error(format!(
+        "Rex closed a pane early (exit {code}). Its last output may be missing."
+    )))
+    .await?;
+    Ok(())
+}
 #[async_trait]
 impl Live for Control {
     async fn serve(
         mut self: Box<Self>,
-        rx: &mut Receiver<Request>,
+        rx: &inbox::Inbox,
         tx: &Sender<Event>,
         requests: &mut server::Requests,
     ) -> Result<()> {
         self.publish(tx).await?;
         loop {
+            rx.discard(tx, |id| {
+                self.streams.get(id).is_some_and(|s| !s.data.interrupted())
+                    && self.model.borrow().find_block(&id.local).is_some()
+            })
+            .await?;
             tokio::select! {
                 r=requests.recv(rx)=>{
                     let Some(req)=r else{return Ok(())};
                     if matches!(req,Request::Reconnect){return Ok(())}
+                    let input = inbox::input(&req).is_some();
                     requests.start(&req);
                     if let Request::Create(_, kind) = req {
                         requests.created(tx, self.create(kind, tx).await).await?;
                         continue;
                     }
+                    let reveal=matches!(req, Request::Attach(..)|Request::Visibility(_,Some(_)));
                     let result = self.request(req,tx,requests).await;
                     requests.finish(tx,result).await?;
+                    if input {rx.complete(tx).await?;}
+                    if reveal {self.publish_turns(tx).await?;}
                 }
                 _=self.colors.changed()=>{
                     for (id, stream) in &self.streams {
@@ -721,6 +824,9 @@ impl Live for Control {
                     }
                 }
                 _=self.state.changed()=>anyhow::bail!("Rex connection lost"),
+                Some(Ok(exit))=self.retiring.join_next(), if !self.retiring.is_empty()=>{
+                    if let Some(code)=exit {warn_early_exit(tx,code).await?;}
+                }
                 result=self.model.changed()=>{
                     result?;
                     self.publish(tx).await?;
@@ -739,7 +845,7 @@ impl Live for Control {
                         }
                         Ok(Some(Output(data)))=>server::bytes(tx,&id,data,false).await?,
                         Ok(Some(Resize(s)))=>{
-                            tx.send(Event::Size(id,Size{cols:s.columns,rows:s.rows,..size})).await?;
+                            tx.send(Event::Size(id.clone(),Size{cols:s.columns,rows:s.rows,..size})).await?;
                         }
                         Ok(Some(Reconnecting))=>{
                             requests.freeze(tx,&id,"Rex stream reconnecting".into()).await?;
@@ -753,7 +859,10 @@ impl Live for Control {
                         }
                         Ok(Some(Theme(_)))=>{}
                         ended=>{
-                            self.streams.remove(&id);
+                            let s=self.streams.remove(&id).expect("active stream");
+                            if let Ok(Some(ChildExited(code)))=&ended && !s.closing && s.data.early_close() {
+                                warn_early_exit(tx,*code).await?;
+                            }
                             let reason=match ended {
                                 Err(e)=>format!("Rex stream stopped · {e} · reconnect to retry"),
                                 Ok(Some(ChildExited(code)))=>format!("Program exited ({code})"),
@@ -761,6 +870,9 @@ impl Live for Control {
                             };
                             requests.freeze(tx,&id,reason).await?;
                         }
+                    }
+                    if self.streams.get(&id).is_some_and(|s|s.pending_turn && s.data.caught_up()) {
+                        self.publish_turns(tx).await?;
                     }
                 }
             }

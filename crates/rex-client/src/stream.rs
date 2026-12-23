@@ -8,12 +8,12 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    sync::mpsc,
+    sync::{broadcast, mpsc},
     time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::tungstenite::{
@@ -54,6 +54,7 @@ pub struct Terminal {
     rx: mpsc::Receiver<Result<TerminalEvent>>,
     reconnect: mpsc::Sender<()>,
     interruptions: Arc<AtomicU64>,
+    early_close: Arc<AtomicBool>,
     observed: u64,
     recovering: bool,
 }
@@ -73,6 +74,17 @@ impl Terminal {
         }
         Some(event)
     }
+    /// True if ChildExited came from control after Rex closed the data
+    /// stream without an exit marker. Its final output may be incomplete.
+    pub fn early_close(&self) -> bool {
+        self.early_close.load(Ordering::Acquire)
+    }
+
+    /// No already received terminal events remain for the consumer to paint.
+    pub fn caught_up(&self) -> bool {
+        self.rx.is_empty() && !self.interrupted()
+    }
+
     /// The worker can lose a socket while an unrelated control RPC is
     /// in flight. Block writes even before the consumer drains its backlog.
     pub fn interrupted(&self) -> bool {
@@ -93,19 +105,41 @@ impl Client {
     /// Attaches the session without requesting ownership. The first successful
     /// screen update is a Snapshot. The worker stops when Terminal is dropped.
     pub async fn terminal(&self, sid: &str, bid: &str) -> Result<Terminal> {
-        let mut data = Data::start(self, sid, bid).await?;
+        self.attach(sid).await?;
+        self.terminal_attached(sid, bid).await
+    }
+
+    /// Open another block in an already attached session. The session must
+    /// remain attached to this same connection throughout the handshake.
+    pub async fn terminal_attached(&self, sid: &str, bid: &str) -> Result<Terminal> {
+        let mut events = self.events();
+        let generation = match *self.connection().borrow() {
+            crate::Connection::Connected { generation, .. } => generation,
+            _ => return Err(Error::Disconnected),
+        };
+        let mut data = Data::start_attached(self, sid, bid).await?;
         let (tx, rx) = mpsc::channel(16);
         let (reconnect, mut reset) = mpsc::channel(1);
         let (client, sid, bid) = (self.clone(), sid.to_owned(), bid.to_owned());
         let interruptions = Arc::new(AtomicU64::new(0));
         let losses = interruptions.clone();
+        let early_close = Arc::new(AtomicBool::new(false));
+        let incomplete = early_close.clone();
         tokio::spawn(async move {
             let result = tokio::select! {
                 _=tx.closed()=>Ok(()),
                 r=data.run(&client,&sid,&bid,&tx,&mut reset,&losses)=>r
             };
             losses.fetch_add(1, Ordering::Release);
-            if let Err(e) = result {
+            if let Err(Error::Closed(4000, _)) = result {
+                // The two sockets can deliver in either order. Check control
+                // only after all bytes up to the final close have been sent.
+                let exit = control_exit(&mut events, generation, &sid, &bid);
+                if let Ok(Some(code)) = timeout(Duration::from_secs(1), exit).await {
+                    incomplete.store(true, Ordering::Release);
+                    let _ = send(&tx, TerminalEvent::ChildExited(code)).await;
+                }
+            } else if let Err(e) = result {
                 let _ = tx.send(Err(e)).await;
             }
             if let Some(mut ws) = data.ws {
@@ -123,9 +157,43 @@ impl Client {
             rx,
             reconnect,
             interruptions,
+            early_close,
             observed: 0,
             recovering: false,
         })
+    }
+}
+
+// The control feed is already subscribed. An explicit close can have
+// block_closed without child_exited. Never infer a status in that case.
+async fn control_exit(
+    events: &mut broadcast::Receiver<Arc<crate::Event>>,
+    generation: u64,
+    sid: &str,
+    bid: &str,
+) -> Option<i32> {
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        };
+        if event.generation != generation {
+            return None;
+        }
+        if event.session_id.as_deref() != Some(sid) || event.payload["block_id"] != bid {
+            continue;
+        }
+        match event.name.as_str() {
+            "block_event" if event.payload["name"] == "child_exited" => {
+                return event.payload["payload"]["exit_code"]
+                    .as_i64()?
+                    .try_into()
+                    .ok();
+            }
+            "block_closed" => return None,
+            _ => {}
+        }
     }
 }
 
@@ -147,15 +215,24 @@ async fn binary(ws: &mut Socket) -> Result<tokio_tungstenite::tungstenite::Bytes
 impl Data {
     async fn start(c: &Client, sid: &str, bid: &str) -> Result<Self> {
         c.attach(sid).await?;
-        let r = c
-            .call(
-                "data.connect",
-                json!({
-                    "session_id":sid, "block_id":bid,
-                    "data_ref_id":"terminal", "subprotocol":DATA
-                }),
+        Self::start_attached(c, sid, bid).await
+    }
+    async fn start_attached(c: &Client, sid: &str, bid: &str) -> Result<Self> {
+        // Upgrade the data WebSocket while fetching its one-use ticket.
+        // The HELLO can be sent only after both operations succeed.
+        let (r, ws) = timeout(DEADLINE, async {
+            tokio::try_join!(
+                c.call(
+                    "data.connect",
+                    json!({
+                        "session_id":sid, "block_id":bid,
+                        "data_ref_id":"terminal", "subprotocol":DATA
+                    }),
+                ),
+                c.transport().open(DATA)
             )
-            .await?;
+        })
+        .await??;
         let ticket = r.payload["ticket"]
             .as_str()
             .ok_or(Error::Protocol("no data ticket"))?;
@@ -166,10 +243,9 @@ impl Data {
         if hello.len() != 17 {
             return Err(Error::Protocol("invalid ticket length"));
         }
-        timeout(DEADLINE, Self::open(c, hello)).await?
+        timeout(DEADLINE, Self::open(ws, hello)).await?
     }
-    async fn open(c: &Client, hello: Vec<u8>) -> Result<Self> {
-        let mut ws = c.transport().open(DATA).await?;
+    async fn open(mut ws: Socket, hello: Vec<u8>) -> Result<Self> {
         ws.send(Message::binary(hello)).await?;
         let b = binary(&mut ws).await?;
         if let [0x82, reason] = b.as_ref() {
@@ -203,7 +279,10 @@ impl Data {
         let mut hello = vec![2];
         hello.extend(self.token);
         hello.extend(self.offset.to_le_bytes());
-        let mut next = timeout(DEADLINE, Self::open(c, hello)).await??;
+        let mut next = timeout(DEADLINE, async {
+            Self::open(c.transport().open(DATA).await?, hello).await
+        })
+        .await??;
         if next.nonce != self.nonce {
             return Err(Error::Protocol("changed nonce on data resume"));
         }
@@ -269,6 +348,7 @@ impl Data {
         reset: &mut mpsc::Receiver<()>,
         losses: &AtomicU64,
     ) -> Result<()> {
+        let mut exited = false;
         loop {
             let ws = self.ws.as_mut().ok_or(Error::Disconnected)?;
             let result = tokio::select! {
@@ -277,13 +357,16 @@ impl Data {
             };
             let chunk = match result {
                 Ok(chunk) => chunk,
-                Err(Error::Closed(1000 | 4000, _)) => {
+                Err(closed @ Error::Closed(1000 | 4000, _)) => {
                     if !self.filter.buf.is_empty() {
                         send(
                             tx,
                             TerminalEvent::Output(std::mem::take(&mut self.filter.buf)),
                         )
                         .await?
+                    }
+                    if !exited && matches!(closed, Error::Closed(4000, _)) {
+                        return Err(closed);
                     }
                     return Ok(());
                 }
@@ -325,6 +408,7 @@ impl Data {
             };
             for event in self.filter.push(live)? {
                 if matches!(event, TerminalEvent::ChildExited(_)) {
+                    exited = true;
                     losses.fetch_add(1, Ordering::Release);
                 }
                 send(tx, event).await?
@@ -413,6 +497,33 @@ impl Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn exit_fallback_only_matches_the_same_block_and_generation() {
+        for (generation, kind, expected) in [
+            (1, "block_event", Some(7)),
+            (2, "block_event", None),
+            (1, "block_closed", None),
+        ] {
+            let (tx, mut rx) = broadcast::channel(8);
+            for (sid, bid, code) in [("other", "b", 1), ("s", "other", 2), ("s", "b", 7)] {
+                tx.send(Arc::new(crate::Event {
+                    generation,
+                    seq: 1,
+                    name: kind.into(),
+                    session_id: Some(sid.into()),
+                    payload: json!({
+                        "block_id": bid,
+                        "name": "child_exited",
+                        "payload": { "exit_code": code }
+                    }),
+                }))
+                .unwrap();
+            }
+            drop(tx);
+            assert_eq!(control_exit(&mut rx, 1, "s", "b").await, expected);
+        }
+    }
 
     #[test]
     fn fragmented_control_preserves_other_apcs() {

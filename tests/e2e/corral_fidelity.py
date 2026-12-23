@@ -373,8 +373,17 @@ def servers():
 
 
 def exits():
-    for sig in [None, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP, signal.SIGINT]:
-        cmd = f"""before=$(stty -g); echo $$ > "$HOME/parent"; {shlex.quote(str(BINARY))} --demo;
+    for sig in [
+        None,
+        signal.SIGQUIT,
+        signal.SIGTERM,
+        signal.SIGHUP,
+        signal.SIGINT,
+        signal.SIGUSR1,
+        signal.SIGUSR2,
+        signal.SIGTSTP,
+    ]:
+        cmd = f"""before=$(stty -g); echo "$before" > "$HOME/settings"; echo $$ > "$HOME/parent"; {shlex.quote(str(BINARY))} --demo;
         test "$(stty -g)" = "$before" && echo RESTORED; read -r line; echo "LINE=$line"; sleep 10"""
         with Terminal(["sh", "-c", cmd]) as t:
             t.wait_for("@demo")
@@ -383,6 +392,32 @@ def exits():
                 pid = int(Path(f"/proc/{parent}/task/{parent}/children").read_text().split()[0])
                 assert Path(f"/proc/{pid}/exe").resolve() == BINARY
                 os.kill(pid, sig)
+                if sig == signal.SIGTSTP:
+                    try:
+                        until(
+                            lambda pid=pid: (
+                                Path(f"/proc/{pid}/status")
+                                .read_text()
+                                .split("State:")[1]
+                                .strip()
+                                .startswith("T")
+                            ),
+                            "suspended",
+                        )
+                        fd = os.open(f"/proc/{pid}/fd/0", os.O_RDONLY | os.O_NOCTTY)
+                        try:
+                            state = subprocess.check_output(["stty", "-g"], stdin=fd, text=True)
+                        finally:
+                            os.close(fd)
+                        assert state == (Path(t.env["HOME"]) / "settings").read_text()
+                        shot(t, "suspended")
+                    finally:
+                        os.kill(pid, signal.SIGCONT)
+                    t.wait_for("@demo")
+                    paste(t, "echo RESUME-$((1+2))")
+                    t.wait_for("RESUME-3")
+                    shot(t, "resumed")
+                    prefix(t, "d")
             else:
                 prefix(t, "d")
             t.wait_for("RESTORED")
@@ -559,6 +594,97 @@ def copy_mode():
         assert clipboard() == last
 
 
+def copy_reference():
+    # Physical row slices of immutable logical strings. Wide glyphs move
+    # to the next row as a unit and padding has no text offset.
+    rng = random.Random(583)
+    width = 39
+    lines = [["A"] * (width - 1) + ["界"] + ["B"] * (width - 2) + ["🍡"] + ["C"] * 8]
+    lines += [
+        [rng.choice(("a", "界", "e\u0301", "Z", "🍡", "9", "q")) for _ in range(rng.randint(20, 120))]
+        for _ in range(14)
+    ]
+    rows = []
+    for n, line in enumerate(lines):
+        current = ""
+        used = 0
+        for cluster in line:
+            w = 2 if cluster in ("界", "🍡") else 1
+            if used + w > width:
+                rows.append((n, current))
+                current = ""
+                used = 0
+            current += cluster
+            used += w
+        rows.append((n, current))
+
+    def expected(a, b):
+        result = ""
+        for j in range(min(a, b), max(a, b) + 1):
+            if j > min(a, b) and rows[j - 1][0] != rows[j][0]:
+                result += "\n"
+            result += rows[j][1]
+        return result
+
+    with Terminal([BINARY, "--demo"], cols=106, rows=26) as t:
+
+        def raw(data):
+            t._remote("send-text", "--bracketed-paste=disable", "--", data)
+
+        t.wait_for("@demo")
+        prefix(t, "shift+5")
+        t.wait_for("2  bash")
+        paste(t, "clear; seq -f 'RIGHT-%03g' 1 80")
+        t.wait_for("RIGHT-080")
+        prefix(t, "o")
+        home = Path(t.env["HOME"])
+        program = home / "rows.py"
+        payload = "\033c\033[3J" + "\r\n".join("".join(line) for line in lines) + "\r\nMODEL-READY"
+        program.write_text(f"""import os,tty,time
+from pathlib import Path
+tty.setraw(0)
+assert os.get_terminal_size().columns=={width}
+os.write(1,{payload.encode()!r})
+for j in range(60):
+    go=Path.home()/str(j)
+    while not go.exists(): time.sleep(.01)
+    os.write(1,("".join("\\r\\nnew%d"%i for i in range(3))).encode())
+    go.unlink()
+""")
+        paste(t, "exec python3 ~/rows.py")
+        t.wait_for("MODEL-READY")
+        pairs = [(0, 0), (1, 1), (2, 0), (0, 1), (1, 0)]
+        pairs += [tuple(rng.sample(range(len(rows)), 2)) for _ in range(10)]
+        w, h = t.cell
+        for i, (a, b) in enumerate(pairs):
+            if i in (4, 8):
+                raw("\x02c")
+                t.wait_for("2 shell" if i == 4 else "3 shell")
+                raw("\x021")
+                t.wait_for("│new2")
+            raw("\x02[g" + "j" * a + " " + ("j" if a < b else "k") * abs(b - a))
+            t.wait_for("COPY")
+            if i % 2 == 0:
+                t.wheel(w * 90, h * 8, 2)
+            if i % 3 == 0:
+                t.wheel(w * 32, h * 8, 1)
+            go = home / str(i)
+            go.touch()
+            until(lambda go=go: not go.exists(), "live output during copy")
+            if i != 0:
+                t.resize(rng.choice((82, 135, 148)), rng.choice((19, 26, 30)))
+                t.settle()
+            if i in (0, 1, 8):
+                shot(t, f"copy-reference-{i}")
+            raw("y")
+            t.wait_for("Copied via OSC")
+            got = t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode()
+            assert got == expected(a, b), (i, a, b, got, expected(a, b))
+            t.resize(106, 26)
+            t.settle()
+        print("Random copy reference, exact selections", len(pairs), flush=True)
+
+
 def flood():
     with Terminal([BINARY, "--demo"], cols=148, rows=39) as t:
         t.wait_for("@demo")
@@ -582,7 +708,7 @@ def flood():
         shot(t, "flood")
 
 
-CHECKS = (demo, tmux, servers, exits, terminal_modes, delays, copy_mode, flood)
+CHECKS = (demo, tmux, servers, exits, terminal_modes, delays, copy_mode, copy_reference, flood)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Real kitty and two isolated servers. Build corral first, then run this file."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -107,6 +108,98 @@ def private():
                 s.stop_rex()
             finally:
                 s.command(HC, "server", "stop")
+
+
+@contextmanager
+def latency(s, ms, *, ssh_port=None):
+    """Private Unix relays (including Rex data), or a loopback TCP SSH relay.
+    Add ms/2 each way, pipelining bytes so a multi-packet message pays once.
+    """
+    ready = Future()
+
+    async def pump(reader, writer):
+        pending = asyncio.Queue(maxsize=64)
+
+        async def receive():
+            while True:
+                try:
+                    data = await reader.read(65536)
+                except OSError:
+                    data = b""
+                await pending.put((time.monotonic() + ms / 2000, data))
+                if not data:
+                    break
+
+        task = asyncio.create_task(receive())
+        try:
+            while True:
+                due, data = await pending.get()
+                await asyncio.sleep(max(0, due - time.monotonic()))
+                if not data:
+                    writer.write_eof()
+                    return
+                writer.write(data)
+                await writer.drain()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def serve():
+        stopped = asyncio.Event()
+        listeners = []
+        addresses = {}
+
+        async def relay(reader, writer, target):
+            server = None
+            try:
+                if isinstance(target, int):
+                    remote, server = await asyncio.open_connection("127.0.0.1", target)
+                else:
+                    remote, server = await asyncio.open_unix_connection(target)
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(pump(reader, server))
+                    group.create_task(pump(remote, writer))
+            except* OSError:
+                pass  # deliberately killed or absent server
+            finally:
+                writer.close()
+                if server:
+                    server.close()
+
+        try:
+            if ssh_port is None:
+                for tag, target in (("H", s.core), ("R", s.rex)):
+                    path = s.root / ("delay-" + tag)
+                    listeners.append(await asyncio.start_unix_server(
+                        lambda r, w, addr=target: relay(r, w, addr), path))
+                    addresses[tag] = path
+            else:
+                listener = await asyncio.start_server(
+                    lambda r, w: relay(r, w, ssh_port), "127.0.0.1", 0)
+                listeners.append(listener)
+                addresses["ssh"] = listener.sockets[0].getsockname()[1]
+            ready.set_result((asyncio.get_running_loop(), stopped, addresses))
+            await stopped.wait()
+        except Exception as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            raise
+        finally:
+            for listener in listeners:
+                listener.close()
+                await listener.wait_closed()
+
+    with ThreadPoolExecutor(max_workers=1) as thread:
+        background = thread.submit(asyncio.run, serve())
+        loop, stop, addresses = ready.result(timeout=5)
+        try:
+            yield addresses
+        finally:
+            loop.call_soon_threadsafe(stop.set)
+            background.result(timeout=5)
+            if ssh_port is None:
+                for path in addresses.values():
+                    path.unlink(missing_ok=True)
 
 
 def hc_doc(s):
@@ -608,13 +701,9 @@ def recovery(s):
         detach(t)
 
 
-def localhost_ssh(s):
-    """Optional Linux check using a private loopback-only sshd, never ~/.ssh."""
-    print("localhost SSH", flush=True)
+@contextmanager
+def sshd(s, ms):
     daemon = shutil.which("sshd")
-    if not daemon or os.getuid() == 0:
-        print("SKIP localhost SSH requires sshd and an ordinary user")
-        return
     d = s.root
     for name in ("host", "client"):
         s.command("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", d / name)
@@ -649,6 +738,28 @@ MaxSessions 0
     wrapper = d / "ssh"
     wrapper.write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F {d}/ssh_config "$@"\n')
     wrapper.chmod(0o700)
+    process = subprocess.Popen([*s.env, daemon, "-D", "-e", "-f", d / "sshd_config"], cwd=d)
+    try:
+        until(lambda: process.poll() is not None or (d / "pid").exists(), "sshd startup")
+        assert process.poll() is None
+        with latency(s, ms, ssh_port=port) as relay:
+            for name in ["known_hosts", "ssh_config"]:
+                path = d / name
+                path.write_text(path.read_text().replace(str(port), str(relay["ssh"]), 1))
+            yield
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def localhost_ssh(s):
+    """Optional Linux check using a private loopback-only sshd, never ~/.ssh."""
+    print("localhost SSH", flush=True)
+    daemon = shutil.which("sshd")
+    if not daemon or os.getuid() == 0:
+        print("SKIP localhost SSH requires sshd and an ordinary user")
+        return
+    d = s.root
     config = d / "XDG_CONFIG_HOME/corral/config.toml"
     config.parent.mkdir(exist_ok=True)
     config.write_text(f'''backends = ["viaH=herdr-core", "viaR=rex"]
@@ -658,10 +769,7 @@ viaR = "{s.rex}"
 [ssh]
 viaH = "loop"
 ''')
-    process = subprocess.Popen([*s.env, daemon, "-D", "-e", "-f", d / "sshd_config"], cwd=d)
-    try:
-        until(lambda: process.poll() is not None or (d / "pid").exists(), "sshd startup")
-        assert process.poll() is None
+    with sshd(s, 0):
         args = s.corral("--ssh", "viaR=loop")
         args[args.index("PATH=/usr/bin:/bin")] = f"PATH={d}:/usr/bin:/bin"
         with Terminal(args, cols=114, rows=32) as t:
@@ -675,10 +783,105 @@ viaH = "loop"
             t.wait_for("│SSHCORE")
             shot(t, "ssh")
             detach(t)
-    finally:
-        config.unlink()
-        process.terminate()
-        process.wait(timeout=5)
+    config.unlink()
+
+
+@contextmanager
+def delayed_connection(s, tag, ms, ssh):
+    kind = backend(tag)
+    if ssh:
+        with sshd(s, ms):
+            remote = s.core if tag == "H" else s.rex
+            args = s.corral("--backend", kind, "--socket", f"{kind}={remote}", "--ssh", kind + "=loop")
+            args[args.index("PATH=/usr/bin:/bin")] = f"PATH={s.root}:/usr/bin:/bin"
+            yield args
+    else:
+        with latency(s, ms) as paths:
+            yield s.corral("--backend", kind, "--socket", f"{kind}={paths[tag]}")
+
+
+def delayed(tag, ms, ssh):
+    """Time kitty-ready to first paint and input dispatch to visible echo."""
+    key = f"{tag}-{'ssh' if ssh else 'unix'}-{ms}"
+
+    def check(s):
+        def tabs():
+            if tag == "R":
+                return s.api("session.view", session_id=s.sid)["windows"]
+            return hc_doc(s)["spaces"][0]["tabs"]
+
+        def count():
+            if tag == "R":
+                return len(tabs()[-1]["layers"][0]["blocks"])
+            return len(tabs()[-1]["root"]["children"])
+
+        with delayed_connection(s, tag, ms, ssh) as args, Terminal(args, cols=130, rows=32, timeout=16) as t:
+            def raw(val):
+                t._remote("send-text", "--bracketed-paste=disable", "--", val)
+
+            def bench(name, data, expect, limit):
+                start = time.monotonic()
+                if data:
+                    raw(data)
+                t.wait_for(expect, timeout=limit)
+                elapsed = time.monotonic() - start
+                print(f"{key} {name}: {elapsed:.2f}s", flush=True)
+                assert elapsed < limit, (name, elapsed, limit)
+
+            try:
+                bench("startup", "", "HISTORYEND", 8 if ssh else 4)
+                bench("first", "a", "$ a", 2.5)
+                bench("ready", "b", "$ ab", 1.5)
+                raw("\x15")
+                time.sleep(.25 + 2*ms/1000)
+                bench("paste", "\x1b[200~echo HELLOTHERE\x1b[201~\r", "│HELLOTHERE", 1.5)
+                t.resize(120, 34)
+                until(lambda: server_grid(s, tag) == (94, 30), "delayed resize")
+                bench("uncached", "\x02n", "ALTERNATE", 2.5)
+                # Allow explicit focus, owner changes and the visibility RPC
+                # to settle before measuring the next independent action.
+                time.sleep(.3 + 4*ms/1000)
+                bench("cached", "\x02p", "HELLOTHERE", 1.5)
+                time.sleep(.3 + 4*ms/1000)
+                bench("new+type", "\x02cecho NEWTAB\r", "│NEWTAB", 5)
+                assert len(tabs()) == 3
+                rename(t, "comma", "slowtab")
+                until(lambda: tabs()[-1]["label" if tag == "R" else "name"] == "slowtab", "delayed rename")
+                bench("split+type", "\x02%echo SPLITOK\r", "│SPLITOK", 6)
+                assert count() == 2
+                shot(t, key + "-split")
+                close(t, "x")
+                until(lambda: count() == 1, "delayed close pane")
+                t.wait_for("NEWTAB")
+                until(lambda: t.screen().splitlines()[1].count("┌") == 1, "single pane")
+                close(t, "shift+7")
+                until(lambda: len(tabs()) == 2, "delayed close tab")
+                switch(t, "seed")
+                if "ALTERNATE" in t.screen():
+                    prefix(t, "p")
+                t.wait_for("HELLOTHERE")
+                paste(t, f"python3 {HERE / 'graphics.py'}")
+                t.wait_for("Images ready")
+                from corral_graphics import server_images, expected
+                server_images(t, OUT, key + "-graphics", expected([25]))
+                raw("q")
+                paste(t, "echo BEFORE-RETURN")
+                t.wait_for("│BEFORE-RETURN")
+                n = s.log().count("Connected")
+                prefix(t, "shift+r")
+                until(lambda: s.log().count("Connected") > n, "manual reconnect", timeout=14)
+                t.wait_for("│BEFORE-RETURN")
+                paste(t, "echo RETURNED")
+                t.wait_for("│RETURNED")
+                shot(t, key + "-returned")
+                detach(t)
+            except Exception:
+                print(key, t.screen()[-1200:], s.log()[-900:], flush=True)
+                shot(t, key + "-failure")
+                raise
+
+    check.__name__ = key
+    return check
 
 
 def rex_input(t, s):
@@ -1050,6 +1253,7 @@ def stream_loss(s):
     allow = threading.Event()
     allow.set()
     sockets = []
+    early = None
 
     class Relay(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
@@ -1078,6 +1282,11 @@ def stream_loss(s):
                             buf = src.recv(65536)
                             if not buf:
                                 return
+                            if src is upstream and client is early:
+                                # Model Rex sending Close before the last data
+                                # and child_exited, leaving control intact.
+                                client.sendall(b"\x88\x02" + struct.pack(">H", 4000))
+                                return
                             (client if src is upstream else upstream).sendall(buf)
             except ConnectionError:
                 pass
@@ -1092,6 +1301,9 @@ with open(sys.argv[1], "ab", buffering=0) as f:
         f.write(data)
         if b"Z" in data:
             os.write(1, b"AFTER-RESUME\r\n")
+        if b"X" in data:
+            os.write(1, b"LAST-LINE\r\n")
+            os._exit(7)
 """)
     with Relay(str(relay), Handler) as proxy:
         thread = threading.Thread(target=proxy.serve_forever)
@@ -1134,6 +1346,11 @@ with open(sys.argv[1], "ab", buffering=0) as f:
                     t.wait_for("AFTER-RESUME")
                     shot(t, f"R-restored-{case}")
                     assert s.log().count("Connected") == count
+                early = sockets[-1]
+                t.type("X")
+                t.wait_for("Rex closed a pane early (exit 7)")
+                shot(t, "R-early-close")
+                assert s.log().count("Rex closed a pane early") == 1
                 detach(t)
         finally:
             allow.set()
@@ -1469,6 +1686,77 @@ def resize_cases(s, tag):
         detach(t)
 
 
+def split_sizes(s, tag):
+    print(tag, "clamp sibling grids and grow back", flush=True)
+
+    def panes(node):
+        if "split" in node:
+            return panes(node["split"]["before"]) + panes(node["split"]["after"])
+        if "children" in node:
+            return [p for ch in node["children"] for p in panes(ch)]
+        return [node["block_id"] if tag == "R" else node["content"]["terminal"]]
+
+    def ids():
+        if tag == "R":
+            return panes(s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["layout"])
+        return panes(hc_doc(s)["spaces"][0]["tabs"][0]["root"])
+
+    def grids():
+        if tag == "R":
+            return [(g["columns"], g["rows"]) for g in (size(s, bid) for bid in ids())]
+        live = {p["address"]: (p["cols"], p["rows"]) for p in s.hc("terminal.list")["terminals"]}
+        return [live[addr] for addr in ids()]
+
+    def widths():
+        return [len(v) for v in re.findall(r"┌([^┐]+)┐", t.screen().splitlines()[1])]
+
+    def check():
+        dims = [(max(12, w), max(3, t.rows - 4)) for w in widths()]
+        try:
+            until(lambda: grids() == dims, f"{tag} grids {dims}")
+        except TimeoutError:
+            print(tag, t.screen().splitlines()[1], grids())
+            raise
+        return dims
+
+    with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=36) as t:
+        t.wait_for("HISTORYEND")
+        paste(t, "echo CLAIMED")
+        t.wait_for("│CLAIMED")
+        for n in range(2, 5):
+            prefix(t, "shift+5")
+            until(lambda: len(widths()) == n, "split")
+            check()
+        assert min(widths()) < 12, widths()
+        shot(t, tag + "-clamped")
+        t.resize(176, 37)
+        until(lambda: min(widths()) > 12, "grew past minimum")
+        check()
+        w, h = t.cell
+        x = t.cols - widths()[-1] - 2
+        time.sleep(.25)
+        t.drag(x*w, 8*h, (x+9)*w, 8*h)
+        time.sleep(.35)
+        until(lambda: widths()[-1] < 12, "drag past minimum")
+        dims = check()
+        time.sleep(.4)
+        assert grids() == dims
+        x = t.cols - widths()[-1] - 2
+        t.drag(x*w, 8*h, (x-9)*w, 8*h)
+        until(lambda: widths()[-1] > 12, "drag back")
+        check()
+        shot(t, tag + "-grown")
+        detach(t)
+
+
+def split_h(s):
+    split_sizes(s, "H")
+
+
+def split_r(s):
+    split_sizes(s, "R")
+
+
 def resize_h(s):
     resize_cases(s, "H")
 
@@ -1671,9 +1959,17 @@ def incarnations(s):
         t.key("esc")
         prefix(t, "x")
         t.wait_for("Close pane")
-        s.hc("terminal.send", terminal="t4", text="printf 'FINAL-%s\\n' 123; kill -9 $$")
+        burst = s.root / "last-output.py"
+        burst.write_text(r"""import os
+for n in range(2000):
+    os.write(1, f"{n:04d} {'x'*45}\n".encode())
+os.write(1, b"FINAL-123\n")
+os.kill(os.getpid(), 9)
+""")
+        s.hc("terminal.send", terminal="t4", text=f"exec python3 {burst}")
         t.wait_for("Cancelled")
         t.wait_for("FINAL-123")
+        assert "1999 " + "x"*45 in t.screen()
         shot(t, "H-final-output")
         t.key("y")
         t.key("esc")
@@ -1749,6 +2045,73 @@ def snapshot_links_and_crop(s):
             ansi = t._remote("get-text", "--ansi")
             assert "https://example.com/ok" in ansi, repr(ansi[-700:])
         detach(t)
+
+
+def pressure(s, tag):
+    """Full paste and motion burst while a private server isn't reading."""
+    print(tag, "paused input pressure", flush=True)
+    probe = s.root / "pressure.py"
+    data = s.root / "received"
+    probe.write_text(r"""import os, sys, tty
+tty.setraw(0)
+with open(sys.argv[1], "wb", buffering=0) as f:
+    os.write(1, b"\033[?1003h\033[?1006h\033[?2004hPRESSURE-READY\r\n")
+    while True:
+        f.write(os.read(0, 65536))
+""")
+    with Terminal(s.corral(), cols=126, rows=32, timeout=12) as t:
+        t.wait_for("Hseed")
+        t.wait_for("Rseed")
+        other = "H" if tag == "R" else "R"
+
+        def echo(marker):
+            start = time.monotonic()
+            paste(t, f"echo {marker}-%s | sed s/%s/OK/")
+            t.wait_for(marker + "-OK", timeout=1.5)
+            elapsed = time.monotonic() - start
+            assert marker + "-OK" in "\n".join(server_screen(s, other)["screen"])
+            return elapsed
+
+        switch(t, other + "seed")
+        t.wait_for("HISTORYEND")
+        echo("WARM")
+        idle = echo("IDLE")
+        switch(t, tag + "seed")
+        t.wait_for("HISTORYEND")
+        paste(t, f"exec python3 {probe} {data}")
+        t.wait_for("PRESSURE-READY")
+        text = b"abc12345" * (384 * 1024)
+        payload = b"\x1b[200~" + text + b"\x1b[201~"
+        moves = b"\x1b[<35;40;6M\x1b[<35;41;6M" * 3200
+        with paused(s, tag):
+            subprocess.run(["kitten", "@", "--to", t.address, "send-text",
+                            "--bracketed-paste=disable", "--stdin"], env=t.env,
+                           input=moves + payload + b"\x02w", timeout=5, check=True)
+            t.wait_for("Switch")
+            t.type(other + "seed")
+            t.key("enter")
+            t.wait_for("IDLE-OK")
+            loaded = echo("OTHER")
+            print(f"{tag} paused, {other} echo idle {idle*1000:.0f} ms loaded {loaded*1000:.0f} ms", flush=True)
+            assert loaded < min(.8, max(.30, 3 * idle)), (idle, loaded)
+            shot(t, tag + "-pressure")
+        until(lambda: data.stat().st_size >= len(payload), "drained paste", timeout=14)
+        received = data.read_bytes()
+        assert received.endswith(payload), (len(received), received[:64], received[-64:])
+        assert 0 < received.count(b"M") < 6400, received[:64]
+        switch(t, tag + "seed")
+        t.wait_for("PRESSURE-READY")
+        t.type("Z")
+        until(lambda: data.read_bytes().endswith(b"Z"), "input resumed")
+        detach(t)
+
+
+def pressure_h(s):
+    pressure(s, "H")
+
+
+def pressure_r(s):
+    pressure(s, "R")
 
 
 def nvim_focus(s):
@@ -1889,7 +2252,7 @@ def named_agents(s):
     probe.write_text(r"""from pathlib import Path
 import time, sys
 flag = Path(sys.argv[1])
-print("READYAGENT", flush=True)
+print("READYAGENT", flag.name, flush=True)
 while True:
     if flag.exists():
         for item in flag.read_text().split(","):
@@ -1915,6 +2278,9 @@ while True:
 
     for tag in "RH":
         flag = s.root / (tag + ".osc")
+        if tag == "H":
+            label("")
+            assert seen() is None
         with Terminal(s.corral("--backend", backend(tag)), cols=126, rows=32) as t:
             t.wait_for("HISTORYEND")
             if tag == "R":
@@ -1936,12 +2302,35 @@ while True:
             send("idle:id=two")
             t.wait_for("● working")
             send("idle:id=one")
+            until(lambda: "● working" not in t.screen(), "working cleared")
+            for identity in ([":id=one", ""] if tag == "R" else [":id=one"]):
+                for cycle in range(2):
+                    send("working" + identity)
+                    t.wait_for("● working")
+                    prefix(t, "n")
+                    t.wait_for("ALTERNATE")
+                    send("done" + identity)
+                    t.wait_for("✓ done")
+                    if cycle == 1:
+                        shot(t, tag + ("-named" if identity else "-default") + "-done")
+                    prefix(t, "p")
+                    t.wait_for("READYAGENT")
+                    until(lambda: "✓ done" not in t.screen(), "completion seen")
+                    prefix(t, "n")
+                    t.wait_for("ALTERNATE")
+                    assert "✓ done" not in t.screen()
+                    prefix(t, "p")
+                    t.wait_for("READYAGENT")
+                send("idle" + identity)
+            if tag == "H":
+                assert record()["turn"] == 0 and seen() is None
             if tag == "R":
                 detach(t)
                 continue
             t.wait_for("○ idle")
             send("working")
             t.wait_for("● working")
+            until(lambda: seen() == "0", "first root agent starts at turn zero")
             prefix(t, "n")
             t.wait_for("ALTERNATE")
             send("done")
@@ -1975,11 +2364,12 @@ while True:
             until(lambda: record()["turn"] == 2, "second turn")
             time.sleep(.25)
             assert seen() == "99" and seen("t3") is None and seen("t2") == "0"
-            done = s.root / "finish-sibling"
-            s.hc("terminal.send", terminal="t3",
-                 text=r"printf '\033]7501;state=working:app=sibling\007SIBLING\n'; "
-                      f"while [ ! -e {done} ]; do sleep .03; done; "
-                      r"printf '\033]7501;state=idle:app=sibling\007'")
+            # A loop of short shell commands lets core see the foreground
+            # shell between iterations and clear the status before attachment.
+            # Keep a single foreground program through turn zero.
+            flag = s.root / "SIBLING"
+            s.hc("terminal.send", terminal="t3", text=f"python3 {probe} {flag}")
+            send("working")
             until(lambda: record("t3").get("status"), "off-screen agent")
             assert seen("t3") is None
             doc = s.hc("doc.get", name="herdr-app")
@@ -1988,8 +2378,11 @@ while True:
             s.hc("doc.set", name="herdr-app", **doc)
             t.wait_for("SIBLING")
             until(lambda: seen("t3") == "0", "visible, unfocused sibling joins at turn zero")
-            done.touch()
+            # Reproduce core's reset on return to the shell inside one
+            # debounce interval. The positive root turn survives the reset.
+            send("idle,clear")
             until(lambda: seen("t3") == "1", "sibling finished")
+            assert record("t3")["status"] is None and record("t3")["turn"] == 1
             assert seen() == "99"
             shot(t, "H-visible-siblings")
             detach(t)
@@ -2011,6 +2404,7 @@ def main():
     parser.add_argument("--out", type=Path, default=HERE / "artifacts/servers")
     parser.add_argument("--ssh", action="store_true", help="also test forwarding via throwaway localhost sshd")
     parser.add_argument("--regressions", action="store_true", help="run the independent close, size, input and freeze checks")
+    parser.add_argument("--latency", action="store_true", help="run ordinary flows at 50 and 200 ms RTT, optionally via --ssh")
     args = parser.parse_args()
     if not HC or not REX:
         print("SKIP corral_servers requires both herdr-core and rex on PATH")
@@ -2019,11 +2413,17 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     cases = [
         frozen_rex, frozen, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
+        split_h, split_r, pressure_h, pressure_r,
         focus_cases, rapid_cases, input_cases, edits, close_on_exit,
         nvim_focus, first_focus_loss, close_churn, named_agents,
         incarnations, colors, snapshot_links_and_crop, stream_loss, creation_tokens, layered, two_creators,
     ] if args.regressions else [live, mutations, recovery]
-    if args.ssh:
+    if args.latency:
+        if args.ssh and (not shutil.which("sshd") or os.getuid() == 0):
+            print("SKIP --latency --ssh requires sshd and an ordinary user")
+            return
+        cases = [delayed(tag, ms, args.ssh) for ms in [200, 50] for tag in "HR"]
+    elif args.ssh:
         cases.append(localhost_ssh)
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(isolated, cases))

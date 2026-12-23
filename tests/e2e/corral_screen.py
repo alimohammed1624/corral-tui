@@ -6,6 +6,7 @@ import itertools
 import os
 import random
 import re
+import select
 import shlex
 import sys
 import time
@@ -19,6 +20,7 @@ from corral_servers import (
     core_paint,
     private,
     seed,
+    server_grid,
     server_screen,
     until,
 )
@@ -36,12 +38,23 @@ def fixture(root):
         payload = job.read_bytes()
         job.unlink()
         os.write(1, payload)
+        if payload.endswith((b"\033[6n", b"\033[5n")):
+            marker = b"R" if payload.endswith(b"6n") else b"n"
+            reply = b""
+            while not reply.endswith(marker) and select.select([0], [], [], 2)[0]:
+                reply += os.read(0, 1)
+            if marker == b"n" and b"\033[0n" not in reply:
+                raise AssertionError(("fixture status report", reply))
+            (root / "position").write_bytes(reply)
+            # Inline editors mix relative movement with absolute redraw.
+            if match := re.search(rb"(\d+);(\d+)R", reply):
+                os.write(1, b"\x1b[1D!\x1b[%s;1HQUERY" % (match[1],))
         (root / "sent").touch()
 
 
 def emit(s, text):
     tmp = s.root / "part"
-    tmp.write_bytes(text.encode())
+    tmp.write_bytes(text if isinstance(text, bytes) else text.encode())
     tmp.rename(s.root / "output")
     deadline = time.monotonic() + 4
     while not (s.root / "sent").exists():
@@ -55,11 +68,15 @@ def raw(t, data):
     t._remote("send-text", "--bracketed-paste=disable", "--", data)
 
 
-def viewport(t, height):
+def viewport(t, height, width=None):
     text = t._remote("get-text", "--add-cursor")
     position = re.search(r"\x1b\[(\d+);(\d+)H", text)
-    cursor = (int(position[2]) - 26, int(position[1]) - 3) if position else None
-    lines = [line[25:-1].rstrip() for line in text.splitlines()[2 : 2 + height]]
+    left = (min(24, t.cols // 3) if t.cols >= 56 else 0) + 1
+    cursor = (int(position[2]) - (left + 1), int(position[1]) - 3) if position else None
+    lines = [
+        line[left : left + width if width and width < t.cols - left - 1 else -1].rstrip()
+        for line in text.splitlines()[2 : 2 + height]
+    ]
     return lines, cursor
 
 
@@ -96,8 +113,9 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
     # The text APIs trim trailing blank lines. Keep the final physical row
     # identifiable while leaving the program cursor in place.
     if op != "blank-grow":
-        emit(s, "\0337\033[999;1H#\0338")
-    time.sleep(0.035)
+        # A successful DSR is ordered after the marker on the same PTY.
+        # Waiting for write(2) alone races the server's terminal parser.
+        emit(s, "\0337\033[999;1H#\0338\033[5n")
     result = "full"
     hard_history = hard_screen = None
     if older is not None and op in ("reattach", "history"):
@@ -254,7 +272,12 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
     view = until(lambda: v if "COPY" in (v := t.screen()) else None, "copy mode")
     match = re.search(r"COPY ↑(\d+)", view)
     offset = int(match[1]) if match else 0
-    rows = [line[25:-1].rstrip() for line in view.splitlines()[2 : 2 + offset]]
+    left = (min(24, t.cols // 3) if t.cols >= 56 else 0) + 1
+    width = w
+    rows = [
+        line[left : left + width if width and width < t.cols - left - 1 else -1].rstrip()
+        for line in view.splitlines()[2 : 2 + offset]
+    ]
     raw(t, "q")
     until(lambda: "COPY" not in t.screen(), "leave copy")
 
@@ -294,6 +317,148 @@ def start_fixture(s, tag):
             args={"data": command + "\r"},
         )
     until((s.root / "ready").exists, "fixture started")
+
+
+def partially_filled(t, s, tag, args, *, combined=False):
+    # Do not write the scrollback witness used by compare() before
+    # resizing. That would turn all these grids into full-height pages.
+    rng = random.Random(611)
+
+    def wait_grid(w, h):
+        until(lambda: server_grid(s, tag) == (w, h), f"server grid {w}×{h}")
+
+    def check(label, query=True):
+        w, h = server_grid(s, tag)
+        target = server_screen(s, tag)["cursor"]
+        if query:
+            emit(s, b"\033[6n")
+            reply = (s.root / "position").read_bytes()
+            assert reply == f"\033[{target[1] + 1};{target[0] + 1}R".encode(), (label, reply, target)
+        # Rex trims trailing empty rows. Mark the *last column* only
+        # after the resize and redraw, then reset before the next case.
+        emit(s, "\0337\033[999;999H#\0338\033[5n")
+
+        def reference():
+            data = server_screen(s, tag)
+            if tag == "H":
+                page = core_paint(s, "t1").rsplit(b"\x1b[H", 1)[1]
+                page = re.split(rb"\x1b\[\d+;\d+H", page)[0].decode()
+                page = re.sub(r"\x1b\[(\d+)C", lambda m: " " * int(m[1]), page)
+                page = re.sub(r"\x1b\[[\d;]*m", "", page)
+                rows = [line.rstrip() for line in page.split("\r\n")]
+            else:
+                rows = data["screen"]
+            if len(rows) == h and rows[-1].endswith("#"):
+                return rows, data["cursor"]
+
+        expected = until(reference, "reference grid with witness")
+        try:
+            until(lambda: viewport(t, h, w) == expected, "same visible cells and cursor", 2)
+        except TimeoutError as exc:
+            t.screenshot(args.out / f"{tag}-partial-{label}.png")
+            raise AssertionError((tag, label, viewport(t, h, w), expected)) from exc
+
+    def fill(n, y, x):
+        emit(
+            s,
+            "\033c\033[3J"
+            + "\r\n".join(chr(65 + j) * rng.randint(48, 73) for j in range(n))
+            + f"\033[{y};{x}H",
+        )
+        until(lambda: viewport(t, 12)[1] == (x - 1, y - 1), "cursor before resize")
+
+    if combined:
+        # A combined width decrease and height increase is not generally
+        # equivalent to either ordering of the two individual resizes.
+        for order, length, y in itertools.product(
+            ("both", "narrow-first", "tall-first"), (5, 55, 95), (5, 12)
+        ):
+            t.resize(106, 16)
+            wait_grid(80, 12)
+            body = "\r\n".join(chr(65 + j) * length for j in range(16))
+            emit(s, f"\033c\033[3J{body}\033[{y};5H\033[5n")
+            until(lambda y=y: viewport(t, 12)[1] == (4, y - 1), "combined resize setup")
+            if order == "narrow-first":
+                t.resize(63, 16)
+                wait_grid(40, 12)
+            elif order == "tall-first":
+                t.resize(106, 30)
+                wait_grid(80, 26)
+            if order != "both":
+                emit(s, b"\033[5n")
+            t.resize(63, 30)
+            wait_grid(40, 26)
+            emit(s, b"\033[5n")
+            check(f"{order}-{length}-{y}")
+            if order == "both" and length == 55 and y == 12:
+                t.screenshot(args.out / f"{tag}-combined.png")
+        print(tag, "combined and staged resizes, 18 cases passed", flush=True)
+        return
+
+    t.resize(106, 16)
+    wait_grid(80, 12)
+    for i in range(13):
+        y, x = rng.randint(1, 12), rng.randint(1, 80)
+        if i in (1, 3, 6):
+            y = i + 1
+        if i == 12:
+            y = 1
+        fill(i, y, x)
+        t.resize(63, 16)
+        wait_grid(40, 12)
+        check(f"height-{i}")
+        t.resize(106, 16)
+        wait_grid(80, 12)
+    # A short page can follow a screen clear that kept wrapped history.
+    for n in (0, 1, 3, 4, 5):
+        history = "\r\n".join(chr(65 + j) * 55 for j in range(20))
+        body = "\r\n".join(chr(97 + j) * 60 for j in range(n))
+        emit(s, f"\033c\033[3J{history}\033[H\033[2J{body}\033[4;1H")
+        until(lambda: viewport(t, 12)[1] == (0, 3), "partially cleared screen")
+        t.resize(63, 16)
+        wait_grid(40, 12)
+        check(f"history-{n}")
+        t.resize(106, 16)
+        wait_grid(80, 12)
+    # Invalid lead/continuation bytes, overlong forms, surrogates,
+    # out-of-range code points and interrupted maximal subparts.
+    invalid = [bytes([b]) for b in range(128, 256)] + [
+        b"\xc0\x80",
+        b"\xe0\x80\x80",
+        b"\xf0\x80\x80\x80",
+        b"\xed\xa0\x80",
+        b"\xf4\x90\x80\x80",
+        b"\xe1\x80",
+        b"\xe1\xc2\xa2",
+        b"\xf0\x9f\x8e",
+        b"\xc2\x80",
+        b"\xc2\x9b",
+        b"\xf5\x80\x80\x80",
+        b"\xe1\x80\xff",
+    ]
+    emit(
+        s,
+        b"\033c\033[3J"
+        + b"\r\n".join(b"|".join(invalid[i : i + 20]) + b"|" for i in range(0, len(invalid), 20)),
+    )
+    for chunk in [b"\xe2", b"\x82", b"\xac\xf0\x9f", b"\x8e", b"\xb5|", b"\xf0\x9f", b"\x82", b"END"]:
+        emit(s, chunk)
+    t.wait_for("END")
+    check("invalid", False)
+    fill(3, 4, 1)
+    raw(t, "\x02%")
+    until(lambda: server_grid(s, tag)[0] < 48, "column split")
+    raw(t, "\x02o")
+    until(lambda: viewport(t, 12)[1] == (0, 6), "original focused")
+    check("split")
+    t.screenshot(args.out / f"{tag}-partial-split.png")
+    emit(s, "\033c\033[3J" + "W" * 72 + "\r\n" + "T" * 64 + "\033[3;15H")
+    until(lambda: viewport(t, 12)[1] == (14, 2), "cursor in split")
+    raw(t, "\x02z")
+    wait_grid(80, 12)
+    check("zoom")
+    t.screenshot(args.out / f"{tag}-partial-zoom.png")
+    print(tag, "partial fill 0..12, split, zoom, CPR redraw, UTF-8 passed", flush=True)
 
 
 def run(tag, number, args):
@@ -340,6 +505,8 @@ def run(tag, number, args):
                 results = " ".join(f"{k}={v}" for k, v in phases.items())
                 print(f"{tag} fresh-wrap {results} screen-only=0 skipped=0", flush=True)
                 return
+            if number in (-5, -4):
+                return partially_filled(t, s, tag, args, combined=number == -5)
             alternate = False
             split = False
             zoom = False
@@ -569,7 +736,7 @@ if __name__ == "__main__":
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             jobs = [
                 pool.submit(run, tag, n, args)
-                for n in [-3, -2, *seeds, -1]
+                for n in [-5, -4, -3, -2, *seeds, -1]
                 for tag in (args.tag or "HR")
             ]
             failed = False

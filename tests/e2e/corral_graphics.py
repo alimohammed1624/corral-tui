@@ -267,6 +267,7 @@ def run(binary, out):
         assert "idle bash" not in t.screen()
         prefix(t, "o")
         t.type("python3 tests/e2e/graphics.py show\n")
+        t._wait(lambda _: t.screen().count("Images ready") == 2, "both image fixtures", 6)
         check(t, out, "both", expected([left, right]))
         prefix(t, "?")
         t.wait_for("Help")

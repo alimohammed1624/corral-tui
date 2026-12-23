@@ -25,6 +25,7 @@ pub struct Server {
     connection: Connection,
     sessions: Vec<Session>,
     loaded: bool,
+    pull_history_on_narrow_growth: bool,
     turns: HashMap<Id, u64>,
     version: Option<u64>,
     next_version: Option<u64>,
@@ -110,6 +111,8 @@ enum Overlay {
     None,
     Help(usize),
     Switch(String, usize),
+    PendingRename(K, Destination, String),
+    Waiting(K, Destination),
     Rename(Target, String),
     Confirm(Confirmation),
     Cancelled(&'static str),
@@ -193,7 +196,8 @@ pub struct App {
     tiles: Tiles,
     links: Vec<(Rect, usize, Option<Id>)>,
     drag: Option<Divider>,
-    capture: Option<Capture>,
+    closing: HashSet<Id>,
+    captures: Vec<Capture>,
     tree_start: usize,
     reveal_selection: bool,
     tree_area: Rect,
@@ -201,6 +205,13 @@ pub struct App {
 }
 
 impl App {
+    pub fn for_backends(backends: &[Box<dyn Backend>], prefix: char, sidebar: u16) -> Self {
+        let mut app = Self::new(backends.iter().map(|b| b.host()).collect(), prefix, sidebar);
+        for (server, backend) in app.servers.iter_mut().zip(backends) {
+            server.pull_history_on_narrow_growth = backend.pull_history_on_narrow_growth();
+        }
+        app
+    }
     pub fn new(hosts: Vec<Host>, prefix: char, sidebar: u16) -> Self {
         let servers = hosts
             .into_iter()
@@ -209,6 +220,7 @@ impl App {
                 connection: Connection::Connecting,
                 sessions: vec![],
                 loaded: false,
+                pull_history_on_narrow_growth: false,
                 turns: HashMap::new(),
                 version: None,
                 next_version: None,
@@ -263,7 +275,8 @@ impl App {
             tiles: Tiles::default(),
             links: vec![],
             drag: None,
-            capture: None,
+            closing: HashSet::new(),
+            captures: vec![],
             tree_start: 0,
             reveal_selection: true,
             tree_area: Rect::default(),
@@ -359,8 +372,13 @@ impl App {
             self.request(Cap::INPUT, Request::FocusReport(id, on))
         }
     }
+    fn leave_creation(&mut self) {
+        if let Some(token) = self.route.follow.take() {
+            self.release_queued(&Destination::Creating(token));
+        }
+    }
     fn select(&mut self, server: usize, id: Option<Id>) {
-        self.route.follow = None;
+        self.leave_creation();
         self.set_selection(server, id, true)
     }
     fn set_selection(&mut self, server: usize, id: Option<Id>, explicit: bool) {
@@ -377,8 +395,7 @@ impl App {
             }
             return;
         }
-        self.release_pointer();
-        self.forwarded.clear();
+        self.release_held();
         self.focus_event(false);
         if let Some(s) = self.focused_mut() {
             s.bottom()
@@ -413,7 +430,9 @@ impl App {
         self.focus_event(true);
     }
     fn input_blocked(&self, id: &Id) -> bool {
-        self.route.stale.contains_key(id) || self.route.repair.contains(id)
+        self.route.stale.contains_key(id)
+            || self.route.repair.contains(id)
+            || self.route.blocked.contains(id)
     }
     pub fn event(&mut self, i: usize, event: Event) {
         // A switcher belongs to the user, not to either connection. Keep
@@ -447,6 +466,7 @@ impl App {
             Event::Connection(state) => {
                 if !matches!(state, Connection::Connected) {
                     let name = &self.servers[i].host.id;
+                    self.closing.retain(|id| &id.backend != name);
                     self.opening.retain(|id, _| &id.backend != name);
                     self.ready.retain(|id| &id.backend != name);
                     self.failed.retain(|id, _| &id.backend != name);
@@ -455,7 +475,10 @@ impl App {
                     self.screens
                         .retain(|id, _| id.exited || &id.backend != name);
                     if self.active == i {
-                        self.capture = None;
+                        if let Some(id) = self.focus.clone() {
+                            self.interrupt_held(&id);
+                        }
+                        self.captures.clear();
                         self.pending_focus = None;
                         self.drag = None;
                         self.forwarded.clear();
@@ -478,7 +501,25 @@ impl App {
             Event::TreeProblem(text) => {
                 self.servers[i].problem = text.map(|s| clean(&s));
             }
-            Event::Error(text) => self.notice(&text),
+            Event::InputBlocked(id, blocked) => {
+                if self.servers[i].locate(&id).is_some() {
+                    if blocked {
+                        self.route.blocked.insert(id);
+                    } else {
+                        self.route.blocked.remove(&id);
+                    }
+                }
+            }
+            Event::InputRejected(id, reason) => {
+                if id.backend == self.servers[i].host.id {
+                    self.notice(&format!("Input not sent · {reason}"));
+                }
+            }
+            Event::Error(text) => {
+                self.closing
+                    .retain(|id| id.backend != self.servers[i].host.id);
+                self.notice(&text);
+            }
             Event::Created(token, result) => self.created(i, token, result),
             Event::Stale(id, reason) => self.stale(i, id, reason),
             Event::PasteBoundary(id, open) => {
@@ -522,6 +563,10 @@ impl App {
                     }
                     Err(reason) => {
                         let reason = format!("Attach failed · {}", clean(&reason));
+                        if matches!(&self.overlay,Overlay::Waiting(_,Destination::Pane(p))|Overlay::PendingRename(_,Destination::Pane(p),_) if p==&id)
+                        {
+                            self.cancel_overlay("Attach failed");
+                        }
                         self.failed.insert(id, reason.clone());
                         self.notice(&reason);
                     }
@@ -533,6 +578,8 @@ impl App {
                     && self.attached.contains_key(&id)
                     && let Some(screen) = self.screens.get_mut(&id)
                 {
+                    screen.pull_history_on_narrow_growth =
+                        self.servers[i].pull_history_on_narrow_growth;
                     if self.focus.as_ref() == Some(&id)
                         && let Overlay::Copy(view) = &mut self.overlay
                     {
@@ -564,7 +611,8 @@ impl App {
                         screen.apply(out)
                     };
                     if !reply.is_empty()
-                        && !self.input_blocked(&id)
+                        && !self.route.stale.contains_key(&id)
+                        && !self.route.repair.contains(&id)
                         && self.servers[i].allows(&id, Cap::INPUT)
                     {
                         self.outbox.push((i, Request::AutomaticInput(id, reply)))
@@ -589,13 +637,23 @@ impl App {
                         self.focus = Some(new.clone());
                         self.pending_focus = None;
                         self.forwarded.clear();
-                        self.capture = None;
+                        self.captures.clear();
                         self.drag = None;
                         if !new.exited && matches!(self.overlay, Overlay::Copy(..)) {
                             self.cancel_overlay("Selected program was replaced");
                         }
                     }
                     match &self.overlay {
+                        Overlay::Waiting(_, Destination::Pane(id))
+                        | Overlay::PendingRename(_, Destination::Pane(id), _)
+                            if !sessions.iter().any(|s| {
+                                s.tabs
+                                    .iter()
+                                    .any(|t| t.root.panes().iter().any(|p| p.id == *id))
+                            }) =>
+                        {
+                            self.cancel_overlay("Command destination disappeared")
+                        }
                         Overlay::Confirm(p) if !p.valid(&sessions) => {
                             self.cancel_overlay("Close target changed or disappeared")
                         }
@@ -620,11 +678,40 @@ impl App {
                     }
                 }
                 let server = &mut self.servers[i];
-                let previous = self
-                    .focus
-                    .as_ref()
-                    .and_then(|id| server.locate(id))
-                    .map(|(s, t)| (s.id.clone(), t.id.clone()));
+                let previous =
+                    self.focus
+                        .as_ref()
+                        .and_then(|id| server.locate(id))
+                        .map(|(s, t)| {
+                            // Search the old split tree from the removed leaf
+                            // outwards, including surviving nested neighbours.
+                            fn siblings(layout: &Layout, focus: &Id, ids: &mut Vec<Id>) -> bool {
+                                match layout {
+                                    Layout::Leaf(p) => p.id == *focus,
+                                    Layout::Split { first, second, .. } => {
+                                        if siblings(first, focus, ids) {
+                                            ids.extend(
+                                                second.panes().into_iter().map(|p| p.id.clone()),
+                                            );
+                                        } else if siblings(second, focus, ids) {
+                                            ids.extend(
+                                                first
+                                                    .panes()
+                                                    .into_iter()
+                                                    .rev()
+                                                    .map(|p| p.id.clone()),
+                                            );
+                                        } else {
+                                            return false;
+                                        }
+                                        true
+                                    }
+                                }
+                            }
+                            let mut ids = vec![];
+                            siblings(&t.root, self.focus.as_ref().unwrap(), &mut ids);
+                            (s.id.clone(), t.id.clone(), ids)
+                        });
                 let prev: HashSet<_> = server.panes().map(|p| p.id.clone()).collect();
                 let was_loaded = server.loaded;
                 server.sessions = sessions;
@@ -638,6 +725,7 @@ impl App {
                     return;
                 }
                 for id in prev.iter().filter(|id| !panes.contains(id)) {
+                    self.closing.remove(id);
                     self.ready.remove(id);
                     self.failed.remove(id);
                     if let Some(screen) = self.screens.remove(id)
@@ -677,7 +765,10 @@ impl App {
                 if lost || self.initial_selection && !panes.is_empty() {
                     // Prefer a surviving sibling, then the same session.
                     let target = previous
-                        .and_then(|(sid, tid)| {
+                        .and_then(|(sid, tid, ids)| {
+                            if let Some(next) = ids.into_iter().find(|id| panes.contains(id)) {
+                                return Some(next);
+                            }
                             let session = server.sessions.iter().find(|s| s.id == sid)?;
                             session
                                 .tabs
@@ -701,7 +792,7 @@ impl App {
         }
     }
     pub fn detach_all(&mut self) {
-        self.release_pointer();
+        self.release_held();
         for (id, _) in self.attached.drain() {
             if let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) {
                 self.outbox.push((i, Request::Detach(id)));
@@ -827,8 +918,43 @@ impl App {
         self.popup_offset = 0;
         self.overlay_keys.clear();
         self.pending = false;
-        if !matches!(key.code, K::Char('b' | 'z')) {
-            self.route.follow = None;
+        if matches!(
+            key.code,
+            K::Char(
+                '?' | 'w'
+                    | 's'
+                    | 'f'
+                    | ','
+                    | '$'
+                    | 'r'
+                    | 'x'
+                    | 'X'
+                    | '&'
+                    | '['
+                    | 'c'
+                    | 'C'
+                    | '%'
+                    | '"'
+                    | '|'
+                    | '-'
+            ) | K::F(1)
+                | K::PageUp
+        ) {
+            self.release_held();
+        }
+        if self.pending_command(key.code) {
+            return;
+        }
+        if matches!(
+            key.code,
+            K::Char('n' | 'p' | 'o' | 'h' | 'j' | 'k' | 'l' | '0'..='9' | 'w' | 's' | 'f' | 'R')
+                | K::Tab
+                | K::Left
+                | K::Right
+                | K::Up
+                | K::Down
+        ) {
+            self.leave_creation();
         }
         let focus = self.focus.clone().filter(|_| self.current().is_some());
         match key.code {
@@ -1074,6 +1200,9 @@ impl App {
                     Target::Tab(_) => Cap::CLOSE_TAB,
                     Target::Session(_) => Cap::CLOSE_SESSION,
                 };
+                if self.supports(cap) {
+                    self.closing.extend(expected.iter().cloned());
+                }
                 self.request(
                     cap,
                     Request::Close {
@@ -1082,6 +1211,19 @@ impl App {
                         version,
                     },
                 )
+            }
+            Overlay::PendingRename(key, dest, mut name) => match k {
+                K::Esc => {}
+                K::Enter if !name.trim().is_empty() => {
+                    self.route_input(dest, Stroke::Rename(key, clean(name.trim())));
+                }
+                _ => {
+                    edit(&mut name, k);
+                    self.overlay = Overlay::PendingRename(key, dest, name);
+                }
+            },
+            Overlay::Waiting(key, dest) if !matches!(k, K::Char('n') | K::Esc) => {
+                self.overlay = Overlay::Waiting(key, dest)
             }
             Overlay::Rename(target, mut text) => match k {
                 K::Esc => {}
@@ -1177,41 +1319,67 @@ impl App {
         items.sort_by_key(|t| t.0);
         items
     }
+    fn interrupt_held(&mut self, id: &Id) {
+        self.release_keys(id, true);
+        if self.captures.iter().any(|c| &c.id == id) {
+            self.finish_pointer(None, true);
+        }
+    }
+    fn release_held(&mut self) {
+        self.release_pointer();
+        if let Some(token) = self.route.follow {
+            self.release_queued(&Destination::Creating(token));
+        }
+        if let Some(id) = self.focus.clone() {
+            self.release_keys(&id, false);
+        }
+    }
     fn release_pointer(&mut self) {
-        if let Some(capture) = self.capture.take() {
+        self.finish_pointer(None, false);
+    }
+    fn finish_pointer(&mut self, button: Option<MouseButton>, interrupted: bool) {
+        while let Some(n) = self
+            .captures
+            .iter()
+            .position(|c| button.is_none_or(|b| c.button == b))
+        {
+            let capture = self.captures.remove(n);
             let data = capture.report(MouseEvent {
                 kind: M::Up(capture.button),
                 ..capture.last
             });
             if !data.is_empty() {
-                self.request(Cap::INPUT, Request::Pointer(capture.id, data));
+                self.release(
+                    &capture.id,
+                    Request::Pointer(capture.id.clone(), data),
+                    interrupted,
+                );
             }
         }
     }
     fn mouse(&mut self, event: MouseEvent) {
-        if matches!(event.kind, M::Down(_) | M::ScrollUp | M::ScrollDown) {
-            self.route.follow = None;
+        if matches!(event.kind, M::Down(_)) {
+            self.leave_creation();
             self.initial_selection = false;
         }
-        if let Some(capture) = &mut self.capture {
-            match event.kind {
-                M::Drag(button) | M::Up(button) if button == capture.button => {
-                    capture.last = event;
-                    if matches!(event.kind, M::Up(_)) {
-                        self.release_pointer();
-                    } else {
-                        let data = capture.report(event);
-                        if !data.is_empty()
-                            && self.servers[self.active].allows(&capture.id, Cap::INPUT)
-                        {
-                            self.outbox
-                                .push((self.active, Request::Pointer(capture.id.clone(), data)))
-                        }
-                    }
-                    return;
+        if let M::Drag(button) | M::Up(button) | M::Down(button) = event.kind
+            && let Some(capture) = self.captures.iter_mut().find(|c| c.button == button)
+        {
+            capture.last = event;
+            if matches!(event.kind, M::Drag(_)) {
+                let data = capture.report(event);
+                if !data.is_empty()
+                    && self.servers[self.active].allows(&capture.id, Cap::INPUT)
+                    && !self.route.blocked.contains(&capture.id)
+                {
+                    self.outbox
+                        .push((self.active, Request::Pointer(capture.id.clone(), data)));
                 }
-                M::Down(_) => self.release_pointer(),
-                _ => {}
+                return;
+            }
+            self.finish_pointer(Some(button), false);
+            if matches!(event.kind, M::Up(_)) {
+                return;
             }
         }
         if matches!(self.overlay, Overlay::Help(_) | Overlay::Switch(..)) {
@@ -1282,6 +1450,10 @@ impl App {
             return;
         }
         let blocked = self.input_blocked(&id);
+        if self.route.blocked.contains(&id) && matches!(event.kind, M::Down(_)) {
+            self.notice("Input paused · mouse press not sent");
+            return;
+        }
         let Some(s) = self.screens.get_mut(&id) else {
             return;
         };
@@ -1312,7 +1484,7 @@ impl App {
                 };
                 let data = capture.report(event);
                 if !data.is_empty() {
-                    self.capture = Some(capture);
+                    self.captures.push(capture);
                 }
                 data
             } else {
@@ -1347,7 +1519,7 @@ impl App {
                 if let Overlay::Copy(view) = &mut self.overlay {
                     // Scrolling the viewport must not move either endpoint
                     // of a marked range, including partial rows after reflow.
-                    if view.anchor.is_some() {
+                    if self.focus.as_ref() == Some(&id) && view.anchor.is_some() {
                         let target = i32::from(view.row) + view.offscreen - old + s.offset() as i32;
                         view.row = target.clamp(0, i32::from(s.size.rows) - 1) as u16;
                         view.offscreen = target - i32::from(view.row);
@@ -1402,7 +1574,10 @@ impl App {
             Outer::Paste(text) => {
                 if let Some(dest) = self.route.paste.clone() {
                     self.route_input(dest, Stroke::Text(text));
-                } else if let Overlay::Switch(s, _) | Overlay::Rename(_, s) = &mut self.overlay {
+                } else if let Overlay::Switch(s, _)
+                | Overlay::Rename(_, s)
+                | Overlay::PendingRename(_, _, s) = &mut self.overlay
+                {
                     s.extend(
                         clean(&text)
                             .chars()
@@ -1422,7 +1597,10 @@ impl App {
         }
     }
     fn edit_overlay(&mut self, key: &input::Key) {
-        if matches!(self.overlay, Overlay::Rename(..) | Overlay::Switch(..)) {
+        if matches!(
+            self.overlay,
+            Overlay::Rename(..) | Overlay::PendingRename(..) | Overlay::Switch(..)
+        ) {
             if key.text.is_empty() {
                 self.overlay_key(key.ui(false).code)
             } else {
@@ -1569,7 +1747,7 @@ impl App {
             }
             Input::FocusLost => {
                 self.foreground = false;
-                self.release_pointer();
+                self.release_held();
                 self.focus_event(false);
             }
             Input::Resize(..) => {

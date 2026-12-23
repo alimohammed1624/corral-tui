@@ -1,11 +1,11 @@
-//! Claim UI commands immediately. Only pane input waits for creation and
-//! replay, without interpreting those keystrokes again in a different UI.
+//! Bind commands and pane input to a concrete pane or to a creation token.
+//! Resolve dependent actions in order after the destination has attached.
+//! Never reinterpret queued keystrokes as commands in a different UI.
 use super::*;
 
 const OPEN: &[u8] = b"\x1b[200~";
 const CLOSE: &[u8] = b"\x1b[201~";
 const MAX_DESTINATIONS: usize = 32;
-const QUEUE_BYTES: usize = 4 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Destination {
@@ -14,6 +14,8 @@ pub(super) enum Destination {
 }
 
 pub(super) enum Stroke {
+    Create(u64, K),
+    Rename(K, String),
     Key(input::Key),
     Start,
     Text(String),
@@ -40,26 +42,50 @@ pub(super) struct Routing {
     pending_open: HashMap<Id, usize>,
     acknowledged: HashSet<Id>,
     pub(super) repair: HashSet<Id>,
+    pub(super) blocked: HashSet<Id>,
+    // The terminal may have changed modes before focus is lost. Capture
+    // release encodings at press time, keyed by exact program incarnation.
+    keys: HashMap<Id, HashMap<u32, Vec<u8>>>,
+    releases: HashMap<Id, Vec<Request>>,
     pub(super) stale: HashMap<Id, String>,
 }
 impl Routing {
     pub(super) fn pinned(&self, id: &Id) -> bool {
         self.held.contains_key(&Destination::Pane(id.clone()))
+            || self.releases.contains_key(id)
             || self.paste.as_ref() == Some(&Destination::Pane(id.clone()))
     }
     pub(super) fn outstanding(&self) -> impl Iterator<Item = &Id> {
-        self.held.keys().filter_map(|dest| match dest {
-            Destination::Pane(id) => Some(id),
-            _ => None,
-        })
+        self.held
+            .keys()
+            .filter_map(|dest| match dest {
+                Destination::Pane(id) => Some(id),
+                _ => None,
+            })
+            .chain(self.releases.keys())
     }
     fn discard(&mut self, dst: &Destination) -> bool {
         if self.paste.as_ref() == Some(dst) {
             self.paste = None;
         }
-        self.held.remove(dst).is_some()
+        let Some(queue) = self.held.remove(dst) else {
+            return false;
+        };
+        for stroke in queue.strokes {
+            if let Stroke::Create(token, _) = stroke {
+                self.creations.remove(&token);
+                self.discard(&Destination::Creating(token));
+                if self.follow == Some(token) {
+                    self.follow = None;
+                }
+            }
+        }
+        true
     }
     pub(super) fn removed(&mut self, id: &Id) -> bool {
+        self.keys.remove(id);
+        self.releases.remove(id);
+        self.blocked.remove(id);
         self.stale.remove(id);
         self.bracketed.remove(id);
         self.pending_open.remove(id);
@@ -88,6 +114,7 @@ impl Routing {
         if active {
             self.paste = None;
         }
+        self.blocked.remove(id);
         self.bracketed.remove(id);
         let uncertain = self.pending_open.remove(id).is_some();
         if self.acknowledged.contains(id) {
@@ -103,19 +130,138 @@ impl App {
         !self.route.held.is_empty()
     }
 
-    pub(super) fn create(&mut self, cap: Cap, creation: Creation) {
-        if !self.supports(cap) {
-            self.unavailable("Unavailable on this backend");
+    // The press might still be waiting for replay, so its keyboard
+    // mode is not known yet. Queue the corresponding release beside it.
+    pub(super) fn release_queued(&mut self, dest: &Destination) {
+        let Some(queue) = self.route.held.get(dest) else {
             return;
+        };
+        let mut releases = vec![];
+        for (&number, owner) in &self.forwarded {
+            if owner != dest {
+                continue;
+            }
+            if let Some(mut key) = queue.strokes.iter().rev().find_map(|stroke| match stroke {
+                Stroke::Key(k) if k.number == number && k.kind == KeyEventKind::Press => {
+                    Some(k.clone())
+                }
+                _ => None,
+            }) {
+                key.kind = KeyEventKind::Release;
+                releases.push(key);
+            }
         }
+        for key in releases {
+            self.forwarded.remove(&key.number);
+            self.route_input(dest.clone(), Stroke::Key(key));
+        }
+    }
+    pub(super) fn release_keys(&mut self, id: &Id, interrupted: bool) {
+        let dest = Destination::Pane(id.clone());
+        if !interrupted {
+            self.release_queued(&dest);
+        }
+        self.forwarded.retain(|_, d| d != &dest);
+        for (_, bytes) in self.route.keys.remove(id).unwrap_or_default() {
+            self.release(id, Request::Input(id.clone(), bytes), interrupted);
+        }
+    }
+    pub(super) fn release(&mut self, id: &Id, req: Request, interrupted: bool) {
+        if interrupted || self.input_blocked(id) {
+            self.route.releases.entry(id.clone()).or_default().push(req);
+        } else {
+            self.outbox.push((self.active, req));
+        }
+    }
+    fn reserve_creation(&mut self) -> Option<u64> {
         if self.route.creations.len() >= MAX_DESTINATIONS {
             self.notice("Too many pending creations");
-            return;
+            return None;
         }
         self.route.serial += 1;
         let token = self.route.serial;
         self.route.creations.insert(token, self.active);
         self.route.follow = Some(token);
+        Some(token)
+    }
+    pub(super) fn pending_command(&mut self, key: K) -> bool {
+        let destination = if let Some(token) = self.route.follow {
+            Destination::Creating(token)
+        } else if let Some(id) = &self.focus
+            && self.route.held.contains_key(&Destination::Pane(id.clone()))
+        {
+            Destination::Pane(id.clone())
+        } else {
+            return false;
+        };
+        match key {
+            K::Char('C' | 'c' | '%' | '"' | '|' | '-') => {
+                if let Some(child) = self.reserve_creation() {
+                    if !matches!(key, K::Char('C' | 'c')) {
+                        self.zoom = false;
+                    }
+                    self.route_input(destination, Stroke::Create(child, key));
+                }
+            }
+            K::Char(',' | '$' | 'r') => {
+                self.overlay = Overlay::PendingRename(key, destination, String::new())
+            }
+            K::Char('x' | 'X' | '&' | '[') | K::PageUp => {
+                self.overlay = Overlay::Waiting(key, destination)
+            }
+            _ => return false,
+        }
+        true
+    }
+    // Resolve names from the returned pane, even when navigation has
+    // moved to a different tab or server since the command was typed.
+    fn dependent(&mut self, i: usize, id: &Id, stroke: Stroke) {
+        let server = &self.servers[i];
+        let Some((session, tab)) = server.locate(id) else {
+            if let Stroke::Create(token, _) = stroke {
+                self.created(i, token, Err("Destination disappeared".to_owned()));
+            } else {
+                self.notice("Rename destination disappeared");
+            }
+            return;
+        };
+        match stroke {
+            Stroke::Create(token, key) if self.route.creations.contains_key(&token) => {
+                let (cap, creation) = match key {
+                    K::Char('C') => (Cap::CREATE_SESSION, Creation::Session),
+                    K::Char('c') => (Cap::CREATE_TAB, Creation::Tab(session.id.clone())),
+                    K::Char('%' | '|') => (Cap::SPLIT, Creation::Split(id.clone(), Axis::Columns)),
+                    _ => (Cap::SPLIT, Creation::Split(id.clone(), Axis::Rows)),
+                };
+                if server.allows(id, cap) {
+                    self.outbox.push((i, Request::Create(token, creation)));
+                } else {
+                    self.created(i, token, Err("Unavailable on this pane".to_owned()));
+                }
+            }
+            Stroke::Rename(key, name) => {
+                let (cap, target) = match key {
+                    K::Char(',') => (Cap::RENAME_TAB, Target::Tab(tab.id.clone())),
+                    K::Char('$') => (Cap::RENAME_SESSION, Target::Session(session.id.clone())),
+                    _ => (Cap::RENAME_PANE, Target::Pane(id.clone())),
+                };
+                if server.allows(id, cap) {
+                    self.outbox.push((i, Request::Rename(target, name)));
+                } else {
+                    self.notice("Rename unavailable");
+                }
+            }
+            _ => (),
+        }
+    }
+    pub(super) fn create(&mut self, cap: Cap, creation: Creation) {
+        if !self.supports(cap) {
+            self.unavailable("Unavailable on this backend");
+            return;
+        }
+        let Some(token) = self.reserve_creation() else {
+            return;
+        };
         self.outbox
             .push((self.active, Request::Create(token, creation)));
     }
@@ -147,6 +293,14 @@ impl App {
             Ok(id) => id,
             Err(reason) => {
                 self.route.discard(&source);
+                if self.route.follow.is_none()
+                    && matches!(
+                        self.overlay,
+                        Overlay::PendingRename(..) | Overlay::Waiting(..)
+                    )
+                {
+                    self.overlay = Overlay::None;
+                }
                 self.forwarded.retain(|_, owner| *owner != source);
                 self.notice(&format!("Creation failed · input not sent · {reason}"));
                 return;
@@ -169,8 +323,16 @@ impl App {
             .iter()
             .filter_map(|(&k, d)| (*d == source).then_some(k))
             .collect();
-        if select && i == self.active && matches!(self.overlay, Overlay::None) {
+        if select && i == self.active {
+            let overlay = std::mem::replace(&mut self.overlay, Overlay::None);
             self.select(i, Some(id.clone()));
+            self.overlay = overlay;
+            if let Overlay::PendingRename(_, dest, _) | Overlay::Waiting(_, dest) =
+                &mut self.overlay
+                && *dest == source
+            {
+                *dest = Destination::Pane(id.clone());
+            }
         }
         for number in keys {
             self.forwarded.insert(number, Destination::Pane(id.clone()));
@@ -209,9 +371,7 @@ impl App {
         }
         if let Some(reason) = reason {
             self.route.stale.insert(id.clone(), clean(&reason));
-            if self.capture.as_ref().is_some_and(|c| c.id == id) {
-                self.capture = None;
-            }
+            self.interrupt_held(&id);
             if self.focus.as_ref() == Some(&id) {
                 self.forwarded.clear();
             }
@@ -238,6 +398,7 @@ impl App {
     }
     fn check_input(&self, i: usize, id: &Id) -> Result<bool, String> {
         let server = &self.servers[i];
+
         if id.exited {
             return Err("Program has ended".into());
         }
@@ -253,7 +414,10 @@ impl App {
                 .clone()
                 .unwrap_or_else(|| "Input unavailable".into()));
         }
-        Ok(self.ready.contains(id) && !self.hidden.contains(id) && !self.route.repair.contains(id))
+        Ok(!self.route.blocked.contains(id)
+            && self.ready.contains(id)
+            && !self.hidden.contains(id)
+            && !self.route.repair.contains(id))
     }
     pub(super) fn route_input(&mut self, dest: Destination, stroke: Stroke) {
         if let Destination::Pane(id) = &dest {
@@ -267,6 +431,10 @@ impl App {
                 Ok(false) => (),
                 Err(reason) => {
                     self.route.discard(&dest);
+                    if let Stroke::Create(token, _) = stroke {
+                        self.created(i, token, Err(reason));
+                        return;
+                    }
                     self.notice(&reason);
                     return;
                 }
@@ -274,7 +442,7 @@ impl App {
         }
         let cost = std::mem::size_of::<Stroke>()
             + match &stroke {
-                Stroke::Text(s) => s.len(),
+                Stroke::Text(s) | Stroke::Rename(_, s) => s.len(),
                 Stroke::Key(k) => k.text.len(),
                 _ => 0,
             };
@@ -284,12 +452,24 @@ impl App {
             .get(&dest)
             .is_some_and(|queue| queue.overflow)
         {
+            if let Stroke::Create(token, _) = stroke {
+                self.created(self.active, token, Err("Input queue full".into()));
+            }
+            self.notice("Input queue full · input not sent");
             return;
         }
-        if self.route.held.values().map(|q| q.bytes).sum::<usize>() + cost > QUEUE_BYTES
+        if self
+            .route
+            .held
+            .get(&dest)
+            .is_some_and(|q| q.bytes + cost > INPUT_BYTES || q.strokes.len() >= INPUT_REQUESTS)
+            || cost > INPUT_BYTES
             || (!self.route.held.contains_key(&dest) && self.route.held.len() >= MAX_DESTINATIONS)
         {
             self.route.discard(&dest);
+            if let Stroke::Create(token, _) = stroke {
+                self.created(self.active, token, Err("Input queue full".into()));
+            }
             if self.route.held.len() < MAX_DESTINATIONS {
                 // Never execute the tail of a command whose beginning was
                 // discarded. Resume this destination only after attachment.
@@ -322,17 +502,44 @@ impl App {
             self.outbox.push((i, Request::Input(id, CLOSE.to_vec())));
             self.notice("Incomplete paste · closing bracketed paste before input");
         }
+        let releases: Vec<_> = self
+            .route
+            .releases
+            .keys()
+            .filter(|id| {
+                id.backend == self.servers[i].host.id && matches!(self.check_input(i, id), Ok(true))
+            })
+            .cloned()
+            .collect();
+        for id in releases {
+            self.outbox.extend(
+                self.route
+                    .releases
+                    .remove(&id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|req| (i, req)),
+            );
+        }
         let pending: Vec<_> = self
             .route
             .outstanding()
-            .filter(|id| id.backend == self.servers[i].host.id)
+            .filter(|id| {
+                id.backend == self.servers[i].host.id
+                    && self
+                        .route
+                        .held
+                        .contains_key(&Destination::Pane((*id).clone()))
+            })
             .cloned()
             .collect();
         for id in pending {
             let dest = Destination::Pane(id.clone());
             match self.check_input(i, &id) {
                 Ok(true) => {
-                    let queue = self.route.held.remove(&dest).unwrap();
+                    let Some(queue) = self.route.held.remove(&dest) else {
+                        continue;
+                    };
                     if queue.overflow {
                         self.notice("Input queue full · queued input not sent");
                         continue;
@@ -348,14 +555,49 @@ impl App {
                 }
             }
         }
+        if let Overlay::Waiting(_, Destination::Creating(token))
+        | Overlay::PendingRename(_, Destination::Creating(token), _) = &self.overlay
+            && !self.route.creations.contains_key(token)
+        {
+            self.cancel_overlay("Creation failed");
+        }
+        if i == self.active
+            && let Overlay::Waiting(key, Destination::Pane(id)) = &self.overlay
+            && self.focus.as_ref() == Some(id)
+            && matches!(self.check_input(i, id), Ok(true))
+        {
+            let key = *key;
+            self.overlay = Overlay::None;
+            self.command(KeyEvent::new(key, Mod::NONE));
+        }
     }
     fn deliver(&mut self, i: usize, id: &Id, stroke: Stroke) {
         let screen = self.screens.get_mut(id).unwrap();
         let modes = screen.modes();
         let bytes = match stroke {
-            Stroke::Key(key) => {
+            Stroke::Create(..) | Stroke::Rename(..) => return self.dependent(i, id, stroke),
+            Stroke::Key(mut key) => {
                 screen.bottom();
-                key.encode(modes)
+                if key.kind == KeyEventKind::Release
+                    && let Some(held) = self.route.keys.get_mut(id)
+                {
+                    held.remove(&key.number);
+                }
+                let bytes = key.encode(modes);
+                if key.kind == KeyEventKind::Press && !bytes.is_empty() && modes.keyboard & 2 != 0 {
+                    key.kind = KeyEventKind::Release;
+                    let release = key.encode(modes);
+                    if !release.is_empty()
+                        && self.forwarded.get(&key.number) == Some(&Destination::Pane(id.clone()))
+                    {
+                        self.route
+                            .keys
+                            .entry(id.clone())
+                            .or_default()
+                            .insert(key.number, release);
+                    }
+                }
+                bytes
             }
             Stroke::Start => {
                 if !modes.bracketed_paste {

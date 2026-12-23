@@ -50,7 +50,10 @@ impl Model {
             .collect();
     }
     async fn refresh(&mut self, c: &Client) -> Result<()> {
-        let doc = c.doc_get(LAYOUT).await?;
+        self.set_document(c.doc_get(LAYOUT).await?);
+        Ok(())
+    }
+    fn set_document(&mut self, doc: crate::Document) {
         self.version = doc.version;
         match Layout::project(&doc.value) {
             Ok(layout) => {
@@ -63,19 +66,18 @@ impl Model {
             }
         }
         self.index();
-        Ok(())
     }
     /// Immediately reflect a local edit without replacing the subscription
     /// or skipping queued lifecycle events (in particular, restarts).
     pub async fn reload(&mut self, c: &Client) -> Result<()> {
-        self.terminals = c
-            .list(false)
-            .await?
+        let (list, doc) = tokio::try_join!(c.list(false), c.doc_get(LAYOUT))?;
+        self.terminals = list
             .terminals
             .into_iter()
             .map(|t| (t.address.clone(), Arc::new(t)))
             .collect();
-        self.refresh(c).await
+        self.set_document(doc);
+        Ok(())
     }
 
     fn index(&mut self) {

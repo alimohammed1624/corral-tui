@@ -347,6 +347,11 @@ pub struct Editor {
 }
 
 impl Client {
+    /// Append without keeping an editor between reading and validating the
+    /// destination. Held editors still refresh before starting a terminal.
+    pub async fn create_tab(&self, space: &str, name: &str, run: Run) -> Result<Created> {
+        self.edit().await?.append_tab(space, name, run).await
+    }
     pub async fn edit(&self) -> Result<Editor> {
         let base = self.doc_get(LAYOUT).await?;
         Layout::project(&base.value)?;
@@ -453,6 +458,9 @@ impl Editor {
         // Append to the latest tab list. A concurrent append, reorder or
         // rename does not change the destination space ID.
         self.base = self.client.doc_get(LAYOUT).await?;
+        self.append_tab(space, name, run).await
+    }
+    async fn append_tab(self, space: &str, name: &str, run: Run) -> Result<Created> {
         let tab = fresh();
         let tab_id = tab.clone();
         self.place(space.into(), tab, run, |doc, layout, block| {

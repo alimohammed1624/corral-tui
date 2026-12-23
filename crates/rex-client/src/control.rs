@@ -2,7 +2,14 @@ use crate::{Error, Model, Result, Transport, model, transport::*};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, sleep, timeout, timeout_at},
@@ -61,6 +68,8 @@ pub(crate) struct Rpc {
     limit: usize,
 }
 struct Call {
+    id: u64,
+    independent: bool,
     wire: String,
     reply: oneshot::Sender<Result<Response>>,
 }
@@ -69,16 +78,30 @@ impl Rpc {
         self.enqueue(method, payload, true).await
     }
     async fn enqueue(&self, method: &str, payload: Value, internal: bool) -> Result<Response> {
-        // Exactly one outstanding request, including terminal.write. A new
-        // connection gets a fresh queue so no pending input is ever replayed.
+        // Rex replies out of order. Pipeline independent model reads,
+        // never dependent writes (terminal.write is NOT an ordered RPC).
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let independent = matches!(
+            method,
+            "session.view"
+                | "com.superlogical.terminal.title"
+                | "com.superlogical.terminal.program_status"
+                | "data.connect"
+        );
         let wire = serde_json::to_string(
-            &json!({"type":"request","id":"1","method":method,"payload":payload}),
+            &json!({"type":"request","id":id.to_string(),"method":method,"payload":payload}),
         )?;
         if wire.len() > self.limit {
             return Err(Error::TooLarge);
         }
         let (reply, rx) = oneshot::channel();
-        let call = Call { wire, reply };
+        let call = Call {
+            id,
+            independent,
+            wire,
+            reply,
+        };
         if internal {
             // A burst of caller input must not disconnect the model follower.
             self.tx.send(call).await.map_err(|_| Error::Disconnected)?;
@@ -261,9 +284,9 @@ async fn drive(
     events: &broadcast::Sender<Arc<Event>>,
     generation: u64,
 ) -> Result<()> {
-    let mut pending: Option<oneshot::Sender<Result<Response>>> = None;
+    let mut pending = BTreeMap::new();
+    let mut serial = None;
     let mut last_seq = 0;
-    let mut expires: Option<Instant> = None;
     // Check the control socket even when there are no RPCs. Inbound traffic
     // (including pong) proves liveness, but cannot extend an RPC deadline.
     const IDLE: Duration = Duration::from_secs(5);
@@ -271,15 +294,16 @@ async fn drive(
     let mut idle = Instant::now() + IDLE;
     let mut probing = false;
     loop {
+        let expires: Option<Instant> = pending.values().map(|(expiry, _)| *expiry).min();
         let deadline = expires.map_or(idle, |rpc| rpc.min(idle));
         let msg = tokio::select! {
-            call=requests.recv(), if pending.is_none()=>{
+            call=requests.recv(), if serial.is_none() && pending.len() < 32=>{
                 let call=call.ok_or(Error::Disconnected)?;
                 if call.reply.is_closed(){continue}
                 let write_deadline=if probing {idle} else {idle+GRACE};
                 timeout_at(write_deadline,ws.send(Message::text(call.wire))).await??;
-                pending=Some(call.reply);
-                expires=Some(Instant::now()+DEADLINE);
+                if !call.independent {serial=Some(call.id);}
+                pending.insert(call.id,(Instant::now()+DEADLINE,call.reply));
                 continue
             },
             _=tokio::time::sleep_until(deadline)=>{
@@ -307,11 +331,17 @@ async fn drive(
             _ => return Err(Error::Protocol("expected text")),
         };
         match msg["type"].as_str() {
-            Some("response") if msg["id"] == "1" => {
-                expires = None;
-                let reply = pending
-                    .take()
+            Some("response") => {
+                let id = msg["id"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or(Error::Protocol("invalid response id"))?;
+                let (_, reply) = pending
+                    .remove(&id)
                     .ok_or(Error::Protocol("unsolicited response"))?;
+                if serial == Some(id) {
+                    serial = None;
+                }
                 let error = &msg["error"];
                 let result = if error.is_null() {
                     Ok(serde_json::from_value(msg)?)

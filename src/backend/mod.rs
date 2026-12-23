@@ -11,8 +11,28 @@
 //! or implicit focus. Never resize or claim a hidden stream. Detach stops output.
 //! Reconnect publishes Connected and a fresh Tree, and
 //! invalidates attachments. Dropping the request channel ends the actor.
+//!
+//! Flow control is per exact pane incarnation. Always drain the shared
+//! request channel promptly, even during connection setup, reconnect,
+//! a stalled write or a slow control operation. Never await pane capacity
+//! in the actor loop. Independently on each side (UI and adapter), hold at
+//! most INPUT_REQUESTS and INPUT_BYTES of input per pane. Count Input,
+//! AutomaticInput, Pointer and FocusReport. Adjacent pointer motion may be
+//! replaced by its latest position, never across button transitions. Preserve
+//! other input in order. The adapter emits InputBlocked on high/low crossings
+//! (half of either limit / below a quarter of both), reserving headroom for
+//! requests in flight. Refuse overflow explicitly with InputRejected.
+//! Schedule controls independently of backlogged panes, preserving ordering
+//! where the same target requires it. Never silently drop resize or control
+//! requests. On stale, removal, exit, incarnation change or disconnect discard
+//! affected queued input on both sides, notify of any loss and clear pressure.
+//! Never retry ambiguous input. Only the UI can repair an interrupted paste
+//! or held key/button, on the original incarnation after successful attachment.
+pub const INPUT_REQUESTS: usize = 4096;
+pub const INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub mod demo;
 pub mod herdr;
+mod inbox;
 pub mod rex;
 mod server;
 pub use server::Address;
@@ -240,8 +260,31 @@ pub enum Request {
     Divider(Id, u16),
     Reconnect,
 }
+impl Request {
+    /// A pointer motion, including drag, never a press, release or wheel.
+    pub fn is_motion(&self) -> bool {
+        let Self::Pointer(_, data) = self else {
+            return false;
+        };
+        let code = if let Some(sgr) = data.strip_prefix(b"\x1b[<") {
+            sgr.split(|b| *b == b';')
+                .next()
+                .and_then(|s| std::str::from_utf8(s).ok()?.parse::<u8>().ok())
+        } else {
+            data.strip_prefix(b"\x1b[M")
+                .and_then(|s| s.first()?.checked_sub(32))
+        };
+        code.is_some_and(|c| c & 32 != 0)
+    }
+}
 #[derive(Debug)]
 pub enum Event {
+    /// Exactly once per pressure transition. True pauses this pane's input
+    /// only. False resumes it. Stale/removal/disconnect imply a reset.
+    InputBlocked(Id, bool),
+    /// One or more inputs were refused or discarded. Report the loss,
+    /// never retry. Reserved for overflow/failure, not normal throttling.
+    InputRejected(Id, String),
     Connection(Connection),
     /// Counts of non-terminal desktop items a close would also remove, by
     /// namespaced close-target ID. Include totals for each tab and session
@@ -355,6 +398,14 @@ pub enum Mouse {
 #[async_trait]
 pub trait Backend: Send + 'static {
     fn host(&self) -> Host;
+    /// When the cursor is on the bottom row and a single resize both
+    /// narrows and grows the primary page, pull history into the new space
+    /// before reflow. For 16 lines of 55 cells and a cursor at (5, 12),
+    /// resizing 80×12 to 40×26 places the cursor at (5, 25) on Rex, or
+    /// (5, 24) on herdr-core (one-based). Two separate resizes agree.
+    fn pull_history_on_narrow_growth(&self) -> bool {
+        false
+    }
     /// Optional palette-aware entry point. Existing actors can ignore colours.
     async fn run_with_palette(
         self: Box<Self>,

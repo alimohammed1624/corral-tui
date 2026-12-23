@@ -1,4 +1,5 @@
 use crate::{Error, Event, Result, control::Rpc};
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc};
@@ -152,41 +153,72 @@ impl Follower {
             list_seq: result.seq,
             metadata: HashMap::new(),
         };
-        for s in sessions.unwrap_or_default() {
-            this.reload(rpc, &s.session_id).await?;
+        // Preserve sidebar order even when the sessions answer out of order.
+        for chunk in sessions.unwrap_or_default().chunks(16) {
+            let views = try_join_all(chunk.iter().map(|s| Self::view(rpc, &s.session_id))).await?;
+            this.install(rpc, views.into_iter().flatten().collect())
+                .await?;
         }
         Ok(this)
     }
-    async fn reload(&mut self, rpc: &Rpc, sid: &str) -> Result<()> {
+    async fn view(rpc: &Rpc, sid: &str) -> Result<Option<Session>> {
         let result = match rpc.call("session.view", json!({"session_id":sid})).await {
-            Err(Error::Server { status: 404, .. }) => return Ok(()),
+            Err(Error::Server { status: 404, .. }) => return Ok(None),
             other => other?,
         };
-        let mut session: Session = serde_json::from_value(result.payload)?;
-        let old = self.model.sessions.iter_mut().find(|s| s.session_id == sid);
-        let mut previous: HashMap<_, _> = old
-            .as_deref()
-            .into_iter()
-            .flat_map(Session::blocks)
-            .map(|b| (&b.block_id, b))
-            .collect();
-        for b in session.blocks_mut() {
-            if let Some(prev) = previous.remove(&b.block_id) {
-                b.title.clone_from(&prev.title);
-                b.programs.clone_from(&prev.programs);
-            } else if b.creator_name == "com.superlogical.terminal" {
-                let seq = self.metadata.entry(b.block_id.clone()).or_default();
-                for (i, watermark) in seq.iter_mut().enumerate() {
-                    *watermark = refresh(rpc, sid, b, i).await?;
+        Ok(Some(serde_json::from_value(result.payload)?))
+    }
+    async fn install(&mut self, rpc: &Rpc, mut views: Vec<Session>) -> Result<()> {
+        let mut reads = Vec::new();
+        for session in &mut views {
+            let sid = session.session_id.clone();
+            let old = self.model.sessions.iter().find(|s| s.session_id == sid);
+            let mut previous: HashMap<_, _> = old
+                .into_iter()
+                .flat_map(Session::blocks)
+                .map(|b| (&b.block_id, b))
+                .collect();
+            for b in session.blocks_mut() {
+                if let Some(prev) = previous.remove(&b.block_id) {
+                    b.title.clone_from(&prev.title);
+                    b.programs.clone_from(&prev.programs);
+                } else if b.creator_name == "com.superlogical.terminal" {
+                    reads.push((sid.clone(), b));
                 }
             }
+            for key in previous.keys() {
+                self.metadata.remove(*key);
+            }
         }
-        for key in previous.keys() {
-            self.metadata.remove(*key);
+        // Batch across sessions too. Keep separate read watermarks so a
+        // late title reply cannot suppress a newer program status or vice versa.
+        for chunk in reads.chunks_mut(8) {
+            let replies = try_join_all(chunk.iter().flat_map(|(sid, b)| {
+                [
+                    metadata(rpc, sid, &b.block_id, 0),
+                    metadata(rpc, sid, &b.block_id, 1),
+                ]
+            }))
+            .await?;
+            let mut replies = replies.into_iter();
+            for (_, b) in chunk {
+                let seq = [
+                    store(b, 0, replies.next().unwrap())?,
+                    store(b, 1, replies.next().unwrap())?,
+                ];
+                self.metadata.insert(b.block_id.clone(), seq);
+            }
         }
-        match old {
-            Some(s) => *s = session,
-            None => self.model.sessions.push(session),
+        for session in views {
+            match self
+                .model
+                .sessions
+                .iter_mut()
+                .find(|s| s.session_id == session.session_id)
+            {
+                Some(s) => *s = session,
+                None => self.model.sessions.push(session),
+            }
         }
         Ok(())
     }
@@ -210,7 +242,9 @@ impl Follower {
                 {
                     return Ok(false);
                 }
-                self.reload(rpc, sid).await?
+                if let Some(session) = Self::view(rpc, sid).await? {
+                    self.install(rpc, vec![session]).await?;
+                }
             }
             "block_event" => {
                 let i = match event.payload["name"].as_str() {
@@ -237,7 +271,8 @@ impl Follower {
                     return Ok(false);
                 };
                 // Re-read all records to cover removals and inherited app changes.
-                seq[i] = refresh(rpc, sid, b, i).await?;
+                let response = metadata(rpc, sid, &b.block_id, i).await?;
+                seq[i] = store(b, i, response)?;
             }
             _ => return Ok(false),
         }
@@ -265,21 +300,29 @@ impl Follower {
     }
 }
 
-async fn refresh(rpc: &Rpc, sid: &str, b: &mut Block, index: usize) -> Result<u64> {
+async fn metadata(
+    rpc: &Rpc,
+    sid: &str,
+    bid: &str,
+    index: usize,
+) -> Result<Option<crate::Response>> {
     let method = if index == 0 {
         "com.superlogical.terminal.title"
     } else {
         "com.superlogical.terminal.program_status"
     };
     let response = match rpc
-        .call(
-            method,
-            json!({"session_id":sid,"block_id":b.block_id,"args":{}}),
-        )
+        .call(method, json!({"session_id":sid,"block_id":bid,"args":{}}))
         .await
     {
-        Err(Error::Server { .. }) => return Ok(0), // deleted block or older creator
+        Err(Error::Server { .. }) => return Ok(None), // deleted block or older creator
         other => other?,
+    };
+    Ok(Some(response))
+}
+fn store(b: &mut Block, index: usize, response: Option<crate::Response>) -> Result<u64> {
+    let Some(response) = response else {
+        return Ok(0);
     };
     if index == 0 {
         b.title = response.payload["title"]

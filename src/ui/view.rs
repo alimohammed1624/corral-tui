@@ -124,6 +124,12 @@ impl App {
             let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) else {
                 continue;
             };
+            if !self.servers[i].loaded
+                || !self.servers[i].allows(id, Cap::INPUT)
+                || self.route.stale.contains_key(id)
+            {
+                continue;
+            }
             if self.hidden.contains(id) {
                 self.hidden.retain(|other| other != id);
                 self.outbox
@@ -228,6 +234,13 @@ impl App {
         self.tree_area = Rect::default();
         self.cursor = None;
         self.dirty = false;
+        if self.foreground
+            && matches!(self.overlay, Overlay::None)
+            && let Some(s) = self.focused_mut()
+            && s.offset() == 0
+        {
+            s.bell = false;
+        }
         let area = f.area();
         self.tiles = Tiles::default();
         if area.width < 12 || area.height < 5 {
@@ -390,6 +403,7 @@ impl App {
                     };
                     let alert = |p: &Pane| {
                         self.route.stale.contains_key(&p.id)
+                            || self.route.blocked.contains(&p.id)
                             || p.attention
                             || self.screens.get(&p.id).is_some_and(|s| s.bell)
                     };
@@ -425,6 +439,8 @@ impl App {
                         }
                         let (state, color) = if self.route.stale.contains_key(&p.id) {
                             ("stale", Color::Yellow)
+                        } else if self.route.blocked.contains(&p.id) {
+                            ("paused", Color::Yellow)
                         } else if plain(p) {
                             ("", Color::Reset)
                         } else {
@@ -555,6 +571,12 @@ impl App {
             }
             if s.offset() != 0 {
                 name = format!("↑{} {name}", s.offset())
+            }
+            if self.route.blocked.contains(id) {
+                name = format!("! INPUT PAUSED · {name}");
+            }
+            if self.closing.contains(id) {
+                name = format!("Closing… · {name}");
             }
             if self.route.stale.contains_key(id) {
                 name = format!("! STALE · {name}");
@@ -745,8 +767,20 @@ impl App {
                 " COPY ↑{}  ↑↓ move  PgUp/PgDn scroll  Space mark  y copy  q exit",
                 self.screen().map_or(0, Screen::offset)
             )
+        } else if self
+            .focus
+            .as_ref()
+            .is_some_and(|id| self.closing.contains(id))
+        {
+            " Closing… · waiting for backend".to_owned()
         } else if let Some((msg, _)) = &self.message {
             format!(" {msg}")
+        } else if self
+            .focus
+            .as_ref()
+            .is_some_and(|id| self.route.blocked.contains(id))
+        {
+            " Input paused · waiting for backend".to_owned()
         } else if self.route.follow.is_some() {
             " Creating pane · input queued".to_owned()
         } else if let Some(reason) = self.focus.as_ref().and_then(|id| self.route.stale.get(id)) {
@@ -840,13 +874,18 @@ impl App {
                 }
                 ("Switch · Enter to focus".into(), lines, index + 1)
             }
-            Overlay::Rename(_, name) => (
+            Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name) => (
                 if name.chars().count() >= EDIT_LIMIT {
                     format!("Rename · {EDIT_LIMIT} character limit")
                 } else {
                     "Rename · Enter to save".into()
                 },
                 vec![(format!("› {}▏", tail(name, available - 3)), accent())],
+                0,
+            ),
+            Overlay::Waiting(..) => (
+                "Creating pane".into(),
+                vec![("Waiting for destination · Esc to cancel".into(), accent())],
                 0,
             ),
             Overlay::Cancelled(reason) => (
@@ -932,7 +971,9 @@ impl App {
                     title = "Switch ↵".into();
                 }
             }
-            Overlay::Rename(_, name) if title.width() > available => {
+            Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name)
+                if title.width() > available =>
+            {
                 title = if name.chars().count() >= EDIT_LIMIT {
                     "Limit".into()
                 } else {

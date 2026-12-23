@@ -725,9 +725,12 @@ fn alternate_scroll_and_pointer_capture() {
     );
     prefix(&mut app);
     key(&mut app, '?');
+    // The overlay releases the drag at its last known coordinates.
+    let count = app.outbox.len();
     mouse(&mut app, 1, 19, Up(Left));
+    assert_eq!(app.outbox.len(), count);
     assert!(
-        matches!(app.outbox.last(),Some((0,Request::Pointer(id,data))) if id.local=="1" && data==b"\x1b[<0;1;16m")
+        matches!(app.outbox.last(),Some((0,Request::Pointer(id,data))) if id.local=="1" && data==b"\x1b[<0;1;1m")
     );
     key(&mut app, 'q');
     mouse(&mut app, 30, 5, Down(Left));
@@ -2117,4 +2120,201 @@ fn renderer_identity_is_separate_from_graphics_and_limited_to_the_probe() {
         assert!(app.kitty);
         assert_eq!(input_bytes(&app, 1), b"\x1bP");
     }
+}
+
+#[test]
+fn narrow_projects_all_cursor_positions_before_scrolling_the_used_page() {
+    // Every fill height and every cell of a small page, including the
+    // first column after the new margin and text below the cursor.
+    for used in 0..=6 {
+        for y in 0..6 {
+            for x in 0..10 {
+                let mut s = Screen::new(Size::new(10, 6));
+                let rows = (0..used)
+                    .map(|i| char::from(b'A' + i as u8).to_string().repeat(8))
+                    .collect::<Vec<_>>();
+                live(
+                    &mut s,
+                    &format!("{}\x1b[{};{}H", rows.join("\r\n"), y + 1, x + 1),
+                );
+                s.resize(Size::new(5, 6));
+                let projected = y + y.min(used) + x / 5;
+                let height = (used * 2).max(projected + 1);
+                let shift = (height - 6i32).max(0);
+                let (col, row) = if projected < shift {
+                    (0, 0)
+                } else {
+                    (x % 5, projected - shift)
+                };
+                let c = s.cursor().unwrap();
+                assert_eq!(
+                    (i32::from(c.x), i32::from(c.y)),
+                    (col, row),
+                    "{used} {x} {y}"
+                );
+                assert_eq!(
+                    live(&mut s, "\x1b[6n"),
+                    format!("\x1b[{};{}R", row + 1, col + 1).as_bytes()
+                );
+                let lines = rows
+                    .iter()
+                    .flat_map(|r| [&r[..5], &r[5..]])
+                    .skip(shift as usize);
+                for (r, line) in lines.enumerate() {
+                    assert_eq!(s.line(r as u16), line);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_utf8_maximal_subparts_survive_every_pty_cut() {
+    let mut bytes = vec![];
+    for b in 0x80..=0xff {
+        bytes.extend([b, b'|']);
+    }
+    bytes.extend_from_slice(b"\xed\xa0\x80|\xe0\x80\x80|\xf4\x90\x80\x80|\xf0\x9f|X\xe2\x82\xac");
+    let expected = String::from_utf8_lossy(&bytes);
+    for cut in 0..=bytes.len() {
+        let mut screen = Screen::new(Size::new(360, 2));
+        screen.apply(Output::Live(bytes[..cut].to_vec()));
+        screen.apply(Output::Live(bytes[cut..].to_vec()));
+        assert_eq!(screen.line(0), expected, "cut {cut}");
+    }
+}
+
+#[test]
+fn dependent_creation_waits_for_prior_input_and_fails_as_a_chain() {
+    for success in [false, true] {
+        let mut app = tree_app(1);
+        app.outbox.clear();
+        tty_bytes(&mut app, b"\x02c\x02,build\rA\x02%B");
+        assert!(matches!(
+            &app.outbox[..],
+            [(0, Request::Create(1, Creation::Tab(_)))]
+        ));
+        if !success {
+            app.event(0, Event::Created(1, Err("denied".into())));
+            assert!(render(&mut app).contains("input not sent"));
+            assert!(!app.waiting_for_input());
+            assert_eq!(app.outbox.len(), 1);
+            continue;
+        }
+        app.event(0, Event::Tree(sessions(2)));
+        app.event(0, Event::Created(1, Ok(Id::new("demo", 2))));
+        render(&mut app);
+        assert!(
+            matches!(&app.outbox[..],[..,(_,Request::Rename(Target::Tab(tab),name)),(_,Request::Input(dst,bytes)),(_,Request::Create(2,Creation::Split(parent,Axis::Columns)))] if tab.local=="tab2" && name=="build" && dst==parent && dst.local=="2" && bytes==b"A")
+        );
+        app.event(0, Event::Tree(sessions(3)));
+        app.event(0, Event::Created(2, Ok(Id::new("demo", 3))));
+        render(&mut app);
+        assert_eq!(input_bytes(&app, 3), b"B");
+    }
+}
+
+#[test]
+fn pressure_is_per_pane_and_a_stale_queued_tail_is_never_replayed() {
+    let mut app = tree_app(2);
+    let first = Id::new("demo", 1);
+    app.outbox.clear();
+    app.event(0, Event::InputBlocked(first.clone(), true));
+    tty_bytes(&mut app, b"delayed");
+    assert!(render(&mut app).contains("INPUT PAUSED"));
+    tty_bytes(&mut app, b"\x02nnow");
+    render(&mut app);
+    assert_eq!(input_bytes(&app, 2), b"now");
+    assert!(input_bytes(&app, 1).is_empty());
+    app.event(0, Event::InputBlocked(first.clone(), false));
+    assert_eq!(input_bytes(&app, 1), b"delayed");
+    tty_bytes(&mut app, b"\x02p");
+    app.event(0, Event::InputBlocked(first.clone(), true));
+    tty_bytes(&mut app, b"discard");
+    app.event(0, Event::Stale(first.clone(), Some("lost".into())));
+    app.event(0, Event::Stale(first, None));
+    assert_eq!(input_bytes(&app, 1), b"delayed");
+}
+
+#[test]
+fn held_keys_release_once_and_only_on_the_original_program() {
+    for action in *b"n?IDR" {
+        let mut app = tree_app(2);
+        app.enhanced_keyboard = true;
+        app.event(0, Event::Tree(incarnation(false, 1)));
+        tty_bytes(&mut app, b"\x02n");
+        render(&mut app);
+        let id = app.focused_id().unwrap().clone();
+        app.event(
+            0,
+            Event::Terminal(id.clone(), Output::Live(b"\x1b[=31u".to_vec())),
+        );
+        app.outbox.clear();
+        tty_bytes(&mut app, b"\x1b[97;;97u");
+        match action {
+            b'D' | b'R' => {
+                app.event(0, Event::Connection(Connection::Reconnecting));
+                app.event(0, Event::Connection(Connection::Connected));
+                app.event(
+                    0,
+                    Event::Tree(incarnation(false, if action == b'R' { 2 } else { 1 })),
+                );
+                render(&mut app);
+            }
+            b'I' => app.input(Input::FocusLost),
+            c => tty_bytes(&mut app, &[2, c]),
+        }
+        tty_bytes(&mut app, b"\x1b[97;1:3u");
+        let bytes = app
+            .outbox
+            .iter()
+            .filter_map(|(_, r)| {
+                if let Request::Input(dst, data) = r {
+                    assert_eq!(dst, &id);
+                    Some(data.as_slice())
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bytes,
+            if action == b'R' {
+                b"\x1b[97;;97u".as_slice()
+            } else {
+                b"\x1b[97;;97u\x1b[97;1:3u"
+            },
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn closing_the_rightmost_nested_leaf_selects_its_neighbour() {
+    let mut app = tree_app(1);
+    let mut next = sessions(1);
+    let mut root = split();
+    let Layout::Split { second, .. } = &mut root else {
+        unreachable!()
+    };
+    **second = Layout::Split {
+        id: Id::new("demo", 5),
+        axis: Axis::Rows,
+        ratio: 500,
+        first: Box::new(pane(2)),
+        second: Box::new(pane(4)),
+    };
+    next[0].tabs[0].root = root;
+    app.event(0, Event::Tree(next.clone()));
+    render(&mut app);
+    tty_bytes(&mut app, b"\x02o\x02o\x02x");
+    render(&mut app);
+    key(&mut app, 'y');
+    assert!(render(&mut app).contains("Closing"));
+    next[0].tabs[0].root = split();
+    app.event(0, Event::Tree(next));
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+    assert!(!render(&mut app).contains("Closing"));
 }

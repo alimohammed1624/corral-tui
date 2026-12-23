@@ -1,6 +1,10 @@
 use super::*;
 use anyhow::Result;
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::time::{sleep, timeout};
 
 #[derive(Clone, Debug, Default)]
@@ -14,6 +18,77 @@ pub enum Address {
     },
 }
 
+/// The UI echoes a token for a painted frame. Keep server-specific clocks
+/// (core turn and Rex updated_at) separate from that token, including when
+/// a named agent completes on the same core turn as an earlier completion.
+#[derive(Default)]
+pub(super) struct Completions {
+    serial: u64,
+    panes: HashMap<String, Completion>,
+}
+struct Completion {
+    incarnation: Option<corral_herdr::Incarnation>,
+    shared: Option<u64>,
+    done: HashMap<String, Option<String>>,
+    unread: HashSet<String>,
+    token: u64,
+}
+impl Completions {
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.panes.retain(|key, _| keep(key));
+    }
+
+    pub fn observe(
+        &mut self,
+        key: &str,
+        incarnation: Option<corral_herdr::Incarnation>,
+        shared: Option<u64>,
+        done: HashMap<String, Option<String>>,
+    ) {
+        if done.is_empty() && shared.is_none() {
+            self.panes.remove(key);
+            return;
+        }
+        let old = self.panes.get(key).filter(|c| c.incarnation == incarnation);
+        if old.is_some_and(|c| c.shared == shared && c.done == done) {
+            return;
+        }
+        let unread = done
+            .iter()
+            .filter(|(id, stamp)| {
+                old.is_none_or(|c| c.done.get(*id) != Some(*stamp) || c.unread.contains(*id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.serial += 1;
+        self.panes.insert(
+            key.into(),
+            Completion {
+                incarnation,
+                shared,
+                done,
+                unread,
+                token: self.serial,
+            },
+        );
+    }
+
+    pub fn unread(&self, key: &str) -> bool {
+        self.panes.get(key).is_some_and(|c| !c.unread.is_empty())
+    }
+
+    pub fn token(&self, key: &str) -> Option<u64> {
+        self.panes.get(key).map(|c| c.token)
+    }
+
+    pub fn seen(&mut self, key: &str, token: u64) -> Option<(bool, Option<u64>)> {
+        let c = self.panes.get_mut(key).filter(|c| c.token == token)?;
+        let changed = !c.unread.is_empty();
+        c.unread.clear();
+        Some((changed, c.shared))
+    }
+}
+
 #[async_trait]
 pub(super) trait Driver: Backend + Sync {
     async fn connect(&self, colors: Colors) -> Result<Box<dyn Live>>;
@@ -25,7 +100,7 @@ pub(super) trait Live: Send {
     /// entire generation, including stream handles and any pending input.
     async fn serve(
         self: Box<Self>,
-        rx: &mut Receiver<Request>,
+        rx: &inbox::Inbox,
         tx: &Sender<Event>,
         requests: &mut Requests,
     ) -> Result<()>;
@@ -75,7 +150,30 @@ pub(super) async fn run(
                 offline = false;
                 delay = 1;
                 tx.send(Event::Connection(Connection::Connected)).await?;
-                let result = live.serve(&mut rx, &tx, &mut requests).await;
+                let queue = inbox::Inbox::default();
+                let result = {
+                    let worker = live.serve(&queue, &tx, &mut requests);
+                    tokio::pin!(worker);
+                    loop {
+                        tokio::select! {
+                            result=&mut worker => break result,
+                            req=rx.recv()=>match req {
+                                Some(req)=>match queue.push(req) {
+                                    Ok(Some(event))=> tx.send(event).await?,
+                                    Ok(None)=>{},
+                                    Err(req)=>{
+                                        refuse(*req,&tx,"Control queue full").await?;
+                                    }
+                                },
+                                None=>{queue.close(); break worker.await;}
+                            },
+                        }
+                    }
+                };
+                queue.discard(&tx, |_| false).await?;
+                for req in queue.controls() {
+                    reject(req, &tx).await?;
+                }
                 uncertain = requests.interrupted(&tx).await?;
                 if rx.is_closed() {
                     while let Some(req) = rx.recv().await {
@@ -156,27 +254,33 @@ fn attachment(req: &Request) -> Option<Id> {
 }
 
 async fn reject(req: Request, tx: &Sender<Event>) -> Result<()> {
-    if let Some(id) = attachment(&req) {
-        tx.send(Event::Attached(id, Err("Connection interrupted".into())))
-            .await?;
-    } else if let Request::Create(token, _) = req {
-        tx.send(Event::Created(token, Err("Connection interrupted".into())))
-            .await?;
-    } else if !matches!(
+    if matches!(
         req,
         Request::List
             | Request::Subscribe
             | Request::Reconnect
             | Request::Visibility(_, None)
             | Request::Detach(_)
-            | Request::FocusReport(..)
             | Request::Seen(..)
-            | Request::AutomaticInput(..)
     ) {
-        tx.send(Event::Error(
-            "Connection interrupted, request not sent".into(),
+        return Ok(());
+    }
+    refuse(req, tx, "Connection interrupted").await
+}
+async fn refuse(req: Request, tx: &Sender<Event>, reason: &str) -> Result<()> {
+    if let Some((id, _)) = inbox::input(&req) {
+        tx.send(Event::InputRejected(
+            id.clone(),
+            "Input unavailable, request not sent".into(),
         ))
         .await?;
+    } else if let Some(id) = attachment(&req) {
+        tx.send(Event::Attached(id, Err(reason.into()))).await?;
+    } else if let Request::Create(token, _) = req {
+        tx.send(Event::Created(token, Err(reason.into()))).await?;
+    } else {
+        tx.send(Event::Error(format!("{reason}, request not sent")))
+            .await?;
     }
     Ok(())
 }
@@ -236,8 +340,12 @@ pub(super) fn title(names: &[&str]) -> String {
 }
 
 /// A narrow preview must not leave a shared PTY unusable for other clients.
-pub(super) fn usable(size: Size) -> bool {
-    size.cols >= 12 && size.rows >= 3
+pub(super) fn grid(size: Size) -> Size {
+    Size {
+        cols: size.cols.max(12),
+        rows: size.rows.max(3),
+        ..size
+    }
 }
 
 struct Marker {
@@ -250,6 +358,7 @@ struct Marker {
 /// connection failure must not lose a token, attachment or confirmed write.
 #[derive(Default)]
 pub(super) struct Requests {
+    input: Option<Id>,
     attaching: Option<Id>,
     replay: bool,
     attached: HashSet<Id>,
@@ -261,6 +370,7 @@ pub(super) struct Requests {
 }
 impl Requests {
     pub fn start(&mut self, req: &Request) {
+        self.input = inbox::input(req).map(|(id, _)| id.clone());
         self.attaching = attachment(req);
         self.replay = matches!(req, Request::Attach(..));
         match req {
@@ -350,7 +460,12 @@ impl Requests {
                 .await?;
             self.attaching = None;
         } else if let Err(e) = result {
-            tx.send(Event::Error(e.to_string())).await?;
+            let notice = if let Some(id) = self.input.take() {
+                Event::InputRejected(id, e.to_string())
+            } else {
+                Event::Error(e.to_string())
+            };
+            tx.send(notice).await?;
         }
         Ok(())
     }
@@ -387,9 +502,13 @@ impl Requests {
     }
 
     /// Debounce drags without losing a pending edit to incoming PTY output.
-    pub async fn recv(&mut self, rx: &mut Receiver<Request>) -> Option<Request> {
+    pub async fn recv(&mut self, rx: &inbox::Inbox) -> Option<Request> {
         loop {
             let request = if let Some(req) = self.deferred.take() {
+                // A stale pane's in-flight charge was discarded with its lane.
+                if inbox::input(&req).is_some() && !rx.writing() {
+                    continue;
+                }
                 Some(req)
             } else if let Some((_, deadline)) = &self.pending {
                 match tokio::time::timeout_at(*deadline, rx.recv()).await {
@@ -418,6 +537,34 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn minimum_grid_clamps_only_the_short_dimension() {
+        assert_eq!(grid(Size::new(11, 20)), Size::new(12, 20));
+        assert_eq!(grid(Size::new(83, 1)), Size::new(83, 3));
+        assert_eq!(grid(Size::new(13, 4)), Size::new(13, 4));
+    }
+
+    #[test]
+    fn stale_frames_cannot_clear_new_completions() {
+        let mut c = Completions::default();
+        let done = |v: &str| HashMap::from([("agent".into(), Some(v.to_owned()))]);
+        c.observe("a", None, None, done("1"));
+        let first = c.token("a").unwrap();
+        c.observe("a", None, None, done("2"));
+        assert_eq!(c.seen("a", first), None);
+        assert!(c.unread("a"));
+        assert_eq!(c.seen("a", c.token("a").unwrap()), Some((true, None)));
+        c.observe("a", None, None, done("2"));
+        assert!(!c.unread("a"));
+        c.observe("a", Some((1, Some(5))), Some(0), done("2"));
+        assert!(c.unread("a"));
+        let second = c.token("a").unwrap();
+        c.observe("a", Some((1, Some(5))), Some(0), HashMap::new());
+        c.observe("a", Some((1, Some(5))), Some(0), done("2"));
+        assert_eq!(c.seen("a", second), None);
+        assert!(c.unread("a"));
+    }
+
     #[tokio::test]
     async fn palette_includes_late_replies_on_the_next_connection() {
         let (tx, rx) = tokio::sync::watch::channel(Palette::default());
@@ -458,7 +605,10 @@ mod tests {
             assert!(matches!(events.recv().await,Some(Event::Attached(i,Err(_))) if i==id));
         }
         assert!(matches!(events.recv().await, Some(Event::Stale(i, Some(_))) if i==id));
-        assert!(matches!(events.recv().await, Some(Event::Error(_))));
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::InputRejected(..))
+        ));
         assert!(events.try_recv().is_err());
     }
 
@@ -556,14 +706,14 @@ mod tests {
 
     #[tokio::test]
     async fn drag_flushes_latest_on_idle_before_action_and_on_shutdown() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let rx = inbox::Inbox::default();
         let mut requests = Requests::default();
         let drag = |n| Request::Divider(Id::new("test", "d"), n);
         for n in 1..50 {
-            tx.send(drag(n)).await.unwrap();
+            rx.push(drag(n)).unwrap();
         }
         assert!(matches!(
-            requests.recv(&mut rx).await,
+            requests.recv(&rx).await,
             Some(Request::Divider(_, 49))
         ));
         for req in [
@@ -572,21 +722,21 @@ mod tests {
             Request::Create(1, Creation::Session),
             drag(70),
         ] {
-            tx.send(req).await.unwrap();
+            rx.push(req).unwrap();
         }
-        drop(tx);
+        rx.close();
         assert!(matches!(
-            requests.recv(&mut rx).await,
+            requests.recv(&rx).await,
             Some(Request::Divider(_, 60))
         ));
         assert!(matches!(
-            requests.recv(&mut rx).await,
+            requests.recv(&rx).await,
             Some(Request::Create(1, Creation::Session))
         ));
         assert!(matches!(
-            requests.recv(&mut rx).await,
+            requests.recv(&rx).await,
             Some(Request::Divider(_, 70))
         ));
-        assert!(requests.recv(&mut rx).await.is_none());
+        assert!(requests.recv(&rx).await.is_none());
     }
 }

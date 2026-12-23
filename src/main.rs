@@ -451,6 +451,114 @@ impl Write for TtyOutput {
         }
     }
 }
+// A short queue per adapter bridges a full shared channel. Never gate
+// reading the tty on one writer, including during reconnect or shutdown.
+#[derive(Default)]
+struct Backlog {
+    requests: std::collections::VecDeque<Request>,
+    usage: std::collections::HashMap<Id, (usize, usize)>,
+    controls: usize,
+}
+impl Backlog {
+    fn input(req: &Request) -> Option<(&Id, usize)> {
+        match req {
+            Request::Input(id, b) | Request::Pointer(id, b) | Request::AutomaticInput(id, b) => {
+                Some((id, b.len()))
+            }
+            Request::FocusReport(id, _) => Some((id, 3)),
+            _ => None,
+        }
+    }
+    fn push(&mut self, req: Request) -> Result<(), Box<Request>> {
+        if let Some((id, size)) = Self::input(&req) {
+            let (count, bytes) = self.usage.entry(id.clone()).or_default();
+            if req.is_motion()
+                && let Some(last) = self.requests.back()
+                && last.is_motion()
+                && let Some((owner, n)) = Self::input(last)
+                && owner == id
+            {
+                self.requests.pop_back();
+                *bytes -= n;
+                *count -= 1;
+            }
+            if *count >= INPUT_REQUESTS || size > INPUT_BYTES - *bytes {
+                return Err(Box::new(req));
+            }
+            *count += 1;
+            *bytes += size;
+        } else if self.controls >= INPUT_REQUESTS {
+            return Err(Box::new(req));
+        } else {
+            self.controls += 1;
+        }
+        self.requests.push_back(req);
+        Ok(())
+    }
+    fn pop(&mut self) -> Request {
+        let req = self.requests.pop_front().unwrap();
+        if let Some((id, n)) = Self::input(&req) {
+            let (count, bytes) = self.usage.get_mut(id).unwrap();
+            *count -= 1;
+            *bytes -= n;
+            if *count == 0 {
+                self.usage.remove(id);
+            }
+        } else {
+            self.controls -= 1;
+        }
+        req
+    }
+    fn invalidate(&mut self, event: &Event) -> bool {
+        if self.requests.is_empty() {
+            return false;
+        }
+        let len = self.requests.len();
+        match event {
+            Event::Connection(
+                Connection::Disconnected(_) | Connection::Reconnecting | Connection::Connecting,
+            ) => {
+                self.usage.clear();
+                self.requests.retain(|r| Self::input(r).is_none())
+            }
+            Event::Stale(id, Some(_)) => {
+                self.usage.remove(id);
+                self.requests
+                    .retain(|r| Self::input(r).is_none_or(|(owner, _)| owner != id))
+            }
+            Event::Tree(sessions) => {
+                let live: std::collections::HashSet<_> = sessions
+                    .iter()
+                    .flat_map(|s| &s.tabs)
+                    .flat_map(|t| t.root.panes())
+                    .map(|p| &p.id)
+                    .collect();
+                self.usage.retain(|owner, _| live.contains(owner));
+                self.requests
+                    .retain(|r| Self::input(r).is_none_or(|(owner, _)| live.contains(owner)));
+            }
+            _ => (),
+        }
+        self.requests.len() != len
+    }
+}
+
+fn enable_input(keyboard: bool) -> Result<()> {
+    if keyboard {
+        // Crossterm's bitflags omit REPORT_ASSOCIATED_TEXT (16).
+        io::stdout().write_all(b"\x1b[>31u")?;
+        io::stdout().flush()?;
+        KEYBOARD.store(true, Ordering::SeqCst);
+    }
+    execute!(
+        io::stdout(),
+        EnableMouseCapture,
+        EnableFocusChange,
+        EnableBracketedPaste
+    )?;
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::read()?;
@@ -460,6 +568,23 @@ async fn run() -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("corral requires an interactive terminal")
     }
+    use nix::libc;
+    let mut stop = signal(SignalKind::from_raw(libc::SIGTSTP))?;
+    // Register before changing tty flags. Synchronous faults cannot safely
+    // run terminal I/O. Handle asynchronously delivered termination signals.
+    let mut terminating = [
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGALRM,
+        libc::SIGXCPU,
+        libc::SIGXFSZ,
+        libc::SIGVTALRM,
+        libc::SIGPROF,
+        libc::SIGABRT,
+    ]
+    .into_iter()
+    .map(|n| signal(SignalKind::from_raw(n)))
+    .collect::<io::Result<Vec<_>>>()?;
     let mut sigquit = signal(SignalKind::quit())?;
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sighup = signal(SignalKind::hangup())?;
@@ -475,18 +600,7 @@ async fn run() -> Result<()> {
         widths,
         mut early,
     } = probe(&mut palette)?;
-    if keyboard {
-        // Crossterm's bitflags omit REPORT_ASSOCIATED_TEXT (16).
-        io::stdout().write_all(b"\x1b[>31u")?;
-        io::stdout().flush()?;
-        KEYBOARD.store(true, Ordering::SeqCst);
-    }
-    execute!(
-        io::stdout(),
-        EnableMouseCapture,
-        EnableFocusChange,
-        EnableBracketedPaste
-    )?;
+    enable_input(keyboard)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(TtyOutput))?;
     // Terminal::clear queries the cursor through a second input reader.
     // Do not let it consume early keystrokes or parts of late OSC replies.
@@ -500,11 +614,7 @@ async fn run() -> Result<()> {
     }
     let mut painter = Painter::default();
 
-    let mut app = App::new(
-        adapters.iter().map(|b| b.host()).collect(),
-        prefix,
-        config.sidebar_width,
-    );
+    let mut app = App::for_backends(&adapters, prefix, config.sidebar_width);
     let (palette_tx, palette_rx) = tokio::sync::watch::channel(palette.clone());
     app.palette = palette;
     app.palette_tx = Some(palette_tx);
@@ -576,7 +686,7 @@ async fn run() -> Result<()> {
     if awaiting_version {
         parser.expect_version();
     }
-    let mut backlog = std::collections::VecDeque::<(usize, Request)>::new();
+    let mut backlog: Vec<_> = senders.iter().map(|_| Backlog::default()).collect();
     let mut batch = Vec::with_capacity(4);
     let mut last_frame = terminal::size()?;
     let mut buf = [0; 16384];
@@ -584,21 +694,29 @@ async fn run() -> Result<()> {
     let mut interval = time::interval(Duration::from_millis(16));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
-        // Let the tty apply backpressure during long pastes while continuing
-        // to service backend output, resize, redraw and shutdown.
-        let can_read = backlog.is_empty();
-        let blocked = backlog.front().map(|(i, _)| *i);
         tokio::select! {
-            biased;
+            _=futures_util::future::select_all(terminating.iter_mut().map(|sig| Box::pin(sig.recv())))=>break,
+            _=stop.recv()=>{
+                app.input(Input::FocusLost);
+                painter.update(&mut io::stdout(), vec![])?;
+                Guard::restore();
+                // SAFETY: SIGSTOP has no signal handler. Execution resumes
+                // immediately after raise only once the job receives SIGCONT.
+                if unsafe {libc::raise(libc::SIGSTOP)} != 0 {return Err(io::Error::last_os_error().into())}
+                terminal::enable_raw_mode()?;
+                ACTIVE.store(true,Ordering::SeqCst);
+                execute!(io::stdout(),EnterAlternateScreen)?;
+                enable_input(keyboard)?;
+                terminal=Terminal::new(CrosstermBackend::new(TtyOutput))?;
+                execute!(io::stdout(),terminal::Clear(terminal::ClearType::All),crossterm::cursor::MoveTo(0,0))?;
+                app.cell=pixel_size();
+                app.input(Input::FocusGained);
+            }
             _=sigquit.recv()=>break,
             _=sigterm.recv()=>break,
             _=sighup.recv()=>break,
             _=sigint.recv()=>break,
-            permit=async{senders[blocked.unwrap()].reserve().await}, if blocked.is_some()=>{
-                let (_,req)=backlog.pop_front().unwrap();
-                match permit {Ok(slot)=>{slot.send(req);},Err(_)=>app.notice("Backend disconnected · request not sent")}
-            }
-            n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf)), if can_read=>{
+            n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf))=>{
                 let n=n?;
                 if n==0 {break}
                 // SIGWINCH and an answer can arrive in the same poll cycle.
@@ -648,6 +766,7 @@ async fn run() -> Result<()> {
                         _=>{}
                     }
                 }
+                if backlog[i].invalidate(&event) {app.notice("Pane unavailable · queued input not sent");}
                 app.event(i,event)
             }
         }
@@ -666,18 +785,24 @@ async fn run() -> Result<()> {
         {
             parser.push(&std::mem::take(&mut early), |event| app.outer(event));
         }
-        backlog.extend(std::mem::take(&mut app.outbox));
-        // Waiting on send() inline would deadlock an actor blocked on its
-        // output channel. Retain the unsent head and select on both sides.
-        while let Some((i, req)) = backlog.pop_front() {
-            match senders[i].try_send(req) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    app.notice("Backend disconnected · request not sent")
+        for (i, req) in std::mem::take(&mut app.outbox) {
+            if let Err(req) = backlog[i].push(req) {
+                if let Request::Create(token, _) = *req {
+                    app.event(i, Event::Created(token, Err("Request queue full".into())));
+                } else {
+                    app.notice("Request queue full · request not sent");
                 }
-                Err(mpsc::error::TrySendError::Full(req)) => {
-                    backlog.push_front((i, req));
-                    break;
+            }
+        }
+        for (q, tx) in backlog.iter_mut().zip(&senders) {
+            while !q.requests.is_empty() {
+                match tx.try_reserve() {
+                    Ok(permit) => permit.send(q.pop()),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        *q = Backlog::default();
+                        app.notice("Backend disconnected · request not sent");
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => break,
                 }
             }
         }
@@ -689,7 +814,12 @@ async fn run() -> Result<()> {
     drop(bus);
     // Give adapters a bounded opportunity to unsubscribe before runtime shutdown.
     let _ = time::timeout(Duration::from_millis(500), async {
-        for (i, req) in backlog.into_iter().chain(app.outbox) {
+        for (i, req) in backlog
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, q)| q.requests.into_iter().map(move |r| (i, r)))
+            .chain(app.outbox)
+        {
             let _ = senders[i].send(req).await;
         }
         drop(senders);

@@ -7,7 +7,7 @@ use crate::{
 use alacritty_terminal::{
     Term,
     event::{Event as VtEvent, EventListener, WindowSize},
-    grid::{Dimensions, Scroll},
+    grid::{Dimensions, Grid as VtGrid, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
     term::{
@@ -281,6 +281,7 @@ pub struct Screen {
     snapshot: Option<Snapshot>,
     pub title: String,
     pub bell: bool,
+    pub(crate) pull_history_on_narrow_growth: bool,
     pub size: Size,
 }
 fn bounded(mut s: Size) -> Size {
@@ -321,6 +322,7 @@ impl Screen {
             snapshot: None,
             title: String::new(),
             bell: false,
+            pull_history_on_narrow_growth: false,
             size,
         }
     }
@@ -365,37 +367,10 @@ impl Screen {
             return;
         }
         if self.size.cols != size.cols {
-            self.collapse_cleared_wraps(size.cols);
-            // A continuation under the cursor can rejoin the final
-            // history row. Alacritty clamps cursor motion to the viewport
-            // before merging, leaving an empty first row. Expose the
-            // preceding row for the merge, then remove the spare bottom row.
-            if size.cols > self.size.cols
-                && self.term.history_size() > 0
-                && self.term.grid().cursor.point.line == Line(0)
-                && self.term.grid()[Line(-1)][self.term.last_column()]
-                    .flags
-                    .contains(Flags::WRAPLINE)
-                && self.term.grid()[Line(0)]
-                    .line_length()
-                    .0
-                    .max(self.term.grid().cursor.point.column.0 + 1)
-                    <= usize::from(size.cols - self.size.cols)
-            {
-                let extended = Size {
-                    rows: self.size.rows + 1,
-                    ..self.size
-                };
-                self.term.resize(extended);
-                self.term.resize(Size {
-                    cols: size.cols,
-                    ..extended
-                });
-                self.term.resize(Size {
-                    cols: size.cols,
-                    ..self.size
-                });
-            }
+            self.reflow(size);
+            self.margins = 0..i32::from(size.rows);
+            self.size = size;
+            return;
         }
         // Both servers anchor a growing primary page at the top unless
         // the cursor was on the bottom row. On shrink, discard trailing
@@ -448,44 +423,151 @@ impl Screen {
         self.graphics.scroll(shift, self.modes().alternate);
         self.size = size;
     }
-    // An erased continuation has zero source cells on both servers.
-    // ED 0 and EL 2 can leave the preceding WRAPLINE flag in place.
-    // Alacritty treats the blank row as the end of that logical line and
-    // consequently places all subsequent output one row too low.
-    fn collapse_cleared_wraps(&mut self, cols: u16) {
-        let original = self.size;
-        let mut height = i32::from(original.rows);
-        let last = self.term.last_column();
-        let grid = self.term.grid_mut();
-        for y in (1..height).rev() {
-            if !grid[Line(y - 1)][last].flags.contains(Flags::WRAPLINE)
-                || grid.cursor.point.line == Line(y)
-                || !grid[Line(y)].is_clear()
+    // Rewrap history and the *used* primary page together. Alacritty
+    // anchors the entire grid to its bottom edge, including unused rows.
+    // That scrolls text into history too early when a split narrows a pane.
+    fn reflow(&mut self, size: Size) {
+        let mut source = std::mem::replace(
+            self.term.grid_mut(),
+            VtGrid::new(self.size.screen_lines(), self.size.columns(), 0),
+        );
+        // Maintain the VT's tab stops, margins, damage and inactive page.
+        self.term.resize(size);
+        let height = i32::from(size.rows);
+        let width = size.columns();
+        let mut dest = VtGrid::<alacritty_terminal::term::cell::Cell>::new(
+            size.screen_lines(),
+            width,
+            HISTORY,
+        );
+        let point = source.cursor.point;
+        let last = (point.line.0 + 1..i32::from(self.size.rows))
+            .rev()
+            .find(|&y| source[Line(y)].line_length().0 != 0)
+            .unwrap_or(point.line.0);
+        let mut cursor = Point::default();
+        let mut old_top = 0;
+        let mut viewed = 0;
+        let (mut row, mut col) = (0i32, 0);
+        let mut continuation = false;
+        let advance = |grid: &mut VtGrid<_>, row: &mut i32| {
+            *row += 1;
+            if *row >= height {
+                grid.scroll_up(&(Line(0)..Line(height)), 1);
+            }
+        };
+        let last_col = source.last_column();
+        let view = -(source.display_offset() as i32);
+        // Count continuations in the viewport, including a first row
+        // whose preceding wrap is just inside scrollback.
+        let continuations =
+            |grid: &VtGrid<alacritty_terminal::term::cell::Cell>, start: i32, end: i32| {
+                ((start - 1).max(grid.topmost_line().0)..end)
+                    .filter(|&idx| {
+                        grid[Line(idx)][grid.last_column()]
+                            .flags
+                            .contains(Flags::WRAPLINE)
+                    })
+                    .count() as i32
+            };
+        // Narrowing reflows at the new height. Widening reflows first
+        // at the existing height. Account for the rows pulled into view
+        // by a height increase when the cursor was on the last row.
+        let narrow = width < self.size.columns();
+        let old_height = i32::from(self.size.rows);
+        let bottom_growth = height > old_height && point.line.0 + 1 == old_height;
+        let start = if narrow && bottom_growth {
+            old_height - height
+        } else {
+            0
+        };
+        let before = continuations(&source, start, point.line.0);
+        for y in source.topmost_line().0..=last {
+            let line = &mut source[Line(y)];
+            let wraps = line[last_col].flags.contains(Flags::WRAPLINE);
+            let mut len = line.line_length().0;
+            if len > 0
+                && len <= last_col.0
+                && line[Column(len - 1)].flags.contains(Flags::WIDE_CHAR)
             {
+                len += 1;
+            }
+            if y == point.line.0 {
+                len = len.max(point.column.0 + 1);
+            }
+            if y == 0 {
+                old_top = row + i32::from(col == width);
+            }
+            if y == view {
+                viewed = row + i32::from(col == width);
+            }
+            // Erasing a wrapped continuation leaves the preceding wrap
+            // intact. An empty continuation then contributes zero cells.
+            if continuation && len == 0 {
+                continuation = false;
                 continue;
             }
-            grid.scroll_up(&(Line(y)..Line(height)), 1);
-            for point in [&mut grid.cursor.point, &mut grid.saved_cursor.point] {
-                if point.line.0 > y {
-                    point.line.0 -= 1;
+            for x in 0..len {
+                let mut cell = std::mem::take(&mut line[Column(x)]);
+                if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
                 }
+                if col == width || col == width - 1 && cell.flags.contains(Flags::WIDE_CHAR) {
+                    let end = &mut dest[Line(row.min(height - 1))][Column(width - 1)];
+                    if col < width {
+                        end.flags.insert(Flags::LEADING_WIDE_CHAR_SPACER);
+                    }
+                    end.flags.insert(Flags::WRAPLINE);
+                    advance(&mut dest, &mut row);
+                    col = 0;
+                }
+                if point == Point::new(Line(y), Column(x)) {
+                    cursor = Point::new(Line(row), Column(col));
+                }
+                cell.flags.remove(Flags::WRAPLINE);
+                dest[Line(row.min(height - 1))][Column(col)] = cell;
+                col += 1;
             }
-            self.graphics.scroll_region(y, height, 1, false);
-            height -= 1;
+            continuation = wraps;
+            if !wraps && y != last {
+                advance(&mut dest, &mut row);
+                col = 0;
+            }
         }
-        if height == i32::from(original.rows) {
-            return;
-        }
-        // Leave room for reflow into the vacated rows before growing
-        // the viewport back. Otherwise narrowing could scroll the first
-        // row into history despite available space at the bottom.
-        let compact = Size {
-            rows: height as u16,
-            ..original
+        // Count additional wraps above the cursor, including those
+        // newly brought on screen from reflowed history. The viewport
+        // cannot cut into used rows merely to preserve a cursor offset.
+        let first = (row + 1 - height).max(0);
+        let wrap_start = if narrow {
+            first
+        } else {
+            (row + 1 - old_height).max(0)
         };
-        self.term.resize(compact);
-        self.term.resize(Size { cols, ..compact });
-        self.term.resize(Size { cols, ..original });
+        let after = continuations(&dest, wrap_start - first, cursor.line.0 - first);
+        let anchor = if bottom_growth && (!narrow || self.pull_history_on_narrow_growth) {
+            0
+        } else {
+            cursor.line.0 - point.line.0 - (after - before).max(0)
+        };
+        let top = (row + 1 - height).max(anchor).max(0);
+        while row + 1 < top + height {
+            advance(&mut dest, &mut row);
+        }
+        if source.display_offset() != 0 {
+            dest.scroll_display(Scroll::Delta((top - viewed).max(0)));
+        }
+        dest.cursor = source.cursor;
+        dest.cursor.point = if cursor.line.0 < top {
+            Point::default()
+        } else {
+            Point::new(Line(cursor.line.0 - top), cursor.column)
+        };
+        dest.cursor.input_needs_wrap &= dest.cursor.point.column.0 == width - 1;
+        dest.saved_cursor = source.saved_cursor;
+        dest.saved_cursor.point.column.0 = dest.saved_cursor.point.column.0.min(width - 1);
+        dest.saved_cursor.point.line.0 = dest.saved_cursor.point.line.0.min(height - 1);
+        self.graphics.scroll(top - old_top, false);
+        *self.term.grid_mut() = dest;
     }
     // Alacritty rotates its selection on every scroll (including at the
     // history limit, where neither cursor position nor history length moves).
@@ -598,7 +680,7 @@ impl Screen {
         if anchor.is_some() {
             let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
             from.1 += usize::from(left);
-            to.1 += usize::from(right);
+            to.1 += self.copy_end(cursor.max(mark), right);
         }
         self.resize(size);
         let after = self.reflow_map();
@@ -722,8 +804,8 @@ impl Screen {
                     self.partial.extend_from_slice(slice);
                     break;
                 }
-                self.process(&bytes[..1]);
-                bytes = &bytes[1..];
+                self.process("�".as_bytes());
+                bytes = &bytes[e.error_len().unwrap()..];
                 continue;
             }
             self.process(slice);
@@ -1025,7 +1107,11 @@ impl Screen {
         let live = matches!(output, Output::Live(_));
         let mut reply = vec![];
         match output {
-            Output::Reset(size) => *self = Self::with_palette(size, self.palette.clone()),
+            Output::Reset(size) => {
+                let pull = self.pull_history_on_narrow_growth;
+                *self = Self::with_palette(size, self.palette.clone());
+                self.pull_history_on_narrow_growth = pull;
+            }
             Output::Grid(grid) => self.patch(grid),
             Output::Replay(bytes) | Output::Live(bytes) => {
                 self.snapshot = None;
@@ -1293,6 +1379,15 @@ impl Screen {
     pub fn selection(&self, a: i32, b: i32) -> String {
         self.copy_text(a, b, None)
     }
+    // A padding cell before a wrapped wide character belongs to neither
+    // row. Alacritty’s inclusive selection would append an unrelated glyph.
+    fn copy_end(&self, y: i32, right: u16) -> usize {
+        let last = self.term.last_column();
+        let spacer = self.term.grid()[Line(y)][last]
+            .flags
+            .contains(Flags::LEADING_WIDE_CHAR_SPACER);
+        usize::from(right).min(last.0 - usize::from(spacer))
+    }
     pub(crate) fn copy_text(&self, a: i32, b: i32, columns: Option<(u16, u16)>) -> String {
         let min = -(self.term.history_size() as i32);
         let max = i32::from(self.size.rows - 1);
@@ -1307,7 +1402,7 @@ impl Screen {
         let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
         self.term.bounds_to_string(
             Point::new(Line(start), Column(left.into())),
-            Point::new(Line(end), Column(right.into())),
+            Point::new(Line(end), Column(self.copy_end(end, right))),
         )
     }
     pub fn line(&self, y: u16) -> String {

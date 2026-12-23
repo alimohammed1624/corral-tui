@@ -15,12 +15,16 @@ pub struct Demo {
     shells: HashMap<Id, Shell>,
 }
 
-type WriteJob = (Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
+type Written = (Id, usize, Option<bool>, bool);
+type WriteJob = (Vec<u8>, Sender<Written>);
 
 struct Shell {
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     input: mpsc::Sender<WriteJob>,
+    pending: usize,
+    bytes: usize,
+    blocked: bool,
     replay: Vec<u8>,
     attached: bool,
 }
@@ -66,6 +70,7 @@ impl Shell {
             cmd.env_remove(key);
         }
         let child = pair.slave.spawn_command(cmd)?;
+        let owner = id.clone();
         thread::spawn(move || {
             let mut buf = [0; 16384];
             loop {
@@ -82,14 +87,21 @@ impl Shell {
                 }
             }
         });
-        let (input, mut rx) = mpsc::channel::<WriteJob>(256);
+        let (input, mut rx) = mpsc::channel::<WriteJob>(INPUT_REQUESTS);
         thread::spawn(move || {
-            while let Some((bytes, ack)) = rx.blocking_recv() {
-                if writer.write_all(&bytes).is_err() {
+            while let Some((bytes, tx)) = rx.blocking_recv() {
+                let boundary = match bytes.as_slice() {
+                    b"\x1b[200~" => Some(true),
+                    b"\x1b[201~" => Some(false),
+                    _ => None,
+                };
+                let ok = writer.write_all(&bytes).is_ok();
+                if tx
+                    .blocking_send((owner.clone(), bytes.len(), boundary, ok))
+                    .is_err()
+                    || !ok
+                {
                     break;
-                }
-                if let Some(ack) = ack {
-                    let _ = ack.send(());
                 }
             }
         });
@@ -97,6 +109,9 @@ impl Shell {
             master: pair.master,
             child,
             input,
+            pending: 0,
+            bytes: 0,
+            blocked: false,
             replay: vec![],
             attached: true,
         })
@@ -358,33 +373,24 @@ impl Backend for Demo {
             .send(Event::Connection(Connection::Connected))
             .await?;
         let (tx, mut rx) = mpsc::channel::<PtyOutput>(2);
-        let mut pending = None::<(Sender<WriteJob>, Id, Vec<u8>)>;
-        let mut boundary = None::<(Id, bool, tokio::sync::oneshot::Receiver<()>)>;
+        let (written, mut completed) = mpsc::channel::<Written>(256);
         loop {
             tokio::select! {
-                biased;
-                // Keep draining the PTY while a large paste is backpressured.
-                // The foreground program may need to finish writing first.
-                permit=async {pending.as_ref().unwrap().0.clone().reserve_owned().await},if pending.is_some()=>{
-                    let (_,id,bytes)=pending.take().unwrap();
-                    match permit {
-                        Ok(permit)=>{
-                            let ack = if matches!(bytes.as_slice(), b"\x1b[200~"|b"\x1b[201~") {
-                                let (tx,rx)=tokio::sync::oneshot::channel();
-                                boundary=Some((id,bytes==b"\x1b[200~",rx));
-                                Some(tx)
-                            } else {None};
-                            permit.send((bytes,ack));
-                        },
-                        Err(_)=>events.send(Event::Error("Shell input closed".into())).await?,
+                Some((id,n,boundary,ok))=completed.recv()=>{
+                    let Some(shell)=self.shells.get_mut(&id) else {continue};
+                    shell.pending-=1;
+                    shell.bytes-=n;
+                    if !ok {
+                        events.send(Event::InputRejected(id.clone(),"Shell input closed".into())).await?;
+                    }else if let Some(open)=boundary {
+                        events.send(Event::PasteBoundary(id.clone(),open)).await?;
+                    }
+                    if shell.blocked && shell.pending<INPUT_REQUESTS/4 && shell.bytes<INPUT_BYTES/4 {
+                        shell.blocked=false;
+                        events.send(Event::InputBlocked(id,false)).await?;
                     }
                 }
-                result=async{(&mut boundary.as_mut().unwrap().2).await},if boundary.is_some()=>{
-                    let (id,open,_)=boundary.take().unwrap();
-                    if result.is_ok(){ events.send(Event::PasteBoundary(id,open)).await?; }
-                    else {events.send(Event::Error("Paste interrupted".into())).await?;}
-                }
-                req=requests.recv(),if pending.is_none() && boundary.is_none()=>{
+                req=requests.recv()=>{
                     let Some(req)=req else{break};
                     use Request::*;
                     let req=match req {
@@ -392,11 +398,22 @@ impl Backend for Demo {
                         other=>other,
                     };
                     if let Input(id,bytes)|Pointer(id,bytes)|AutomaticInput(id,bytes)=req {
-                        let Some(shell)=self.shells.get(&id) else {
+                        let Some(shell)=self.shells.get_mut(&id) else {
                             events.send(Event::Error("Program has ended".into())).await?;
                             continue;
                         };
-                        pending=Some((shell.input.clone(),id,bytes));
+                        let n=bytes.len();
+                        if shell.pending == INPUT_REQUESTS || n > INPUT_BYTES-shell.bytes ||
+                            shell.input.try_send((bytes,written.clone())).is_err(){
+                            events.send(Event::InputRejected(id,"Shell input full or closed".into())).await?;
+                            continue;
+                        }
+                        shell.pending+=1;
+                        shell.bytes+=n;
+                        if !shell.blocked && (shell.pending>=INPUT_REQUESTS/2 || shell.bytes>=INPUT_BYTES/2) {
+                            shell.blocked=true;
+                            events.send(Event::InputBlocked(id,true)).await?;
+                        }
                         continue;
                     }
                     let opening=match &req {

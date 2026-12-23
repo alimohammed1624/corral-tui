@@ -108,7 +108,8 @@ def fixture(dest):
         # setxkbmap before Kitty has dispatched the notification. Starting a
         # modifier-heavy burst at that point can shift even direct Kitty's
         # first unmodified "a". F8 is consumed here, outside the key matrix.
-        capture(dest, "layout", "\033[=3u", b"\033[19~\033[19;1:3~")
+        capture(dest, "layout", "\033[=3u", b"\033[19~")
+        capture(dest, "release", "", b"\033[19;1:3~")
         for f in FLAGS:
             setup = "\033[?1h\033=" if f == "app" else ""
             # F10 is submitted through the same X input queue as every
@@ -186,7 +187,14 @@ def run(layout, inside):
         if layout == "us":
             # Fixed keycode avoids transient XKB remaps for F13.
             t._run("xmodmap", "-e", "keycode 191 = F13")
-        t.key("74")
+        # Dispatch release only once the program has observed the press.
+        # Don't let X autorepeat introduce extra F8s on a busy display.
+        t._run("xset", "-r", "74")
+        t._x("keydown", "74")
+        try:
+            t.wait_for("READY-release-")
+        finally:
+            t._x("keyup", "74")
         for f in FLAGS:
             try:
                 t.wait_for(f"READY-{f}-")
@@ -341,10 +349,44 @@ def held():
             t._x("keyup", "a")
         t.screenshot(dest / "held.png")
         t.key("Escape")
+
+        def raw(s):
+            t._remote("send-text", "--bracketed-paste=disable", "--", s)
+
+        raw("\033[99;;99u\002c")
+        t.wait_for("2 shell")
+        t.wait_for("@demo")
+        raw("\033[99;1:3u\002p")
+        t.wait_for("READY-enhanced-")
         t._remote("send-text", "--bracketed-paste=disable", "--", "END-TEST")
         t._wait(lambda _: result.exists(), "held key release", 5)
-        assert result.read_bytes() == b"a\x1b[97;1:3u", result.read_bytes()
-        print("held pane key behind Rename delivered press and release only")
+        assert result.read_bytes() == b"a\x1b[97;1:3uc\x1b[99;1:3u", result.read_bytes()
+        print("held keys released exactly once across Rename and tab switch")
+
+
+def shortcuts():
+    with Terminal([BINARY, "--demo"], cols=100, rows=26) as t:
+        t.wait_for("@demo")
+        t.key("Caps_Lock", "ctrl+b", "c")
+        t.wait_for("2 shell")
+        t.key("ctrl+b", "x")
+        t.wait_for("Close pane?")
+        t.screenshot(OUT / "caps-pane.png")
+        t.key("n", "Caps_Lock")
+        for layout, question in [("de", 20), ("es", 20), ("fr", 58)]:
+            t._run("setxkbmap", "-layout", layout)
+            t.key("ctrl+b", "shift+" + str(question))
+            t.wait_for("Help")
+            t.screenshot(OUT / f"help-{layout}.png")
+            t.key("Escape")
+        # AZERTY number row switches tabs with either modifier state.
+        for shift in ("", "shift+"):
+            for key, marker in [("10", "FIRST"), ("11", "SECOND")]:
+                t.key("ctrl+b", shift + key)
+                t._remote("send-text", "--bracketed-paste=disable", "--", f"echo {marker}-$((2+3))\r")
+                t.wait_for(marker + "-5")
+                assert "Close tab?" not in t.screen()
+        print("German, Spanish, French shortcuts and Caps Lock passed", flush=True)
 
 
 def compare():
@@ -410,7 +452,7 @@ if __name__ == "__main__":
                 for inside in (False, True)
             ]
             futures.append(pool.submit(run, "other-plain", False))
-            futures.extend(pool.submit(job) for job in (actions, routing, held))
+            futures.extend(pool.submit(job) for job in (actions, routing, held, shortcuts))
             futures.append(pool.submit(repeat_navigation))
             for job in futures:
                 job.result()
