@@ -276,6 +276,10 @@ pub enum Request {
     RenameTab(Id, String, std::collections::HashSet<Id>),
     /// Explicit user selection only, never implicit initial focus.
     Focus(Id),
+    /// Pixel spans of visible split containers in a single rendered frame.
+    /// Only for DividerMode::Pixels. This is layout information,
+    /// never a request to resize, attach or claim a terminal.
+    DividerSpans(Vec<(Id, u32)>),
     Divider(Id, u16),
     Reconnect,
 }
@@ -437,22 +441,47 @@ pub struct RenameLimits {
     pub pane: Option<usize>,
 }
 
+/// Differences in how the server's VT interprets the same byte stream.
+/// Defaults match herdr-core.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalQuirks {
+    /// When the cursor is on the bottom row and a single resize both
+    /// narrows and grows the primary page, pull history into the new space
+    /// before reflow. For 16 lines of 55 cells and a cursor at (5, 12),
+    /// resizing 80×12 to 40×26 places the cursor at (5, 25) on Rex, or
+    /// (5, 24) on herdr-core (one-based). Two separate resizes agree.
+    pub pull_history_on_narrow_growth: bool,
+    /// Rex clears the wrap immediately above the rows moved by IL, DL,
+    /// SU, SD or a scrolling RI. For example, deleting row 2 keeps row 1
+    /// separate from the former row 3 on reflow. Herdr-core preserves
+    /// that wrap. Both preserve it on LF, IND, writes at column 1 and
+    /// erasure of the continuation.
+    pub break_wrap_above_scroll: bool,
+}
+
+/// Shared layouts get one edit at release. Keep pointer movement local
+/// so an idle pause or cancelled drag cannot modify another client's view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DividerMode {
+    Live,
+    Shared,
+    Pixels,
+}
+
 #[async_trait]
 pub trait Backend: Send + 'static {
     fn host(&self) -> Host;
+    fn divider_mode(&self) -> DividerMode {
+        DividerMode::Live
+    }
     fn native_paste(&self) -> bool {
         false
     }
     fn rename_limits(&self) -> RenameLimits {
         RenameLimits::default()
     }
-    /// When the cursor is on the bottom row and a single resize both
-    /// narrows and grows the primary page, pull history into the new space
-    /// before reflow. For 16 lines of 55 cells and a cursor at (5, 12),
-    /// resizing 80×12 to 40×26 places the cursor at (5, 25) on Rex, or
-    /// (5, 24) on herdr-core (one-based). Two separate resizes agree.
-    fn pull_history_on_narrow_growth(&self) -> bool {
-        false
+    fn terminal_quirks(&self) -> TerminalQuirks {
+        TerminalQuirks::default()
     }
     /// Optional palette-aware entry point. Existing actors can ignore colours.
     async fn run_with_palette(

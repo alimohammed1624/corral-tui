@@ -291,6 +291,7 @@ async fn reject(req: Request, tx: &Sender<Event>) -> Result<()> {
             | Request::Visibility(_, None)
             | Request::Detach(_)
             | Request::Seen(..)
+            | Request::DividerSpans(_)
     ) {
         return Ok(());
     }

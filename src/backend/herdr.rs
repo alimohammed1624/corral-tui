@@ -29,6 +29,9 @@ impl Backend for Herdr {
             capabilities: Capabilities::all(),
         }
     }
+    fn divider_mode(&self) -> DividerMode {
+        DividerMode::Pixels
+    }
     async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
         server::run(&*self, rx, tx, None).await
     }
@@ -76,6 +79,7 @@ impl Driver for Herdr {
             changes,
             streams: HashMap::new(),
             desired: HashMap::new(),
+            spans: HashMap::new(),
             launched: HashMap::new(),
             fresh: None,
             focus: HashMap::new(),
@@ -107,6 +111,7 @@ struct Core {
     streams: HashMap<Id, Stream>,
     // A kept terminal can lose its stream before the restart event arrives.
     desired: HashMap<Id, Size>,
+    spans: HashMap<Id, u32>,
     launched: HashMap<Id, String>,
     fresh: Option<Id>,
     focus: HashMap<String, Id>,
@@ -308,31 +313,8 @@ fn pane_id(core: &Core, node: &hc::Node, addr: &str) -> Id {
     core.terminal_id(local, addr)
 }
 
-fn extent(layout: &Layout, desired: &HashMap<Id, Size>, row: bool) -> Option<f64> {
-    match layout {
-        Layout::Leaf(p) => {
-            let s = desired.get(&p.id)?;
-            let (cells, cell) = if row {
-                (s.cols, s.cell_width)
-            } else {
-                (s.rows, s.cell_height)
-            };
-            Some((f64::from(cells) + 2.) * f64::from(cell.max(1)))
-        }
-        Layout::Split {
-            axis,
-            first,
-            second,
-            ..
-        } => {
-            let (a, b) = (extent(first, desired, row)?, extent(second, desired, row)?);
-            Some(if row == (*axis == Axis::Columns) {
-                a + b
-            } else {
-                a.max(b)
-            })
-        }
-    }
+fn split_id(name: &str, binding: u64, right: &str) -> Id {
+    Id::new(name, format!("split:{binding}:{right}"))
 }
 
 type Child = (String, f64, Layout);
@@ -351,7 +333,7 @@ impl Projection {
         let rest = children.split_off(children.len() / 2);
         let sum = |v: &[Child]| v.iter().map(|(_, w, _)| *w).sum::<f64>();
         let ratio = (1000. * sum(&children) / (sum(&children) + sum(&rest))).round() as u16;
-        let id = Id::new(name, format!("split:{binding}:{}", rest[0].0));
+        let id = split_id(name, binding, &rest[0].0);
         let ids = |v: &[Child]| v.iter().map(|(id, _, _)| id.clone()).collect();
         if matches!(parent.kind, hc::Kind::Stack { .. }) {
             self.limits
@@ -416,12 +398,34 @@ impl Projection {
             .filter_map(|n| self.node(core, tab, n).map(|l| (n, l)))
             .collect();
         let row = !matches!(node.kind, hc::Kind::Column { .. });
-        // Once the UI has sent actual viewports, their outer rectangles
-        // reconstruct the available pixel span including the pane borders.
-        let available = projected
-            .iter()
-            .map(|(_, l)| extent(l, &core.desired, row))
-            .sum::<Option<f64>>()
+        if projected.len() < 2 {
+            return projected.into_iter().next().map(|(_, l)| l);
+        }
+        // A drag may be debounced across a desktop edit. Include identity
+        // and topology in the ID, ignoring presentation and size changes.
+        // Compute this once for all dividers in a wide row.
+        let mut binding = DefaultHasher::new();
+        tab.hash(&mut binding);
+        node.visit(&mut |n| {
+            (
+                &n.id,
+                std::mem::discriminant(&n.kind),
+                n.children().len(),
+                n.terminal(),
+            )
+                .hash(&mut binding);
+        });
+        let binding = binding.finish();
+        // Resize and attach replies can straddle several frames. Adding
+        // sibling sizes from those requests would make a fixed divider
+        // move when only one resize has completed. Use the measured outer
+        // span of this split, including borders, from a single UI frame.
+        let id = split_id(&core.name, binding, &projected[projected.len() / 2].0.id);
+        let available = core
+            .spans
+            .get(&id)
+            .copied()
+            .map(f64::from)
             .unwrap_or(if row { 960. } else { 576. });
         let spans = hc::spans(
             &projected.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
@@ -440,21 +444,7 @@ impl Projection {
         {
             children.sort_by_key(|(id, _, _)| id != active);
         }
-        // A drag may be debounced across a desktop edit. Include identity
-        // and topology in the ID, ignoring presentation and size changes.
-        // Compute this once for all dividers in a wide row.
-        let mut binding = DefaultHasher::new();
-        tab.hash(&mut binding);
-        node.visit(&mut |n| {
-            (
-                &n.id,
-                std::mem::discriminant(&n.kind),
-                n.children().len(),
-                n.terminal(),
-            )
-                .hash(&mut binding);
-        });
-        self.group(&core.name, node, binding.finish(), children)
+        self.group(&core.name, node, binding, children)
     }
 }
 
@@ -777,6 +767,8 @@ impl Core {
         tx.send(Event::Limits(std::mem::take(&mut projection.limits)))
             .await?;
         self.reconcile_exits(&projection);
+        self.spans
+            .retain(|id, _| projection.dividers.contains_key(id));
         self.projection = projection;
         self.hidden.retain(|key| self.desired.contains_key(key));
         tx.send(Event::TreeProblem(self.model.layout_error.clone()))
@@ -1425,6 +1417,10 @@ impl Core {
                 self.cleanup.push(tokio::spawn(
                     async move { (addresses, removal.finish().await) },
                 ));
+            }
+            DividerSpans(spans) => {
+                self.spans.extend(spans);
+                self.publish(tx).await?;
             }
             Divider(id, ratio) => {
                 let d = self

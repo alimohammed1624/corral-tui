@@ -28,9 +28,15 @@ its own focus. A Rex window is a tab and a terminal block is a pane. New
 tabs and splits inherit the current pane's directory when the server
 reports it. On herdr-core, before a foreground process is visible, Corral
 uses the directory it requested for the shell or the launch directory the
-server reports. Stacks and Rex layers appear side by side. You can drag
-real split dividers. Minimized Rex layers appear as separate **Minimized**
-entries. Browsing with **Ctrl-b n** or **Ctrl-b p** leaves them minimized.
+server reports. Stacks and Rex layers appear side by side.
+
+Drag a split divider to preview its position. Release the left button to
+send one change to the server. Losing window focus or replacing the split
+cancels the drag. Corral explains a cancelled drag or a fixed divider in
+the status bar.
+
+Minimized Rex layers appear as separate **Minimized** entries. Browsing
+with **Ctrl-b n** or **Ctrl-b p** leaves them minimized.
 Press **Enter**, click inside the entry or choose it in Switch to restore
 the layer. You cannot type into a minimized layer or close its window or
 session until you restore it.
@@ -117,7 +123,8 @@ lot and exits immediately.
 - Local scrollback holds up to 5,000 lines. Older herdr-core history can
   retain its original line breaks after resizing. After attaching to a
   herdr-core pane whose history ends in blank lines, enlarging it can shift
-  the screen until you press **Ctrl-b R**.
+  the screen. The shift can also appear when you leave a full-screen
+  program after resizing. Press **Ctrl-b R** to restore the current view.
 - Corral reports the outer terminal's colors to herdr-core as display facts
   and to Rex via `set_theme`. The servers answer OSC 10, 11 and 12 using
   viewer defaults and program overrides. Programs cannot write directly

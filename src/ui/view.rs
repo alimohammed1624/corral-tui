@@ -206,6 +206,31 @@ fn viewport_size(rect: Rect, cell: (u16, u16)) -> Size {
 }
 impl App {
     fn sync_panes(&mut self) {
+        if let Some(s) = self.servers.get_mut(self.active)
+            && s.loaded
+            && matches!(s.connection, Connection::Connected)
+            && s.divider_mode == DividerMode::Pixels
+        {
+            let spans = self
+                .tiles
+                .dividers
+                .iter()
+                .map(|d| {
+                    let (cells, cell) = match d.axis {
+                        Axis::Columns => (d.area.width, self.cell.0),
+                        Axis::Rows => (d.area.height, self.cell.1),
+                    };
+                    (d.id.clone(), u32::from(cells) * u32::from(cell.max(1)))
+                })
+                .collect::<Vec<_>>();
+            if spans != s.divider_spans {
+                s.divider_spans.clone_from(&spans);
+                if !spans.is_empty() {
+                    self.outbox
+                        .push((self.active, Request::DividerSpans(spans)));
+                }
+            }
+        }
         // A key can be followed by navigation in the same tty read. Pin
         // its stream until the initial paint, even if never drawn. These
         // short-lived attachments never send a focus request.
@@ -360,7 +385,7 @@ impl App {
                 .iter()
                 .any(|n| n.id == d.id && n.area == d.area && n.axis == d.axis)
         }) {
-            self.drag = None;
+            self.cancel_drag("layout changed");
         }
         self.sync_panes();
         if width > 0 {
@@ -437,6 +462,26 @@ impl App {
             }
         } else {
             self.panes(f);
+            // A guide leaves PTY grids, scrollback and sibling clients
+            // untouched while dragging. Use the same clamp as Tiles.
+            if let (Some(d), Some(ratio)) = (&self.drag, self.drag_preview) {
+                let mut line = d.area;
+                let offset = |len: u16, min| {
+                    ((u32::from(len) * u32::from(ratio) / 1000) as u16).clamp(min, len - min)
+                };
+                match d.axis {
+                    Axis::Columns => {
+                        line.x += offset(line.width, 6);
+                        line.width = 1;
+                    }
+                    Axis::Rows => {
+                        line.y += offset(line.height, 3);
+                        line.height = 1;
+                    }
+                }
+                f.buffer_mut()
+                    .set_style(line, Style::default().on_cyan().black());
+            }
             if self.numbered.is_some() {
                 self.draws.clear();
             }
@@ -1001,6 +1046,8 @@ impl App {
         let available = width.saturating_sub(host.width());
         let mut text = if self.show_sending {
             format!(" Sending… · Ctrl-{} d again to force detach", self.prefix)
+        } else if self.drag.is_some() {
+            " Resizing split · release to finish".into()
         } else if self.numbered.is_some() {
             " Select pane · press a number · Esc cancel".into()
         } else if self.collecting_paste() {

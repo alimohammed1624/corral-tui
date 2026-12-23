@@ -25,6 +25,9 @@ impl Backend for Rex {
             capabilities: Capabilities::all(),
         }
     }
+    fn divider_mode(&self) -> DividerMode {
+        DividerMode::Shared
+    }
     fn native_paste(&self) -> bool {
         true
     }
@@ -35,8 +38,11 @@ impl Backend for Rex {
             pane: Some(128),
         }
     }
-    fn pull_history_on_narrow_growth(&self) -> bool {
-        true
+    fn terminal_quirks(&self) -> TerminalQuirks {
+        TerminalQuirks {
+            pull_history_on_narrow_growth: true,
+            break_wrap_above_scroll: true,
+        }
     }
     async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
         server::run(&*self, rx, tx, None).await
@@ -745,7 +751,7 @@ impl Control {
         let reveal = matches!(req, Visibility(_, Some(_)));
         match req {
             List | Subscribe => self.publish(tx).await?,
-            Reconnect | AutomaticInput(..) => {}
+            Reconnect | AutomaticInput(..) | DividerSpans(_) => {}
             Seen(id, token) => {
                 if self
                     .streams

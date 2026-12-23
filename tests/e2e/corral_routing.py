@@ -628,8 +628,15 @@ def uncertain(tag, ms):
                 t.wait_for("Close unfinished paste")
                 t.screenshot(OUT / f"{layout}-interrupted-{ms}.png")
                 t.key("Escape", "ctrl+b", key)
+                # X11 key events and Kitty remote control use independent
+                # queues. Observe the chosen action before injecting AFTER.
+                if key == close:
+                    expected += b"\x1b[201~"
+                    until(lambda expected=expected: result.read_bytes() == expected, "paste close")
+                else:
+                    t.wait_for("Resuming without a closing paste marker")
                 raw(t, "AFTER")
-                expected += (b"\x1b[201~" if key == close else b"") + b"AFTER"
+                expected += b"AFTER"
                 until(lambda expected=expected: result.read_bytes() == expected, f"{layout} {key}")
         print(tag, ms, layout, "explicit interrupted paste choices passed", flush=True)
 

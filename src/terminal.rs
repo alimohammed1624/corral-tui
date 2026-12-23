@@ -88,7 +88,7 @@ enum Effect {
     Save(bool),
     Charset(usize, bool),
     Shift(usize),
-    Insert,
+    EndBatch,
     Edit(char, usize),
     Relative(char, i32),
     TabMove(usize),
@@ -204,7 +204,10 @@ impl vte::Perform for Observe {
         let mut fields = params.iter().map(|f| i32::from(f[0]));
         let n = fields.next().unwrap_or(0);
         self.0 = match c {
-            'h' if params.iter().any(|p| p == [4]) => Some(Effect::Insert),
+            'h' if params.iter().any(|p| p == [4]) => Some(Effect::EndBatch),
+            // SGR reset clears the template, including the private WRITTEN
+            // flag. Start a fresh text batch before the next printable cell.
+            'm' if params.iter().any(|p| p == [0]) => Some(Effect::EndBatch),
             't' if n == 16 => Some(Effect::CellPixels),
             'K' if n <= 2 => Some(Effect::Erase(c, n as u16, private)),
             'J' if n <= 1 => Some(Effect::Erase(c, n as u16, private)),
@@ -379,7 +382,7 @@ pub struct Screen {
     snapshot: Option<Snapshot>,
     pub title: String,
     pub bell: bool,
-    pub(crate) pull_history_on_narrow_growth: bool,
+    pub(crate) quirks: TerminalQuirks,
     pub size: Size,
 }
 fn bounded(mut s: Size) -> Size {
@@ -428,7 +431,7 @@ impl Screen {
             snapshot: None,
             title: String::new(),
             bell: false,
-            pull_history_on_narrow_growth: false,
+            quirks: TerminalQuirks::default(),
             size,
         }
     }
@@ -438,6 +441,7 @@ impl Screen {
         use vte::ansi::Handler;
         let mut copy = Self::with_palette(self.size, self.palette.clone());
         copy.frozen = true;
+        copy.quirks = self.quirks;
         copy.reverse = self.reverse;
         copy.snapshot = self.snapshot.clone();
         copy.title.clone_from(&self.title);
@@ -467,7 +471,7 @@ impl Screen {
             self.term.swap_alt();
             let images = std::mem::take(&mut self.graphics);
             self.graphics = self.primary.take().unwrap_or_default();
-            self.resize(size);
+            self.resize_primary(size, true);
             self.primary = Some(std::mem::replace(&mut self.graphics, images));
             self.term.swap_alt();
             let point = alternate.cursor.point;
@@ -489,8 +493,11 @@ impl Screen {
             *self.term.grid_mut() = alternate;
             return;
         }
+        self.resize_primary(size, false);
+    }
+    fn resize_primary(&mut self, size: Size, saved: bool) {
         if self.frozen || self.size.cols != size.cols {
-            self.reflow(size);
+            self.reflow(size, saved);
             self.margins = 0..i32::from(size.rows);
             self.size = size;
             return;
@@ -548,7 +555,7 @@ impl Screen {
     // Rewrap history and the *used* primary page together. Alacritty
     // anchors the entire grid to its bottom edge, including unused rows.
     // That scrolls text into history too early when a split narrows a pane.
-    fn reflow(&mut self, size: Size) {
+    fn reflow(&mut self, size: Size, saved: bool) {
         let mut source = std::mem::replace(
             self.term.grid_mut(),
             VtGrid::new(self.size.screen_lines(), self.size.columns(), 0),
@@ -575,10 +582,12 @@ impl Screen {
             .find(|&y| source[Line(y)].line_length().0 != 0)
             .unwrap_or(point.line.0);
         let mut cursor = Point::default();
+        let mut saved_padding = None;
+        let pending_wrap = source.cursor.input_needs_wrap;
         let mut old_top = 0;
         let mut viewed = 0;
         let (mut row, mut col) = (0i32, 0);
-        let mut continuation = false;
+        let mut original_continuation = false;
         let advance = |grid: &mut VtGrid<_>, row: &mut i32| {
             *row += 1;
             if *row >= height {
@@ -613,7 +622,8 @@ impl Screen {
         let before = continuations(&source, start, point.line.0);
         for y in source.topmost_line().0..=last {
             let line = &mut source[Line(y)];
-            let wraps = line[last_col].flags.contains(Flags::WRAPLINE);
+            let end_flags = line[last_col].flags;
+            let wraps = end_flags.contains(Flags::WRAPLINE);
             let mut len = written_width(line);
             if len > 0
                 && len <= last_col.0
@@ -622,6 +632,15 @@ impl Screen {
                 len += 1;
             }
             if y == point.line.0 {
+                // A DECSC cursor saved by 1049 tracks a printed glyph.
+                // In trailing padding it tracks the start of its old row
+                // plus a column offset, clamped to the new right margin.
+                if saved && point.column.0 >= len && !pending_wrap {
+                    saved_padding = Some(Point::new(
+                        Line(row + i32::from(col == width)),
+                        Column((col % width + point.column.0).min(width - 1)),
+                    ));
+                }
                 len = len.max(point.column.0 + 1);
             }
             if y == 0 {
@@ -633,8 +652,8 @@ impl Screen {
             // On both servers a continuation erased by ED/EL contributes
             // zero cells. A continuation containing typed spaces still
             // ends the logical line, keeping the next row separate.
-            if continuation && len == 0 {
-                continuation = false;
+            if original_continuation && len == 0 {
+                original_continuation = false;
                 continue;
             }
             for x in 0..len {
@@ -658,7 +677,7 @@ impl Screen {
                 dest[Line(row.min(height - 1))][Column(col)] = cell;
                 col += 1;
             }
-            continuation = wraps;
+            original_continuation = wraps && end_flags.contains(WRITTEN);
             if !wraps && y != last {
                 advance(&mut dest, &mut row);
                 col = 0;
@@ -674,7 +693,7 @@ impl Screen {
             (row + 1 - old_height).max(0)
         };
         let after = continuations(&dest, wrap_start - first, cursor.line.0 - first);
-        let anchor = if bottom_growth && (!narrow || self.pull_history_on_narrow_growth) {
+        let anchor = if bottom_growth && (!narrow || self.quirks.pull_history_on_narrow_growth) {
             0
         } else {
             cursor.line.0 - point.line.0 - (after - before).max(0)
@@ -687,12 +706,19 @@ impl Screen {
             dest.scroll_display(Scroll::Delta((top - viewed).max(0)));
         }
         dest.cursor = source.cursor;
+        let cursor = saved_padding.unwrap_or(cursor);
         dest.cursor.point = if cursor.line.0 < top {
             Point::default()
         } else {
             Point::new(Line(cursor.line.0 - top), cursor.column)
         };
-        dest.cursor.input_needs_wrap &= dest.cursor.point.column.0 == width - 1;
+        // A pending wrap represents the insertion point after the final
+        // printed cell. It can become an ordinary column after reflow.
+        if dest.cursor.input_needs_wrap && cursor.line.0 >= top && cursor.column.0 + 1 < width {
+            dest.cursor.point.column.0 += 1;
+            dest.cursor.input_needs_wrap = false;
+        }
+        dest.cursor.input_needs_wrap &= cursor.line.0 >= top;
         dest.saved_cursor = source.saved_cursor;
         dest.saved_cursor.point.column.0 = dest.saved_cursor.point.column.0.min(width - 1);
         dest.saved_cursor.point.line.0 = dest.saved_cursor.point.line.0.min(height - 1);
@@ -877,17 +903,17 @@ impl Screen {
     // Alacritty addresses scalar values, while the renderer addresses
     // grapheme clusters. Keep a split UTF-8 scalar together across PTY reads
     // so we can extend the preceding cell before the VT advances its cursor.
-    fn advance(&mut self, mut bytes: &[u8]) {
+    fn advance(&mut self, mut bytes: &[u8], live: bool) {
         if !self.partial.is_empty() {
             let mut complete = std::mem::take(&mut self.partial);
             complete.extend_from_slice(bytes);
-            self.advance(&complete);
+            self.advance(&complete, live);
             return;
         }
         while !bytes.is_empty() {
             let ascii = bytes.iter().take_while(|b| b.is_ascii()).count();
             if ascii > 0 {
-                self.process(&bytes[..ascii]);
+                self.process(&bytes[..ascii], live);
                 bytes = &bytes[ascii..];
                 continue;
             }
@@ -903,11 +929,11 @@ impl Screen {
                     self.partial.extend_from_slice(slice);
                     break;
                 }
-                self.process("�".as_bytes());
+                self.process("�".as_bytes(), live);
                 bytes = &bytes[e.error_len().unwrap()..];
                 continue;
             }
-            self.process(slice);
+            self.process(slice, live);
             bytes = &bytes[n..];
         }
     }
@@ -989,7 +1015,7 @@ impl Screen {
         self.term.grid_mut()[point].push_zerowidth(c);
         true
     }
-    fn process(&mut self, bytes: &[u8]) {
+    fn process(&mut self, bytes: &[u8], live: bool) {
         for line in bytes.split_inclusive(|b| matches!(b, 9..=15)) {
             let mut rest = line;
             while !rest.is_empty() {
@@ -1033,6 +1059,17 @@ impl Screen {
                     let point = self.term.grid().cursor.point;
                     let before = point.line.0;
                     let alt = self.modes().alternate;
+                    // A replay can force a wrap onto a blank row with a
+                    // single space, CR and EL. That row ends the logical
+                    // line, unlike a live erase of a real continuation.
+                    if !live
+                        && point.column.0 == 0
+                        && matches!(effect, Effect::Erase('K', 0, false))
+                        && self.term.grid()[point].c == ' '
+                        && written_width(&self.term.grid()[point.line]) == 1
+                    {
+                        self.detach_wrap(before, false);
+                    }
                     if matches!(effect, Effect::Clear) {
                         self.term.grid_mut().cursor.input_needs_wrap = false;
                         // ED 2 erases the page in both servers. Alacritty's
@@ -1041,24 +1078,6 @@ impl Screen {
                         self.term.grid_mut().reset_region(..);
                     } else {
                         self.dispatch(effect, &chunk[n - 1..]);
-                    }
-                    if matches!(
-                        effect,
-                        Effect::Scroll(..) | Effect::Lines(..) | Effect::ReverseIndex
-                    ) {
-                        // A downward scroll drops the continuation of
-                        // the last surviving row at the bottom margin.
-                        let down = match effect {
-                            Effect::Scroll(n) => n < 0,
-                            Effect::Lines(n) => n < 0 && self.margins.contains(&before),
-                            _ => before == self.margins.start,
-                        };
-                        if down {
-                            let last = self.term.last_column();
-                            self.term.grid_mut()[Line(self.margins.end - 1)][last]
-                                .flags
-                                .remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
-                        }
                     }
                     self.placement_effect(effect, before, alt);
                 } else if self.vt.uk_active() && observe.1 == Some('#') && chunk.ends_with(b"#") {
@@ -1097,6 +1116,29 @@ impl Screen {
                 self.scroll_images(self.margins.start, delta)
             }
         }
+    }
+    fn detach_wrap(&mut self, top: i32, clear: bool) {
+        if top <= 0 {
+            return;
+        }
+        let last = self.term.last_column();
+        let flags = &mut self.term.grid_mut()[Line(top - 1)][last].flags;
+        if clear {
+            flags.remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+        } else if flags.contains(Flags::WRAPLINE) {
+            // A wrapped row already occupies its whole width. Use its
+            // WRITTEN bit to distinguish the original continuation from
+            // a row moved into its place. A moved blank ends the line.
+            flags.remove(WRITTEN);
+        }
+    }
+    fn scroll_region(&mut self, top: i32, lines: i32, explicit: bool) {
+        self.detach_wrap(top, explicit && self.quirks.break_wrap_above_scroll);
+        if lines < 0 {
+            // The last surviving row loses its continuation at the bottom.
+            self.detach_wrap(self.margins.end, true);
+        }
+        self.scroll_images(top, lines);
     }
     fn scroll_images(&mut self, top: i32, lines: i32) {
         let alt = self.modes().alternate;
@@ -1174,10 +1216,10 @@ impl Screen {
                 "\x1b[6;{};{}t",
                 self.size.cell_height, self.size.cell_width
             ))),
-            Effect::Index if y + 1 == self.margins.end => self.scroll_images(top, 1),
-            Effect::ReverseIndex if y == top => self.scroll_images(top, -1),
-            Effect::Lines(n) if self.margins.contains(&y) => self.scroll_images(y, n),
-            Effect::Scroll(n) => self.scroll_images(top, n),
+            Effect::Index if y + 1 == self.margins.end => self.scroll_region(top, 1, false),
+            Effect::ReverseIndex if y == top => self.scroll_region(top, -1, true),
+            Effect::Lines(n) if self.margins.contains(&y) => self.scroll_region(y, n, true),
+            Effect::Scroll(n) => self.scroll_region(top, n, true),
             Effect::Margins(start, end) => {
                 let end = if end == 0 { rows } else { end.min(rows) };
                 if start + 1 < end {
@@ -1261,9 +1303,9 @@ impl Screen {
         let mut reply = vec![];
         match output {
             Output::Reset(size) => {
-                let pull = self.pull_history_on_narrow_growth;
+                let quirks = self.quirks;
                 *self = Self::with_palette(size, self.palette.clone());
-                self.pull_history_on_narrow_growth = pull;
+                self.quirks = quirks;
             }
             Output::Grid(grid) => self.patch(grid),
             Output::Replay(bytes) | Output::Live(bytes) => {
@@ -1293,7 +1335,7 @@ impl Screen {
                             reply.extend(self.finish_frame());
                         }
                     } else {
-                        self.process_frame(chunk, &mut reply);
+                        self.process_frame(chunk, &mut reply, live);
                     }
                     if marker.0 == Some(true) {
                         let deadline = Instant::now() + std::time::Duration::from_millis(150);
@@ -1318,7 +1360,7 @@ impl Screen {
         let mut reply = vec![];
         if let Some(p) = self.pending.take() {
             let bell = self.bell;
-            self.process_frame(&p.data, &mut reply);
+            self.process_frame(&p.data, &mut reply, p.live);
             reply.extend(self.drain());
             if !p.live {
                 self.bell = bell;
@@ -1327,10 +1369,10 @@ impl Screen {
         }
         reply
     }
-    fn process_frame(&mut self, bytes: &[u8], reply: &mut Vec<u8>) {
+    fn process_frame(&mut self, bytes: &[u8], reply: &mut Vec<u8>, live: bool) {
         for part in self.apc.push(bytes) {
             match part {
-                Part::Text(text) => self.advance(&text),
+                Part::Text(text) => self.advance(&text, live),
                 Part::Graphics(body) => {
                     reply.extend(self.drain());
                     let p = self.term.grid().cursor.point;
@@ -1352,7 +1394,7 @@ impl Screen {
                         } else {
                             move_by.extend(format!("\x1b[{cols}C").into_bytes());
                         }
-                        self.advance(&move_by)
+                        self.advance(&move_by, live)
                     }
                 }
             }

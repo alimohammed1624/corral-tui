@@ -293,6 +293,73 @@ mod tests {
     }
 
     #[test]
+    fn reflow_above_scrolling_margins() {
+        for breaks in [false, true] {
+            for (op, explicit) in [
+                ("\x1b[2;1H\x1b[M", true),
+                ("\x1b[S", true),
+                ("\x1b[5;1H\x1bD", false),
+                ("\x1b[5;1H\n", false),
+            ] {
+                let mut s = page("");
+                s.quirks.break_wrap_above_scroll = breaks;
+                s.apply(Output::Reset(s.size));
+                send(&mut s, "abcdefghijklB\r\nC\x1b[2;5r");
+                send(&mut s, op);
+                send(&mut s, "\x1b[H");
+                s.resize(Size::new(16, 6));
+                if breaks && explicit {
+                    assert_eq!(s.line(0), "abcdefghijkl", "{op:?}");
+                    assert_eq!(s.line(1), "C", "{op:?}");
+                } else {
+                    assert_eq!(s.line(0), "abcdefghijklC", "{op:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reflow_distinguishes_a_moved_blank_from_an_erased_continuation() {
+        let mut moved = page("abcdefghijklB\x1b[2;5r\x1b[5;1Hregion\r\nregion\r\n\x1b[H");
+        let paint = "\x1b[0mabcdefghijkl\x1b[0m \r\x1b[K\r\nregion\x1b[H";
+        let mut replay = page("");
+        for b in paint.bytes() {
+            replay.apply(Output::Replay(vec![b]));
+        }
+        let mut whole = page("");
+        whole.apply(Output::Replay(paint.as_bytes().to_vec()));
+        for s in [&mut moved, &mut replay, &mut whole] {
+            s.resize(Size::new(20, 6));
+            assert_eq!(s.line(0), "abcdefghijkl");
+            assert_eq!(s.line(1), "region");
+        }
+        for bytes in [
+            paint.as_bytes().to_vec(),
+            paint.replace("[0m", "[m").into_bytes(),
+        ] {
+            let mut live = page("");
+            live.apply(Output::Live(bytes));
+            live.resize(Size::new(20, 6));
+            assert_eq!(live.line(0), "abcdefghijklregion");
+        }
+    }
+
+    #[test]
+    fn saved_cursor_in_padding_tracks_the_start_of_its_reflowed_row() {
+        for (n, move_back, expected) in [
+            (23, "", (13, 0)),      // padding after a wrapped row
+            (24, "", (10, 1)),      // pending wrap after a full row
+            (23, "\x1b[D", (8, 1)), // a printed cell
+        ] {
+            let mut s = page(&format!("{}{move_back}\x1b[?1049hALT", "a".repeat(n)));
+            s.resize(Size::new(14, 6));
+            send(&mut s, "\x1b[?1049l");
+            let c = s.cursor().unwrap();
+            assert_eq!((c.x, c.y), expected, "{n} {move_back:?}");
+        }
+    }
+
+    #[test]
     fn wide_edits_clear_both_halves() {
         for (op, expected) in [
             ("K", "中"),

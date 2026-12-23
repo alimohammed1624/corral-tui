@@ -86,6 +86,7 @@ class OlderWraps:
     def __init__(self):
         self.rows = {}
         self.height = 0
+        self.alt_attach = None
 
     def capture(self, s, full, width):
         self.rows.clear()
@@ -155,6 +156,15 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
             return physical(page.split("\r\n"))
 
         screen = observer(vt)
+        if older is not None and op == "reattach":
+            older.alt_attach = None
+            if alternate:
+                # Capture what the server actually supplied for the hidden
+                # primary page. Its replay omits trailing history blanks.
+                paint = core_paint(s, "t1", history=5000)
+                match = re.search(rb"\x1b\[2J([a-zA-Z\r\n]+)\x1b\[0m\r\n+\x1b\[H", paint)
+                if match:
+                    older.alt_attach = (w, h, match[1].decode().split("\r\n"))
         if not alternate:
             full = s.hc("terminal.read", terminal="t1", lines=5000)["text"].split("\n")
             if older is not None and op in ("fresh", "reattach"):
@@ -187,8 +197,11 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
             # column 3 of row 2. Core may insert extra padding from the
             # last nonempty row, even after these cells move to history.
             for j, row in enumerate(full):
-                if j >= 2 and not full[j - 1] and len(row) > w:
-                    padding = w - len(full[j - 2])
+                if j >= 2 and not full[j - 1] and len(row) > w and row.lstrip().startswith("above"):
+                    # More than one blank can separate the prior text
+                    # from the erase (12021). Check the exact padding.
+                    previous = next((v for v in reversed(full[: j - 1]) if v), "")
+                    padding = w - len(previous)
                     if padding > 0 and row.startswith(" " * (padding + 2) + "above"):
                         full[j] = row[padding:]
                         result = "core-padding"
@@ -213,9 +226,14 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
                     # Keep the physical wrap witness after it scrolls off
                     # screen. Zooming back with the cursor on the bottom
                     # confirms both servers pull that blank into view.
-                    continuations.update(
-                        a for a, b in itertools.pairwise(screen) if len(a) == w and not b
-                    )
+                    # Identical full-width strings can also occur in
+                    # unrelated history. Remember the dump index too.
+                    index = len(history)
+                    for a, b in itertools.pairwise(screen):
+                        if len(a) == w and not b:
+                            continuations.add((index, a))
+                        else:
+                            index += 1
                     result = "core-wrap"
                 elif (
                     op == "above"
@@ -227,17 +245,21 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
                     # With ED1 the empty first row is the continuation of
                     # the last history row, so it has no text in the dump.
                     history = dump[: 1 - h]
-                    first_continuation = history[-1]
+                    first_continuation = (len(history) - 1, history[-1])
                     result = "core-wrap"
                 elif op == "region":
                     result = "screen-only"
                 else:
                     raise AssertionError(("terminal.read suffix", dump[-h:], screen))
-            if any(row in continuations for row in history):
-                history = [
-                    item for row in history for item in ([row, ""] if row in continuations else [row])
-                ]
-                result = "core-wrap"
+            if continuations:
+                expanded = []
+                for entry in enumerate(history):
+                    expanded.append(entry[1])
+                    # Repeated ED1 keeps this blank on screen (12046).
+                    if entry in continuations and entry != first_continuation:
+                        expanded.append("")
+                        result = "core-wrap"
+                history = expanded
             if first_continuation is not None:
                 # This blank still belongs to the screen. Remember it
                 # for a subsequent shrink moving it into history. Seed
@@ -260,6 +282,27 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
         if actual == screen and cursor == target:
             break
         if time.monotonic() > deadline:
+            if (
+                tag == "H" and op == "alt" and attached_in_alt and not alternate
+                and older is not None and older.alt_attach is not None
+            ):
+                # 12044: grow by two, then narrow while still in alt. The
+                # missing blank exposes precisely the last replayed row.
+                old_w, old_h, rows = older.alt_attach
+                if (
+                    h == old_h + 2 and w < old_w
+                    and len(rows) > 1 and all(len(v) == old_w for v in rows[:-1])
+                    and 0 < len(rows[-1]) < w
+                    and full == ["".join(rows), *([""] * (2 * (old_h - 1))), "#", "", "#"]
+                    and screen == [""] * (old_h - 1) + ["#", "", "#"]
+                    and actual == [rows[-1], *screen[:-2], "#"]
+                    and target == (0, 0) and cursor == (0, 1)
+                ):
+                    n = s.log().count("Connected")
+                    raw(t, "\x02R")
+                    until(lambda n=n: s.log().count("Connected") > n, "reconnect after alt")
+                    until(lambda: viewport(t, h) == (screen, target), "trimmed alt restored")
+                    return "trimmed"
             if grew and actual == hard_screen and actual != screen and cursor == target:
                 n = s.log().count("Connected")
                 raw(t, "\x02R")
@@ -324,6 +367,58 @@ def start_fixture(s, tag):
             args={"data": command + "\r"},
         )
     until((s.root / "ready").exists, "fixture started")
+
+
+def wrap_boundaries(t, s, tag, args):
+    # At 80 columns these all look like physical row breaks. Widen to
+    # distinguish a wrap from a newline, including across empty rows.
+    a = "A" * 80
+    text = a + "Bbb\r\nC\r\nD\r\nE\r\nF"
+    region, top, bottom = "\033[2;6r", "\033[2;1H", "\033[6;1H"
+    up = [a, "C"] if tag == "R" else [a + "C"]
+    down = [a, "", "Bbb"] if tag == "R" else [a, "Bbb"]
+    moved = a + "Bbb" + region + bottom + "region\r\n" * 3
+    cases = [
+        ("write", text + top + "X", [a + "Xbb"]),
+        ("EL", text + top + "\033[K", [a + "C"]),
+        ("ED", text + top + "\033[J\033[3;1HC", [a + "C"]),
+        ("ECH", text + top + "\033[X", [a + " bb"]),
+        ("IL", text + region + top + "\033[L", down),
+        ("DL", text + region + top + "\033[M", up),
+        ("SU", text + region + "\033[S", up),
+        ("SD", text + region + "\033[T", down),
+        ("RI", text + region + top + "\033M", down),
+        ("RI-no-scroll", text + region + bottom + "\033M", [a + "Bbb"]),
+        ("IND", text + region + bottom + "\033D", [a + "C"]),
+        ("LF", text + region + bottom + "\n", [a + "C"]),
+        ("moved-blank", moved, [a, "region"]),
+        ("replay-blank", moved, [a, "region"]),
+    ]
+    for label, program, expected in cases:
+        t.resize(106, 28)
+        until(lambda: server_grid(s, tag) == (80, 24), "wrap grid")
+        emit(s, "\033c\033[3J" + program + "\033[r\033[10;1HEND\033[5n")
+        if label == "replay-blank":
+            # Move both halves into history, then reattach before reflow.
+            emit(s, "\033[24;1H\r\n\r\n\033[5n")
+            n = s.log().count("Connected")
+            raw(t, "\x02R")
+            until(lambda n=n: s.log().count("Connected") > n, "reconnected")
+            t.wait_for("Hseed" if tag == "H" else "Rseed")
+            if tag == "R":
+                raw(t, "\x021")
+            t.wait_for("END")
+        rows = 32 if label == "replay-blank" else 28
+        t.resize(146, rows)
+        until(lambda rows=rows: server_grid(s, tag) == (120, rows - 4), "wider grid")
+        try:
+            assert compare(t, s, tag, False) == "full"
+            actual = viewport(t, rows - 4)[0][: len(expected)]
+            assert actual == expected, (actual, expected)
+        except (AssertionError, TimeoutError) as exc:
+            t.screenshot(args.out / f"{tag}-wrap-{label}.png")
+            raise AssertionError(f"{tag} wrap-boundaries {label}: {exc}") from exc
+    print(f"{tag} wrap-boundaries full={len(cases)}", flush=True)
 
 
 def partially_filled(t, s, tag, args, *, combined=False):
@@ -678,6 +773,8 @@ def run(tag, number, args):
                 results = " ".join(f"{k}={v}" for k, v in phases.items())
                 print(f"{tag} fresh-wrap {results} screen-only=0 skipped=0", flush=True)
                 return
+            if number == -6:
+                return wrap_boundaries(t, s, tag, args)
             if number in (-5, -4):
                 return partially_filled(t, s, tag, args, combined=number == -5)
             alternate = False
@@ -910,7 +1007,7 @@ if __name__ == "__main__":
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             jobs = [pool.submit(extended, tag, args.seed or range(100), args) for tag in (args.tag or "HR")] if args.extended else [
                 pool.submit(run, tag, n, args)
-                for n in [-5, -4, -3, -2, *seeds, -1]
+                for n in [-6, -5, -4, -3, -2, *seeds, -1]
                 for tag in (args.tag or "HR")
             ]
             failed = False

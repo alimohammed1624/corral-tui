@@ -298,7 +298,7 @@ impl Demo {
             FocusReport(..) | Input(..) | Pointer(..) | AutomaticInput(..) => {
                 unreachable!("handled asynchronously")
             }
-            Visibility(_, None) => return Ok(vec![]),
+            Visibility(_, None) | DividerSpans(_) => return Ok(vec![]),
             Visibility(id, Some(size)) | Resize(id, size) => {
                 if let Some(s) = self.shells.get(&id) {
                     s.master.resize(dimensions(size))?;

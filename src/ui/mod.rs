@@ -37,12 +37,14 @@ pub struct Server {
     local_home: Option<String>,
     rename_limits: RenameLimits,
     native_paste: bool,
+    divider_mode: DividerMode,
+    divider_spans: Vec<(Id, u32)>,
     connection: Connection,
     sessions: Vec<Session>,
     duplicate_sessions: HashMap<Id, usize>,
     preferred: Option<Id>,
     loaded: bool,
-    pull_history_on_narrow_growth: bool,
+    terminal_quirks: TerminalQuirks,
     turns: HashMap<Id, u64>,
     version: Option<u64>,
     next_version: Option<u64>,
@@ -291,6 +293,7 @@ pub struct App {
     search: copy::Search,
     clicks: Option<(Id, Position, Instant, u8)>,
     drag: Option<Divider>,
+    drag_preview: Option<u16>,
     closing: HashSet<Id>,
     captures: Vec<Capture>,
     tree_start: usize,
@@ -303,9 +306,10 @@ impl App {
     pub fn for_backends(backends: &[Box<dyn Backend>], prefix: char, sidebar: u16) -> Self {
         let mut app = Self::new(backends.iter().map(|b| b.host()).collect(), prefix, sidebar);
         for (server, backend) in app.servers.iter_mut().zip(backends) {
-            server.pull_history_on_narrow_growth = backend.pull_history_on_narrow_growth();
+            server.terminal_quirks = backend.terminal_quirks();
             server.rename_limits = backend.rename_limits();
             server.native_paste = backend.native_paste();
+            server.divider_mode = backend.divider_mode();
         }
         app
     }
@@ -324,12 +328,14 @@ impl App {
                 local_home: None,
                 rename_limits: RenameLimits::default(),
                 native_paste: false,
+                divider_mode: DividerMode::Live,
+                divider_spans: vec![],
                 connection: Connection::Connecting,
                 sessions: vec![],
                 duplicate_sessions: HashMap::new(),
                 preferred: None,
                 loaded: false,
-                pull_history_on_narrow_growth: false,
+                terminal_quirks: TerminalQuirks::default(),
                 turns: HashMap::new(),
                 version: None,
                 next_version: None,
@@ -402,6 +408,7 @@ impl App {
             search: copy::Search::default(),
             clicks: None,
             drag: None,
+            drag_preview: None,
             closing: HashSet::new(),
             captures: vec![],
             tree_start: 0,
@@ -536,7 +543,7 @@ impl App {
         self.numbered = None;
         self.pending = false;
         self.legacy_guard = None;
-        self.drag = None;
+        self.cancel_drag("focus changed");
         self.overlay_keys.clear();
         self.focus_guard = Some(FocusGuard {
             interrupted_prefix,
@@ -615,7 +622,7 @@ impl App {
         }
     }
     fn set_selection(&mut self, server: usize, id: Option<Id>, explicit: bool) {
-        self.drag = None;
+        self.cancel_drag("selection changed");
         self.reveal_selection = true;
         self.initial_selection &= !explicit && id.is_none();
         self.position.user_position |= explicit;
@@ -724,12 +731,13 @@ impl App {
                         self.captures.clear();
                         self.cancel_selection();
                         self.pending_focus = None;
-                        self.drag = None;
+                        self.cancel_drag("connection lost");
                         self.forwarded.clear();
                     }
                     self.servers[i].restore = None;
                     self.disconnected(i);
                     self.servers[i].problem = None;
+                    self.servers[i].divider_spans.clear();
                     self.servers[i].limits.clear();
                     self.servers[i].loaded = false;
                     self.servers[i].turns.clear();
@@ -808,6 +816,14 @@ impl App {
             }
             Event::Limits(limits) => {
                 self.servers[i].limits = limits;
+                if self.active == i
+                    && self
+                        .drag
+                        .as_ref()
+                        .is_some_and(|d| !self.servers[i].allows(&d.id, Cap::DIVIDER))
+                {
+                    self.cancel_drag("fixed divider");
+                }
                 if i == self.active
                     && let Overlay::Confirm(prompt) = &self.overlay
                 {
@@ -857,8 +873,6 @@ impl App {
                     && self.attached.contains_key(&id)
                     && let Some(screen) = self.screens.get_mut(&id)
                 {
-                    screen.pull_history_on_narrow_growth =
-                        self.servers[i].pull_history_on_narrow_growth;
                     screen.resize(size);
                     if self.focus.as_ref() == Some(&id)
                         && let Overlay::Copy(view) = &mut self.overlay
@@ -883,6 +897,7 @@ impl App {
                 if self.attached.contains_key(&id)
                     && let Some(screen) = self.screens.get_mut(&id)
                 {
+                    screen.quirks = self.servers[i].terminal_quirks;
                     let reply = screen.apply(out);
                     if !reply.is_empty()
                         && !self.route.stale.contains_key(&id)
@@ -923,7 +938,7 @@ impl App {
                         self.pending_focus = None;
                         self.forwarded.clear();
                         self.captures.clear();
-                        self.drag = None;
+                        self.cancel_drag("pane replaced");
                         if !new.exited && matches!(self.overlay, Overlay::Copy(..)) {
                             self.cancel_overlay("Selected program was replaced");
                         }
@@ -964,6 +979,30 @@ impl App {
                         _ => {}
                     }
                 }
+                if i == self.active
+                    && let Some(d) = &self.drag
+                    && let Some(focus) = &self.focus
+                {
+                    let valid = sessions
+                        .iter()
+                        .flat_map(|s| &s.tabs)
+                        .find(|t| t.root.panes().iter().any(|p| &p.id == focus))
+                        .is_some_and(|t| {
+                            let layout = Tiles::new(&t.root, self.body, focus, false);
+                            layout.panes.iter().map(|(id, _)| id).eq(self
+                                .tiles
+                                .panes
+                                .iter()
+                                .map(|(id, _)| id))
+                                && layout
+                                    .dividers
+                                    .iter()
+                                    .any(|n| n.id == d.id && n.area == d.area && n.axis == d.axis)
+                        });
+                    if !valid {
+                        self.cancel_drag("layout changed");
+                    }
+                }
                 let server = &mut self.servers[i];
                 let previous = std::mem::take(&mut server.sessions);
                 let prev: HashSet<_> = previous
@@ -993,30 +1032,6 @@ impl App {
                         false
                     }
                 });
-                if i == self.active
-                    && let Some(d) = &self.drag
-                    && let Some(focus) = &self.focus
-                {
-                    let valid = sessions
-                        .iter()
-                        .flat_map(|s| &s.tabs)
-                        .find(|t| t.root.panes().iter().any(|p| &p.id == focus))
-                        .is_some_and(|t| {
-                            let layout = Tiles::new(&t.root, self.body, focus, false);
-                            layout.panes.iter().map(|(id, _)| id).eq(self
-                                .tiles
-                                .panes
-                                .iter()
-                                .map(|(id, _)| id))
-                                && layout
-                                    .dividers
-                                    .iter()
-                                    .any(|n| n.id == d.id && n.area == d.area && n.axis == d.axis)
-                        });
-                    if !valid {
-                        self.drag = None;
-                    }
-                }
                 self.zoomed.retain(|id| {
                     id.backend != server.host.id
                         || sessions
@@ -1292,7 +1307,7 @@ impl App {
             self.release_pointer();
             self.forwarded.clear();
             self.pending = false;
-            self.drag = None;
+            self.cancel_drag(reason);
             self.overlay_keys.clear();
             self.presented = false;
             self.popup_offset = 0;
@@ -1440,7 +1455,7 @@ impl App {
             K::Char('v') => K::Char('%'),
             other => other,
         };
-        self.drag = None;
+        self.cancel_drag("keyboard command");
         self.presented = false;
         self.popup_offset = 0;
         self.overlay_keys.clear();
@@ -1889,6 +1904,11 @@ impl App {
             }
         }
     }
+    fn cancel_drag(&mut self, reason: &str) {
+        if self.drag.take().is_some() {
+            self.notice(&format!("Resize cancelled · {reason}"));
+        }
+    }
     fn mouse(&mut self, event: MouseEvent) {
         if self.selection_drag.is_some() && matches!(event.kind, M::Down(_)) {
             self.cancel_selection();
@@ -1956,14 +1976,31 @@ impl App {
             };
             return;
         }
-        if let Some(d) = self.drag.clone() {
-            if matches!(event.kind, M::Drag(_) | M::Up(_)) {
-                self.request(Cap::DIVIDER, Request::Divider(d.id.clone(), d.ratio(x, y)))
+        if let Some(d) = &self.drag {
+            // Only the captured button can move or finish this drag. A
+            // batched hover report or a secondary button is unrelated.
+            if matches!(
+                event.kind,
+                M::Drag(MouseButton::Left) | M::Up(MouseButton::Left)
+            ) {
+                let ratio = d.ratio(x, y);
+                if matches!(event.kind, M::Drag(_))
+                    && self.servers[self.active].divider_mode != DividerMode::Live
+                {
+                    self.drag_preview = Some(ratio);
+                    return;
+                }
+                let request = Request::Divider(d.id.clone(), ratio);
+                if matches!(event.kind, M::Up(_)) {
+                    self.drag = None;
+                }
+                self.request(Cap::DIVIDER, request);
+                return;
             }
-            if !matches!(event.kind, M::Drag(_)) {
-                self.drag = None
+            if !matches!(event.kind, M::Down(MouseButton::Left)) {
+                return;
             }
-            return;
+            self.cancel_drag("new press");
         }
         if matches!(event.kind, M::Down(MouseButton::Left)) {
             if let Some((_, i, id)) = self.links.iter().find(|(r, _, _)| r.contains(pos)) {
@@ -1978,6 +2015,7 @@ impl App {
                 .find(|d| d.hit.contains(pos))
             {
                 if self.servers[self.active].allows(&d.id, Cap::DIVIDER) {
+                    self.drag_preview = None;
                     self.drag = Some(d.clone());
                 } else {
                     self.refused(Cap::DIVIDER);
@@ -2441,7 +2479,7 @@ impl App {
             }
             Input::FocusLost => {
                 self.cancel_selection();
-                self.drag = None;
+                self.cancel_drag("window lost focus");
                 self.foreground = false;
                 self.release_held();
                 self.focus_event(false);
@@ -2451,7 +2489,7 @@ impl App {
                 self.presented = false;
                 self.release_pointer();
                 self.reveal_selection = true;
-                self.drag = None;
+                self.cancel_drag("window resized");
             }
         }
     }

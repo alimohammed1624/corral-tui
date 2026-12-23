@@ -969,6 +969,75 @@ finally:
     s.api("block.close", session_id=s.sid, block_id=split["block_ids"][0])
 
 
+def drag_burst(t, end):
+    """Keep the mouse down until kitty has delivered the press at the divider.
+
+    A single xdotool warp/press/move burst on window entry can report even
+    the first SGR button-down at the final position under load.
+    """
+    w, h = t.cell
+    divider = t.screen().splitlines()[1].index("┐┌") + 1
+    t._x("mousemove", "--window", t.window, divider*w, 7*h, "mousedown", "1")
+    try:
+        t.wait_for("Resizing split")
+        args = []
+        for x in range(end-20, end+1):
+            args += ["mousemove", "--window", t.window, x*w, 7*h]
+        t._x(*args, "mouseup", "1")
+    except BaseException:
+        t._x("mouseup", "1")
+        raise
+
+
+def rex_drag(s):
+    with Terminal(s.corral("--backend", "rex"), cols=150, rows=32) as t:
+        t.wait_for("HISTORYEND")
+        prefix(t, "shift+5")
+        t.wait_for("┐┌")
+        drag_burst(t, 109)
+
+        def split():
+            return s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["layout"]["split"]
+
+        until(lambda: abs(split()["ratio"] - 85/126) < .002, "final Rex drag position")
+        t.settle()
+        assert abs(t.screen().splitlines()[1].index("┐┌") + 1 - 109) <= 1
+        assert abs(split()["ratio"] - 85/126) < .002
+        shot(t, "R-drag")
+        detach(t)
+
+
+def drag_feedback(s):
+    """The guide is local even across a long pause. A lost focus cancels it."""
+    for tag in "HR":
+        def layout():
+            if tag == "H":
+                return s.hc("doc.get", name="herdr-app")["version"]
+            return s.api("session.view", session_id=s.sid)["windows"][0]["layers"][0]["layout"]
+
+        with Terminal(s.corral("--backend", backend(tag)), cols=150, rows=32) as t:
+            t.wait_for("HISTORYEND")
+            prefix(t, "shift+5")
+            t.wait_for("┐┌")
+            w, h = t.cell
+            before = layout()
+            edge = t.screen().splitlines()[1].index("┐┌") + 1
+            t._x("mousemove", "--window", t.window, edge*w, 7*h, "mousedown", "1")
+            try:
+                t.wait_for("Resizing split")
+                t._x("mousemove", "--window", t.window, (edge+16)*w, 7*h)
+                shot(t, tag + "-preview")
+                assert layout() == before
+                t._x("windowfocus", "0")
+                t.wait_for("Resize cancelled · window lost focus")
+            finally:
+                t._x("mouseup", "1")
+                t._x("windowfocus", "--sync", t.window)
+            shot(t, tag + "-cancelled")
+            assert layout() == before
+            detach(t)
+
+
 def desktop_changes(t, s):
     print("desktop conflicts, sizes and diagnostics", flush=True)
     switch(t, "Hseed")
@@ -1065,21 +1134,18 @@ def desktop_changes(t, s):
     def widths():
         return {b["address"]: b["cols"] for b in s.hc("terminal.list")["terminals"]}
 
-    w, h = t.cell
+    w, _ = t.cell
     until(lambda: abs(widths()["t1"] + 2 - 400/w) < 2 and widths()["t3"] > 30, "pixel shares")
     shot(t, "H-pixel")
     version = s.hc("doc.get", name="herdr-app")["version"]
-    divider = t.screen().splitlines()[1].index("┐┌") + 1
-    args = ["mousemove", "--window", t.window, divider*w, 7*h, "mousedown", "1"]
-    for x in range(66, 87):
-        args += ["mousemove", "--window", t.window, x*w, 7*h]
-    t._x(*args, "mouseup", "1")
+    drag_burst(t, 86)
     until(lambda: s.hc("doc.get", name="herdr-app")["version"] > version, "one drag edit")
     time.sleep(.2)
     edited = s.hc("doc.get", name="herdr-app")
     assert edited["version"] == version + 1, edited
     sized = edited["value"]["spaces"][0]["tabs"][0]["root"]["children"]
     assert abs(sized[0]["size"]["px"] - 62*w) < 2*w and sized[1]["size"]["weight"] == 2, sized
+    until(lambda: abs(t.screen().splitlines()[1].index("┐┌") + 1 - 86) <= 1, "final core drag position")
     t.resize(60, 7)
     time.sleep(.35)
     assert min(widths().values()) >= 12, widths()
@@ -2929,7 +2995,7 @@ def main():
         outer_effects, agent_h, agent_r,
         frozen_rex, frozen, owner_redraw, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
         split_h, split_r, pressure_h, pressure_r,
-        focus_cases, rapid_cases, input_cases, edits, close_on_exit,
+        focus_cases, rapid_cases, input_cases, edits, rex_drag, drag_feedback, close_on_exit,
         nvim_focus, first_focus_loss, close_churn, unknown_containers, rex_close_tab, rex_close_session, named_agents,
         incarnations, colors, snapshot_links_and_crop, stream_loss, creation_tokens, layered, two_creators,
     ] if args.regressions else [live, mutations, recovery]
