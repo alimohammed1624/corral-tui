@@ -73,21 +73,33 @@ impl EventListener for Listener {
 // Alacritty exposes its history size but not margin changes, alternate-buffer
 // clears or individual scroll operations. Stop at those VT boundaries so we
 // can use the real cursor immediately before dispatching the final byte.
+mod vt;
+#[derive(Clone, Copy)]
 enum Effect {
-    Modes { reverse: Option<bool>, switch: bool },
+    Modes {
+        reverse: Option<bool>,
+        origin_reset: bool,
+        switch: Option<(u16, bool)>,
+    },
     ReverseQuery,
     SoftReset,
     Color,
     CellPixels,
-    Intensity(Flags),
+    Attributes(Flags, bool, Option<bool>),
+    Save(bool),
+    Charset(usize, bool),
+    Shift(usize),
+    Insert,
+    Edit(char, usize),
+    Relative(char, i32),
+    TabMove(usize),
     Tab,
     Index,
     ReverseIndex,
     Scroll(i32),
     Lines(i32),
     Margins(i32, i32),
-    ClearAbove,
-    Erase,
+    Erase(char, u16, bool),
     Clear,
     ClearHistory,
     Reset,
@@ -106,15 +118,25 @@ impl vte::Perform for Observe {
             self.0 = Some(Effect::Tab);
         } else if matches!(b, 10..=12) {
             self.0 = Some(Effect::Index)
+        } else if matches!(b, 14 | 15) {
+            self.0 = Some(Effect::Shift(usize::from(b == 14)))
         }
     }
     fn esc_dispatch(&mut self, intermediate: &[u8], ignore: bool, b: u8) {
+        if !ignore && matches!(intermediate, b"(" | b")") && matches!(b, b'A' | b'B' | b'0') {
+            self.0 = Some(Effect::Charset(
+                usize::from(intermediate == b")"),
+                b == b'A',
+            ));
+            return;
+        }
         if ignore || !intermediate.is_empty() {
             return;
         }
         self.0 = match b {
             b'D' | b'E' => Some(Effect::Index),
             b'M' => Some(Effect::ReverseIndex),
+            b'7' | b'8' => Some(Effect::Save(b == b'7')),
             b'c' => Some(Effect::Reset),
             _ => None,
         };
@@ -134,21 +156,35 @@ impl vte::Perform for Observe {
             self.0 = Some(Effect::ReverseQuery);
         } else if intermediate == b"?" && matches!(c, 'h' | 'l') {
             self.0 = Some(Effect::Modes {
+                origin_reset: c == 'l' && params.iter().any(|p| p == [6]),
                 reverse: params.iter().any(|n| n == [5]).then_some(c == 'h'),
-                switch: params.iter().any(|n| matches!(n, [47 | 1047 | 1049])),
+                switch: params
+                    .iter()
+                    .find(|n| matches!(*n, [47 | 1047 | 1048 | 1049]))
+                    .map(|n| (n[0], c == 'h')),
             });
         }
-        if !intermediate.is_empty() {
+        let private = intermediate == b"?" && matches!(c, 'J' | 'K');
+        if !intermediate.is_empty() && !private {
             return;
         }
-        if c == 'm' && params.iter().any(|v| matches!(v, [221 | 222])) {
+        if c == 'm' && params.iter().any(|v| matches!(v, [21 | 221 | 222])) {
             let mut clear = Flags::empty();
+            let mut double = false;
+            let mut bold = None;
             let mut args = params.iter();
             while let Some(arg) = args.next() {
                 match arg {
-                    [221] => clear.insert(Flags::BOLD),
+                    [21] => double = true,
+                    [0] => {
+                        bold = Some(false);
+                        double = false;
+                    }
+                    [22] => bold = Some(false),
+                    [24] | [4, ..] => double = false,
+                    [221] => bold = Some(false),
                     [222] => clear.insert(Flags::DIM),
-                    [1] => clear.remove(Flags::BOLD),
+                    [1] => bold = Some(true),
                     [2] => clear.remove(Flags::DIM),
                     [38 | 48 | 58] => {
                         let count = match args.next() {
@@ -163,16 +199,24 @@ impl vte::Perform for Observe {
                     _ => {}
                 }
             }
-            self.0 = Some(Effect::Intensity(clear));
+            self.0 = Some(Effect::Attributes(clear, double, bold));
             return;
         }
         let mut fields = params.iter().map(|f| i32::from(f[0]));
         let n = fields.next().unwrap_or(0);
         self.0 = match c {
+            'h' if params.iter().any(|p| p == [4]) => Some(Effect::Insert),
             't' if n == 16 => Some(Effect::CellPixels),
-            'K' => Some(Effect::Erase),
-            'J' if n == 0 => Some(Effect::Erase),
-            'J' if n == 1 => Some(Effect::ClearAbove),
+            'K' if n <= 2 => Some(Effect::Erase(c, n as u16, private)),
+            'J' if n <= 1 => Some(Effect::Erase(c, n as u16, private)),
+            'P' | '@' | 'X' => Some(Effect::Edit(c, n.max(1) as usize)),
+            's' | 'u' => Some(Effect::Save(c == 's')),
+            'I' | 'Z' => Some(Effect::TabMove(if c == 'Z' {
+                n.max(1) as usize
+            } else {
+                0
+            })),
+            'A' | 'B' | 'e' | 'E' | 'F' | 'G' | '`' => Some(Effect::Relative(c, n.max(1))),
             'J' if n == 2 => Some(Effect::Clear),
             'J' if n == 3 => Some(Effect::ClearHistory),
             'r' => Some(Effect::Margins(n.max(1) - 1, fields.next().unwrap_or(0))),
@@ -270,12 +314,44 @@ const _: () = assert!(!Flags::all().intersects(VIRTUAL_BLANK));
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CopyView {
     pub row: u16,
+    pub column: u16,
+    pub line_mode: bool,
+    // Direction remains significant when reflow joins two rows.
+    pub reverse: bool,
     pub offscreen: i32,
     pub anchor: Option<i32>,
     // A previously whole row can occupy part of a row after reflow.
     pub columns: Option<(u16, u16)>,
 }
+impl CopyView {
+    pub fn location(self, offset: usize) -> i32 {
+        i32::from(self.row) + self.offscreen - offset as i32
+    }
+    pub fn mark(&mut self, offset: usize, line: bool) {
+        self.anchor = Some(self.location(offset));
+        self.line_mode = line;
+        self.reverse = false;
+        self.columns = (!line).then_some((self.column, self.column));
+    }
+    pub fn extend(&mut self, offset: usize) {
+        let Some(anchor) = self.anchor else { return };
+        let row = self.location(offset);
+        if self.line_mode {
+            self.columns = None;
+            self.reverse = row < anchor;
+        } else if let Some((left, right)) = self.columns {
+            let fixed = if self.reverse { right } else { left };
+            self.reverse = (row, self.column) < (anchor, fixed);
+            self.columns = Some(if self.reverse {
+                (self.column, fixed)
+            } else {
+                (fixed, self.column)
+            });
+        }
+    }
+}
 pub struct Screen {
+    vt: vt::State,
     palette: Palette,
     reverse: bool,
     term: Term<Listener>,
@@ -311,6 +387,12 @@ impl Screen {
         let size = bounded(size);
         let events = Listener::default();
         let config = Config {
+            // HollowBlock is not a DECSCUSR choice. Use it to distinguish
+            // the user's default from a program's explicit block request.
+            default_cursor_style: vte::ansi::CursorStyle {
+                shape: CursorShape::HollowBlock,
+                blinking: false,
+            },
             kitty_keyboard: true,
             osc52: Osc52::Disabled,
             scrolling_history: HISTORY,
@@ -319,6 +401,7 @@ impl Screen {
         Self {
             palette,
             reverse: false,
+            vt: vt::State::default(),
             term: Term::new(config, &size, events.clone()),
             parser: Processor::new(),
             events,
@@ -594,7 +677,7 @@ impl Screen {
             row,
             anchor,
             offscreen,
-            columns: _,
+            ..
         } = view;
         let cursor = i32::from(*row) + *offscreen - self.offset() as i32;
         let mark = anchor.unwrap_or(cursor);
@@ -670,6 +753,9 @@ impl Screen {
             anchor,
             offscreen,
             columns,
+            column,
+            reverse,
+            ..
         } = view;
         let cursor = i32::from(*row) + *offscreen - self.offset() as i32;
         let top = self.term.topmost_line().0;
@@ -682,11 +768,14 @@ impl Screen {
             return false;
         };
 
-        // A selection covers entire rows, including any new wrap at the end.
+        // Project both inclusive endpoints, excluding virtual wrap padding.
         if anchor.is_some() {
             let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
             from.1 += usize::from(left);
             to.1 += self.copy_end(cursor.max(mark), right);
+        } else {
+            from.1 += usize::from(*column);
+            to = from;
         }
         self.resize(size);
         let after = self.reflow_map();
@@ -718,13 +807,15 @@ impl Screen {
         if from > to {
             // Just the padding before a wide glyph. The two boundaries
             // can project onto different rows, but contain no source cell.
+            *column = left.min(self.size.cols - 1);
             *columns = Some((1, 0));
             *anchor = Some(a);
             self.track_endpoint(a, row, offscreen);
             return true;
         }
         *columns = anchor.map(|_| (left, right.min(self.size.cols - 1)));
-        let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
+        *column = (if *reverse { left } else { right }).min(self.size.cols - 1);
+        let (target, other) = if *reverse { (a, b) } else { (b, a) };
         *anchor = anchor.map(|_| other);
         self.track_endpoint(target, row, offscreen);
         true
@@ -782,6 +873,7 @@ impl Screen {
             CursorShape::Underline => Shape::Underline,
             CursorShape::Beam => Shape::Bar,
             CursorShape::Hidden => return None,
+            CursorShape::HollowBlock => Shape::Default,
             _ => Shape::Block,
         };
         Some(Cursor {
@@ -907,11 +999,24 @@ impl Screen {
         true
     }
     fn process(&mut self, bytes: &[u8]) {
-        for line in bytes.split_inclusive(|b| matches!(b, 9..=12)) {
+        for line in bytes.split_inclusive(|b| matches!(b, 9..=15)) {
             let mut rest = line;
             while !rest.is_empty() {
                 let mut observe = Observe::default();
-                let n = self.observer.advance_until_terminated(&mut observe, rest);
+                let insert = self.term.mode().contains(Mode::INSERT);
+                let limit = if insert && rest[0].is_ascii() {
+                    // Check each inserted glyph before Alacritty shifts the row.
+                    1
+                } else if self.vt.uk_active() {
+                    rest.iter()
+                        .position(|&b| b == b'#')
+                        .map_or(rest.len(), |i| i + 1)
+                } else {
+                    rest.len()
+                };
+                let n = self
+                    .observer
+                    .advance_until_terminated(&mut observe, &rest[..limit]);
                 let (chunk, tail) = rest.split_at(n);
                 rest = tail;
                 if let Some(c) = observe.1
@@ -927,6 +1032,10 @@ impl Screen {
                         }
                         continue;
                     }
+                }
+                if insert && let Some(width) = observe.1.and_then(|c| c.width()).filter(|n| *n > 0)
+                {
+                    self.prepare_insert(width);
                 }
                 if let Some(effect) = observe.0 {
                     self.text(&chunk[..n - 1]);
@@ -968,6 +1077,7 @@ impl Screen {
                         }
                     }
                     if matches!(effect, Effect::Clear) {
+                        self.term.grid_mut().cursor.input_needs_wrap = false;
                         // ED 2 erases the page in both servers. Alacritty's
                         // default also pushes at least one row to history.
                         self.parser.advance(&mut self.term, b"\x18");
@@ -978,7 +1088,7 @@ impl Screen {
                             .take()
                             .filter(|s| !s.intersects_range(Line(0)..));
                     } else {
-                        self.parser.advance(&mut self.term, &chunk[n - 1..]);
+                        self.dispatch(effect, &chunk[n - 1..]);
                     }
                     if matches!(
                         effect,
@@ -998,7 +1108,7 @@ impl Screen {
                                 .remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
                         }
                     }
-                    if matches!(effect, Effect::Erase)
+                    if matches!(effect, Effect::Erase(..))
                         && self.term.grid()[point.line].line_length().0 == 0
                     {
                         self.term.grid_mut()[point.line][Column(0)]
@@ -1021,6 +1131,9 @@ impl Screen {
                         }
                     }
                     self.placement_effect(effect, before, alt);
+                } else if self.vt.uk_active() && observe.1 == Some('#') && chunk.ends_with(b"#") {
+                    self.text(&chunk[..n - 1]);
+                    self.text("£".as_bytes());
                 } else {
                     self.text(chunk);
                 }
@@ -1064,15 +1177,26 @@ impl Screen {
         let top = self.margins.start;
         let rows = i32::from(self.size.rows);
         match effect {
-            Effect::Modes { reverse, switch } => {
+            Effect::Modes {
+                reverse,
+                switch,
+                origin_reset,
+            } => {
+                if origin_reset {
+                    self.term.grid_mut().cursor.point = Point::default();
+                    self.term.grid_mut().cursor.input_needs_wrap = false;
+                }
                 if let Some(value) = reverse {
                     self.reverse = value;
                 }
-                if switch && alt != self.modes().alternate {
+                if switch.is_some() && alt != self.modes().alternate {
                     if alt {
                         self.graphics = self.primary.take().unwrap_or_default()
                     } else {
-                        self.primary = Some(std::mem::take(&mut self.graphics))
+                        self.primary = Some(std::mem::replace(
+                            &mut self.graphics,
+                            self.vt.images.take().unwrap_or_default(),
+                        ))
                     }
                 }
             }
@@ -1100,20 +1224,21 @@ impl Screen {
             }
             Effect::SoftReset => {
                 // DECSTR preserves the page and physical cursor position.
-                let point = self.term.grid().cursor.point;
+                let cursor = self.term.grid().cursor.clone();
+                self.vt.reset_cursor();
                 self.reverse = false;
                 self.margins = 0..rows;
                 self.parser.advance(&mut self.term,b"\x1b[?1;6;1000;1002;1003;1004;1005;1006;2004l\x1b[?7;25h\x1b[4;20l\x1b>\x1b[r\x1b[0 q\x1b(B\x0f");
                 let grid = self.term.grid_mut();
                 grid.cursor.template = Default::default();
-                grid.cursor.point = point;
+                grid.cursor.point = cursor.point;
+                grid.cursor.input_needs_wrap = cursor.input_needs_wrap;
                 grid.saved_cursor = Default::default();
             }
             Effect::CellPixels => self.events.send_event(VtEvent::PtyWrite(format!(
                 "\x1b[6;{};{}t",
                 self.size.cell_height, self.size.cell_width
             ))),
-            Effect::Intensity(clear) => self.term.grid_mut().cursor.template.flags.remove(clear),
             Effect::Index if y + 1 == self.margins.end => self.scroll_images(top, 1),
             Effect::ReverseIndex if y == top => self.scroll_images(top, -1),
             Effect::Lines(n) if self.margins.contains(&y) => self.scroll_images(y, n),
@@ -1125,10 +1250,11 @@ impl Screen {
                 }
             }
             // Alacritty 0.26 skips row zero for ED 1 from row one.
-            Effect::ClearAbove if y == 1 => self.term.grid_mut().reset_region(..Line(1)),
+            Effect::Erase('J', 1, _) if y == 1 => self.term.grid_mut().reset_region(..Line(1)),
             Effect::Clear => self.graphics.clear_screen(alt),
             Effect::ClearHistory => self.graphics.clear_history(),
             Effect::Reset => {
+                self.vt = vt::State::default();
                 self.reverse = false;
                 self.graphics = Graphics::default();
                 self.primary = None;
@@ -1196,6 +1322,7 @@ impl Screen {
     /// Return terminal replies for live data only. Never answer historical queries.
     pub fn apply(&mut self, output: Output) -> Vec<u8> {
         let live = matches!(output, Output::Live(_));
+        let replay_bell = matches!(output, Output::Replay(_)).then_some(self.bell);
         let mut reply = vec![];
         match output {
             Output::Reset(size) => {
@@ -1247,14 +1374,19 @@ impl Screen {
             }
         }
         reply.extend(self.drain());
+        if let Some(bell) = replay_bell {
+            self.bell = bell;
+        }
         if live { reply } else { vec![] }
     }
     fn finish_frame(&mut self) -> Vec<u8> {
         let mut reply = vec![];
         if let Some(p) = self.pending.take() {
+            let bell = self.bell;
             self.process_frame(&p.data, &mut reply);
             reply.extend(self.drain());
             if !p.live {
+                self.bell = bell;
                 reply.clear();
             }
         }
@@ -1335,27 +1467,7 @@ impl Screen {
         let line = Line(i32::from(y) - self.offset() as i32);
         let cell = &self.term.grid()[line][Column(x as usize)];
         let link = cell.hyperlink()?;
-        let uri = link.uri();
-        if uri.len() > 2048
-            || uri.chars().any(|c| {
-                !crate::printable(c) || c.is_whitespace() || matches!(c, '\\' | '\u{10eeee}')
-            })
-        {
-            return None;
-        }
-        let authority = uri
-            .strip_prefix("https://")
-            .or_else(|| uri.strip_prefix("http://"))?
-            .split(['/', '?', '#'])
-            .next()?;
-        if authority.is_empty()
-            || authority.contains('@')
-            || !authority
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-        {
-            return None;
-        }
+        corral_rex::safe_uri(link.uri().as_bytes())?;
         Some(link)
     }
     pub fn underline(&self, x: u16, y: u16) -> u8 {
@@ -1484,13 +1596,29 @@ impl Screen {
         let max = i32::from(self.size.rows - 1);
         let start = a.min(b).clamp(min, max);
         let end = a.max(b).clamp(min, max);
+        let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
         if self.snapshot.is_some() {
             return (start.max(0)..=end)
-                .map(|y| self.line(y as u16))
+                .map(|y| {
+                    let mut result = String::new();
+                    let mut x = 0;
+                    while x < self.size.cols && (y != end || x <= right) {
+                        let cell = self.cell(x, y as u16, false);
+                        let width = cell_width(&cell.text).max(1) as u16;
+                        if y != start || x + width > left {
+                            result.push_str(if cell.text.is_empty() {
+                                " "
+                            } else {
+                                &cell.text
+                            });
+                        }
+                        x += width;
+                    }
+                    result.trim_end_matches(' ').to_owned()
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
         }
-        let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
         if start == end && left > right {
             return String::new();
         }

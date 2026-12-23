@@ -166,20 +166,36 @@ impl Key {
                     actual.to_ascii_lowercase()
                 }
             } else if !shift
+                && !matches!(
+                    actual,
+                    '&' | '"' | '-' | '[' | ']' | '|' | '%' | '$' | '!' | ',' | '?'
+                )
                 && let Some(d @ '0'..='9') = self.base
                 && "&é\"'(-è_çà"
                     .chars()
                     .nth((d.to_digit(10).unwrap() as usize + 9) % 10)
                     == Some(c)
             {
-                // AZERTY digit row. Pressing Shift produces the digit itself.
+                // Only fall back to an AZERTY digit if its symbol has no command.
                 d
             } else if let Some(base) = self.base
-                && (!actual.is_ascii() && !matches!(actual,'\u{00c0}'..='\u{024f}')
-                    // Russian comma shares the physical Shift+/ shortcut.
-                    || (c,actual,base)==('.',',','/'))
+                && !actual.is_ascii()
+                && !matches!(actual, '\u{00c0}'..='\u{024f}')
             {
                 if shift { shifted_base(base) } else { base }
+            } else if !self.enhanced
+                && let Some(i) = "йцукенгшщзхъфывапролджэячсмитьбю"
+                    .chars()
+                    .position(|v| Some(v) == actual.to_lowercase().next())
+            {
+                // Legacy tmux has no Kitty base-key field. Map Russian
+                // letters only in shortcut context, never when inserting.
+                let base = "qwertyuiop[]asdfghjkl;'zxcvbnm,.".as_bytes()[i] as char;
+                if actual.is_uppercase() {
+                    shifted_base(base)
+                } else {
+                    base
+                }
             } else {
                 actual
             };

@@ -221,7 +221,7 @@ def actions():
         launch(t, ["python3", str(HERE), "--fixture", str(dest)])
         t.wait_for("READY-keys-")
         t._run("setxkbmap", "-layout", "ru")
-        t.key("ctrl+Cyrillic_i", "shift+61")
+        t.key("ctrl+Cyrillic_i", "shift+16")
         t.wait_for("Help")
         t.key("Escape")
         t.key("ctrl+Cyrillic_i", "Cyrillic_che")
@@ -379,14 +379,150 @@ def shortcuts():
             t.wait_for("Help")
             t.screenshot(OUT / f"help-{layout}.png")
             t.key("Escape")
-        # AZERTY number row switches tabs with either modifier state.
-        for shift in ("", "shift+"):
-            for key, marker in [("10", "FIRST"), ("11", "SECOND")]:
-                t.key("ctrl+b", shift + key)
-                t._remote("send-text", "--bracketed-paste=disable", "--", f"echo {marker}-$((2+3))\r")
-                t.wait_for(marker + "-5")
-                assert "Close tab?" not in t.screen()
+        # The unshifted ampersand always means close tab, never tab 1.
+        t.key("ctrl+b", "10")
+        t.wait_for("Close tab?")
+        t.key("n")
+        for key, marker in [("10", "FIRST"), ("11", "SECOND")]:
+            t.key("ctrl+b", "shift+" + key)
+            t._remote("send-text", "--bracketed-paste=disable", "--", f"echo {marker}-$((2+3))\r")
+            t.wait_for(marker + "-5")
+            assert "Close tab?" not in t.screen()
         print("German, Spanish, French shortcuts and Caps Lock passed", flush=True)
+
+
+def command_layout(layout, nested):
+    """Exercise command resolution with physical X keycodes, including AltGr."""
+    tmux = ["tmux", "-L", f"corral-core-{os.getpid()}", "-f", "/dev/null"]
+    demo = ["sh", "-c", '"$@"; echo DETACHED; "$@"; echo QUITDONE; sleep 10', "sh", BINARY, "--demo"]
+    command = [*tmux, "new-session", *demo] if nested else demo
+    tag = layout + ("-tmux" if nested else "-kitty")
+    with Terminal(command, cols=128, rows=34, env={"CORRAL_NO_UPDATE_CHECK": "1"}) as t:
+        last = "start"
+        try:
+            t.wait_for("@demo")
+            if nested:
+                t._run(*tmux, "set-option", "-g", "prefix", "C-a")
+            t._run("setxkbmap", "-layout", layout)
+            keymap = {}
+            for line in t._run("xmodmap", "-pke").decode().splitlines():
+                code, syms = line.split("=", 1)
+                levels = syms.split()
+                for nth, prefix in [(0, ""), (1, "shift+"), (4, "108+"), (5, "108+shift+")]:
+                    if nth < len(levels):
+                        keymap.setdefault(levels[nth], prefix + code.split()[1])
+            if layout == "ru":
+                # Legacy terminals transmit Cyrillic letters without base key metadata.
+                for first, row in [(24, "qwertyuiop"), (38, "asdfghjkl"), (52, "zxcvbnm")]:
+                    for index, ch in enumerate(row):
+                        keymap[ch] = str(first + index)
+                        keymap[ch.upper()] = "shift+" + str(first + index)
+
+            def command(name):
+                nonlocal last
+                last = name
+                t.key("ctrl+" + keymap["b"], keymap.get(name, name))
+
+            def dismiss():
+                # Keep a standalone Escape separate from the next prefix in tmux.
+                t.key("Escape")
+                if nested:
+                    time.sleep(0.09)
+
+            def check(name, marker):
+                command(name)
+                t.wait_for(marker, timeout=3)
+                if name in ("r", "w", "ampersand", "question") and layout == "fr":
+                    t.screenshot(OUT / f"{tag}-{name}.png")
+                dismiss()
+
+            def focus(tab, pane):
+                check("r", f"Rename tab {tab} · pane {pane}")
+
+            for name, marker in [
+                ("question", "Help"),
+                ("F1", "Help"),
+                ("w", "Switch"),
+                ("s", "Switch"),
+                ("f", "Switch"),
+                ("comma", "Rename tab 1"),
+                ("t", "Rename tab 1"),
+                ("S", "Rename Demo / session"),
+                ("T", "Close tab?"),
+                ("x", "Close pane?"),
+                ("X", "Close session?"),
+                ("i", "COPY"),
+                ("dollar", "Rename Demo / session"),
+                ("ampersand", "Close tab?"),
+                ("bracketleft", "COPY"),
+                ("Prior", "COPY"),
+            ]:
+                if name in keymap:
+                    check(name, marker)
+                else:
+                    assert layout == "ru" and name in ("dollar", "ampersand", "bracketleft"), (
+                        layout,
+                        name,
+                    )
+            command("b")
+            t._wait(lambda _: "● Demo" not in t.screen(), "hide sidebar", 3)
+            command("b")
+            t.wait_for("● Demo")
+            for i in range(2, 10):
+                command("c")
+                t.wait_for(f"{i} shell")
+            for i in range(1, 10):
+                command(str(i))
+                focus(i, 1)
+            for name, tab in [("0", 1), ("n", 2), ("p", 1)]:
+                command(name)
+                focus(tab, 1)
+            for name, pane in [
+                ("percent", 2),
+                ("Left", 1),
+                ("Right", 2),
+                ("h", 1),
+                ("l", 2),
+                ("quotedbl", 3),
+                ("Up", 2),
+                ("Down", 3),
+                ("k", 2),
+                ("j", 3),
+                ("o", 1),
+                ("O", 3),
+                ("Tab", 1),
+                ("shift+Tab", 3),
+                ("minus", 4),
+                ("v", 5),
+                ("bar", 6),
+            ]:
+                if name == "bar" and name not in keymap:
+                    continue
+                command(name)
+                focus(1, pane)
+            if layout == "fr":
+                check("w", "tab 1 · pane 5")
+            command("z")
+            t.wait_for("ZOOM")
+            command("z")
+            t._wait(lambda _: "ZOOM" not in t.screen(), "unzoom", 3)
+            command("C")
+            t.wait_for("local 2 / shell")
+            command("R")
+            t.wait_for("@demo")
+            command("d")
+            t.wait_for("@demo")
+            # Wait for the first alternate screen to close before quitting the second client.
+            t._wait(lambda _: "local 2" not in t.screen() and "@demo" in t.screen(), "second demo", 5)
+            command("q")
+            t.wait_for("QUITDONE")
+            print("Prefix commands", tag, "passed", flush=True)
+        except Exception as error:
+            t.screenshot(OUT / f"{tag}-failure.png")
+            raise AssertionError((tag, last, t.screen())) from error
+        finally:
+            if nested:
+                subprocess.run([*tmux, "kill-server"], env=t.env, capture_output=True, check=False)
 
 
 def compare():
@@ -454,6 +590,11 @@ if __name__ == "__main__":
             futures.append(pool.submit(run, "other-plain", False))
             futures.extend(pool.submit(job) for job in (actions, routing, held, shortcuts))
             futures.append(pool.submit(repeat_navigation))
+            futures.extend(
+                pool.submit(command_layout, layout, nested)
+                for layout in ("us", "gb", "de", "es", "fr", "ru")
+                for nested in [False, True]
+            )
             for job in futures:
                 job.result()
         compare()

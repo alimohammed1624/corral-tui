@@ -517,6 +517,42 @@ impl Core {
         }
     }
 
+    fn preferred(&self, sessions: &[Session]) -> Option<Id> {
+        if self.model.layout_error.is_some() {
+            return None;
+        }
+        let doc = &self.model.document.as_ref()?.value;
+        let active = doc["active"].as_str()?;
+        let space = doc["spaces"]
+            .as_array()?
+            .iter()
+            .find(|s| s["id"] == active)?;
+        // Like herdr-app, fall back in layout order when a selection is
+        // absent or stale. The projection omits desktop-only tabs.
+        let session = sessions.iter().find(|s| s.id.local == active)?;
+        let tab = session
+            .tabs
+            .iter()
+            .find(|t| space["active"] == t.id.local)
+            .or_else(|| session.tabs.first())?;
+        let block = space["tabs"]
+            .as_array()?
+            .iter()
+            .find(|t| t["id"] == tab.id.local)?["focused"]
+            .as_str();
+        let mut live = tab.root.panes().into_iter().filter(|p| !p.id.exited);
+        let first = live.next()?;
+        let selected = block.and_then(|focused| {
+            std::iter::once(first).chain(live).find(|p| {
+                self.projection
+                    .panes
+                    .get(&p.id)
+                    .is_some_and(|(_, node, _)| node.as_deref() == Some(focused))
+            })
+        });
+        Some(selected.unwrap_or(first).id.clone())
+    }
+
     async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
         self.drain_ended(tx).await?;
         self.observe_agents();
@@ -628,6 +664,7 @@ impl Core {
         self.hidden.retain(|key| self.desired.contains_key(key));
         tx.send(Event::TreeProblem(self.model.layout_error.clone()))
             .await?;
+        tx.send(Event::Preferred(self.preferred(&sessions))).await?;
         tx.send(Event::DesktopContent(desktop)).await?;
         if let Some(doc) = &self.model.document {
             self.history.observe(doc, &self.model.layout)?;
@@ -975,6 +1012,16 @@ impl Core {
         }
         Ok(true)
     }
+    async fn directory(&self, source: Option<&Id>) -> Option<String> {
+        let id = source.filter(|p| !p.exited && p.backend == self.name)?;
+        self.verify_live(id)
+            .await
+            .ok()?
+            .foreground?
+            .cwd
+            .filter(|d| !d.is_empty())
+    }
+
     async fn create(&mut self, kind: Creation, tx: &Sender<Event>) -> Result<Id> {
         let created = match kind {
             Creation::Session => {
@@ -985,7 +1032,7 @@ impl Core {
                     .create_space_with_tab(&name, hc::Run::default())
                     .await?
             }
-            Creation::Tab(id) => {
+            Creation::Tab(id, source) => {
                 ensure!(id.backend == self.name, "Space disappeared");
                 let space = self
                     .model
@@ -995,7 +1042,10 @@ impl Core {
                     .find(|s| s.id == id.local)
                     .context("Space disappeared")?;
                 let run = hc::Run {
-                    cwd: Some(space.folder.clone()).filter(|s| !s.is_empty()),
+                    cwd: self
+                        .directory(source.as_ref())
+                        .await
+                        .or_else(|| Some(space.folder.clone()).filter(|s| !s.is_empty())),
                     ..Default::default()
                 };
                 self.client.create_tab(&space.id, "shell", run).await?
@@ -1003,11 +1053,7 @@ impl Core {
             Creation::Split(id, axis) => {
                 let (addr, block, tab) = self.binding(&id)?;
                 let block = block.as_deref().context("No layout block")?;
-                let cwd = self
-                    .model
-                    .terminals
-                    .get(addr)
-                    .and_then(|t| t.foreground.as_ref()?.cwd.clone());
+                let cwd = self.directory(Some(&id)).await;
                 let axis = match axis {
                     Axis::Columns => hc::Axis::Row,
                     Axis::Rows => hc::Axis::Column,
@@ -1114,6 +1160,7 @@ impl Core {
                 }
                 for part in data.chunks(65536) {
                     s.io.input(part).await?;
+                    requests.progress(tx).await?;
                 }
             }
             AutomaticInput(id, data) => {
@@ -1165,15 +1212,6 @@ impl Core {
     }
 }
 
-async fn read(streams: &mut HashMap<Id, Stream>) -> (Id, hc::Result<hc::Output>) {
-    futures_util::future::select_all(
-        streams
-            .iter_mut()
-            .map(|(id, s)| Box::pin(async move { (id.clone(), s.io.recv().await) })),
-    )
-    .await
-    .0
-}
 #[async_trait]
 impl Live for Core {
     async fn serve(
@@ -1226,7 +1264,15 @@ impl Core {
                     let Some(req)=r else{
                         // main bounds shutdown. Keep our event sender alive
                         // until pending stop RPCs have had a chance to run.
-                        while self.cleanup.next().await.is_some() {}
+                        while let Some(done) = self.cleanup.next().await {
+                            let (_, result) = done?;
+                            result?;
+                            requests.progress(tx).await?;
+                        }
+                        // Core input frames have no reply. Its reader handles
+                        // them synchronously before dispatching the next RPC.
+                        // A reply fences the final write, including over SSH.
+                        self.client.machines().await?;
                         return Ok(())
                     };
                     if matches!(req,Request::Reconnect){return Ok(())}
@@ -1237,6 +1283,7 @@ impl Core {
                     requests.start(&req);
                     if let Request::Create(_, kind) = req {
                         requests.created(tx, self.create(kind, tx).await).await?;
+                        requests.progress(tx).await?;
                         continue;
                     }
                     let edit=matches!(req, Request::Close{..} | Request::Rename(..) | Request::Divider(..));
@@ -1244,6 +1291,7 @@ impl Core {
                     let edited=edit && result.is_ok();
                     requests.finish(tx,result).await?;
                     if input {rx.complete(tx).await?;}
+                    requests.progress(tx).await?;
                     if edited {
                         self.model.reload(&self.client).await?;
                         self.publish(tx).await?;
@@ -1268,14 +1316,20 @@ impl Core {
                         s.io.facts(&facts).await?;
                     }
                 }
-                event = self.changes.recv() => {
-                    if self.update(event?,tx).await? {
-                        // Coalesce terminal.run and the following document CAS.
-                        publish.get_or_insert(Instant::now()+Duration::from_millis(30));
-                    }
-                }
-                (id,item)=read(&mut self.streams), if !self.streams.is_empty()=>{
-                    match item?{
+                frame = self.changes.recv_ordered(
+                    self.streams.iter_mut().map(|(id,s)| (id.clone(),&mut s.io)).collect()
+                ) => {
+                    let (id, item) = match frame? {
+                        hc::Delivery::Event(event) => {
+                            if self.update(event,tx).await? {
+                                // Coalesce terminal.run and the following document CAS.
+                                publish.get_or_insert(Instant::now()+Duration::from_millis(30));
+                            }
+                            continue;
+                        }
+                        hc::Delivery::Terminal(id, item) => (id, item),
+                    };
+                    match item {
                         hc::Output::Data(data)=>{
                             let stream=self.streams.get_mut(&id).expect("read from attached stream");
                             if let Some(grid)=stream.legacy.as_mut(){

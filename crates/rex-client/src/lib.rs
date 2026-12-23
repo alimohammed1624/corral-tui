@@ -11,7 +11,7 @@ mod transport;
 pub use api::*;
 pub use control::{Client, Connection, Event, Response};
 pub use model::*;
-pub use snapshot::Snapshot;
+pub use snapshot::{Snapshot, safe_uri};
 pub use stream::{Terminal, TerminalEvent, Theme};
 pub use transport::Transport;
 

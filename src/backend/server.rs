@@ -152,6 +152,7 @@ pub(super) async fn run(
                 tx.send(Event::Connection(Connection::Connected)).await?;
                 let queue = inbox::Inbox::default();
                 let result = {
+                    let progress = requests.progress.clone();
                     let worker = live.serve(&queue, &tx, &mut requests);
                     tokio::pin!(worker);
                     loop {
@@ -165,7 +166,19 @@ pub(super) async fn run(
                                         refuse(*req,&tx,"Control queue full").await?;
                                     }
                                 },
-                                None=>{queue.close(); break worker.await;}
+                                None=>{
+                                    queue.close();
+                                    // Bound inactivity, not total drain time. A paste can
+                                    // require many sequential RPCs over a high-latency link.
+                                    break loop {
+                                        tokio::select! {
+                                            result=&mut worker => break result,
+                                            _=progress.notified() => {},
+                                            _=sleep(Duration::from_secs(4)) =>
+                                                break Err(anyhow::anyhow!("Server stopped responding")),
+                                        }
+                                    }
+                                }
                             },
                         }
                     }
@@ -176,6 +189,13 @@ pub(super) async fn run(
                 }
                 uncertain = requests.interrupted(&tx).await?;
                 if rx.is_closed() {
+                    if let Err(error) = result {
+                        tx.send(Event::Error(format!(
+                            "{} · {error} · could not confirm delivery of pending requests",
+                            driver.host().title
+                        )))
+                        .await?;
+                    }
                     while let Some(req) = rx.recv().await {
                         reject(req, &tx).await?;
                     }
@@ -358,6 +378,8 @@ struct Marker {
 /// connection failure must not lose a token, attachment or confirmed write.
 #[derive(Default)]
 pub(super) struct Requests {
+    progress: std::sync::Arc<tokio::sync::Notify>,
+    last_notice: Option<tokio::time::Instant>,
     input: Option<Id>,
     attaching: Option<Id>,
     replay: bool,
@@ -369,6 +391,18 @@ pub(super) struct Requests {
     deferred: Option<Request>,
 }
 impl Requests {
+    pub async fn progress(&mut self, tx: &Sender<Event>) -> Result<()> {
+        self.progress.notify_one();
+        if self
+            .last_notice
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+        {
+            tx.send(Event::DeliveryProgress).await?;
+            self.last_notice = Some(tokio::time::Instant::now());
+        }
+        Ok(())
+    }
+
     pub fn start(&mut self, req: &Request) {
         self.input = inbox::input(req).map(|(id, _)| id.clone());
         self.attaching = attachment(req);
@@ -537,6 +571,69 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct FailedDrain;
+
+    #[async_trait]
+    impl Backend for FailedDrain {
+        fn host(&self) -> Host {
+            Host {
+                id: "mock".into(),
+                title: "mock".into(),
+                capabilities: Capabilities::all(),
+            }
+        }
+
+        async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
+            run(&*self, rx, tx, None).await
+        }
+    }
+
+    #[async_trait]
+    impl Driver for FailedDrain {
+        async fn connect(&self, _: Colors) -> Result<Box<dyn Live>> {
+            Ok(Box::new(FailedDrain))
+        }
+    }
+
+    #[async_trait]
+    impl Live for FailedDrain {
+        async fn serve(
+            self: Box<Self>,
+            rx: &inbox::Inbox,
+            tx: &Sender<Event>,
+            requests: &mut Requests,
+        ) -> Result<()> {
+            while let Some(req) = requests.recv(rx).await {
+                requests.start(&req);
+                requests.finish(tx, Ok(())).await?;
+                rx.complete(tx).await?;
+            }
+            anyhow::bail!("final RPC failed")
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_final_rpc_is_reported_even_after_all_input_was_written() {
+        let (sender, rx) = tokio::sync::mpsc::channel(8);
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let worker = tokio::spawn(Box::new(FailedDrain).run(rx, tx));
+        sender.send(Request::Subscribe).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::Connection(Connection::Connected))
+        ));
+        sender
+            .send(Request::Input(Id::new("mock", 1), b"last".to_vec()))
+            .await
+            .unwrap();
+        drop(sender);
+        worker.await.unwrap().unwrap();
+        assert!(
+            matches!(events.recv().await, Some(Event::Error(e)) if e.contains("final RPC failed"))
+        );
+        assert!(events.recv().await.is_none());
+    }
+
     #[test]
     fn minimum_grid_clamps_only_the_short_dimension() {
         assert_eq!(grid(Size::new(11, 20)), Size::new(12, 20));

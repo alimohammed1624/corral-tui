@@ -1,7 +1,10 @@
 """Exercise routing across private servers and gated connections, including simultaneous work."""
 
 import argparse
+import json
+import os
 import select
+import signal
 import socket
 import socketserver
 import threading
@@ -35,7 +38,7 @@ def raw(t, data):
 
 
 @contextmanager
-def proxy(s, tag):
+def proxy(s, tag, target=None, hold_replies=None):
     """No wire decoding. Pause only this client's outbound traffic or cut it entirely."""
     path = s.root / "gate.sock"
     gate = threading.Event()
@@ -53,7 +56,7 @@ def proxy(s, tag):
                 sockets.add(client)
             try:
                 with socket.socket(socket.AF_UNIX) as upstream:
-                    upstream.connect(str(s.core if tag == "H" else s.rex))
+                    upstream.connect(str(target or (s.core if tag == "H" else s.rex)))
                     while True:
                         for src in select.select([client, upstream], [], [])[0]:
                             data = src.recv(65536)
@@ -61,6 +64,9 @@ def proxy(s, tag):
                                 return
                             if src is client:
                                 gate.wait()
+                            elif hold_replies is not None and hold_replies():
+                                # Simulate an opening whose reply never made it back.
+                                continue
                             (upstream if src is client else client).sendall(data)
             except OSError:
                 pass
@@ -90,7 +96,15 @@ def proxy(s, tag):
 
 def launch(s, *args):
     return Terminal(
-        [*s.env, f"HC_SOCKET={s.core}", f"REX_SERVER={s.uri}", BINARY, "--log", *args],
+        [
+            *s.env,
+            "CORRAL_NO_UPDATE_CHECK=1",
+            f"HC_SOCKET={s.core}",
+            f"REX_SERVER={s.uri}",
+            BINARY,
+            "--log",
+            *args,
+        ],
         cols=126,
         rows=32,
         timeout=12,
@@ -160,9 +174,9 @@ def race(s, tag):
         gate.clear()
         try:
             raw(t, "\x02cecho PENDING-%s | sed s/%s/OK/\r\x021echo ORIGINAL-%s | sed s/%s/OK/\r")
-            t.wait_for("HISTORYEND")
         finally:
             gate.set()
+        t.wait_for("HISTORYEND")
         t.wait_for("ORIGINAL-OK")
         ids = until(lambda: a if len(a := terminals(s, tag)) == 6 else None, "new tab")
         until(lambda: "PENDING-OK" in content(5), "input held despite navigation")
@@ -205,12 +219,20 @@ with open(sys.argv[1],"ab",buffering=0) as out:
         count = s.log().count("Connected")
         raw(t, "\x1b[200~HEAD")
         until(lambda: result.read_bytes() == b"\x1b[200~", "opening marker")
+        # Observing a later write proves the opening RPC completed.
+        raw(t, "x" * 32768)
+        until(lambda: result.stat().st_size > 6, "acknowledged opening")
         cut()
-        until(lambda: s.log().count("Connected") > count, "reconnect", timeout=15)
+        until(lambda count=count: s.log().count("Connected") > count, "reconnect", timeout=15)
         t.wait_for("READYRAW")
         raw(t, "TAIL\x1b[201~AFTER")
         until(lambda: result.read_bytes().endswith(b"AFTER"), "typed after reconnect")
-        assert result.read_bytes() == b"\x1b[200~\x1b[201~AFTER", result.read_bytes()
+        data = result.read_bytes()
+        assert (
+            data.startswith(b"\x1b[200~HEAD")
+            and data.endswith(b"\x1b[201~AFTER")
+            and b"TAIL" not in data
+        ), data[-80:]
         t.screenshot(OUT / f"{tag}-repaired.png")
 
 
@@ -236,7 +258,7 @@ def stall(s, tag):
         t.wait_for("ALTERNATEA")
 
 
-def sink(s, t):
+def sink(s, t, bracketed=False):
     program = s.root / "sink.py"
     program.write_text(r"""import tty,os
 tty.setraw(0)
@@ -244,6 +266,8 @@ with open(__file__+".bin","wb",buffering=0) as f:
     os.write(1,b"\033[2J\033[H\033[?1002h\033[?1006hSINK-READY")
     while chunk:=os.read(0,8192): f.write(chunk)
 """)
+    if bracketed:
+        program.write_text(program.read_text().replace("SINK-READY", r"\033[?2004hSINK-READY"))
     paste(t, f"exec python3 {program}")
     t.wait_for("│SINK-READY")
     return Path(str(program) + ".bin")
@@ -374,6 +398,322 @@ def theme(s, tag):
         until(lambda: name() == "東" * 70 + "ABC", "mixed paste and key rename")
 
 
+def wrapped(s, *opts):
+    command = launch(s, *opts).command
+    script = 'before=$(stty -g); echo $$ > "$HOME/parent"; "$@"; test "$before" = "$(stty -g)" && echo EXITDONE; sleep 10'
+    return Terminal(["sh", "-c", script, "sh", *command], cols=126, rows=32, timeout=20)
+
+
+def detached(t):
+    t.wait_for("EXITDONE", timeout=35)
+    assert "corral:" not in t.screen(), t.screen()
+
+
+def check_file(file, value):
+    until(lambda: file.exists() and file.stat().st_size, str(file), timeout=25)
+    assert file.read_text().strip() == value, (file.name, file.read_text(), value)
+
+
+def ordered(tag, ms):
+    with private() as s, latency(s, ms) as sockets:
+        seed(s)
+        opts = ("--backend", backend(tag), "--socket", f"{backend(tag)}={sockets[tag]}")
+        with wrapped(s, *opts) as t:
+            t.wait_for("corral")
+            raw(t, "echo ")
+            t.wait_for("HISTORYEND")
+            raw(t, f"echo SUFFIX > {s.root}/start\r")
+            check_file(s.root / "start", "echo SUFFIX")
+            raw(t, "X=left\r\x02%X=middle; echo MIDDLE\r")
+            t.wait_for("│MIDDLE")
+
+            # Keep the mouse down while navigating. Moving it later may
+            # not resize the now-hidden split.
+            def divider_x():
+                return t.screen().splitlines()[1].index("┐┌") + 1
+
+            x = divider_x()
+            raw(t, f"\x1b[<0;{x + 1};6M\x02n")
+            t.wait_for("ALTERNATE")
+            raw(t, f"\x1b[<32;{x + 16};6M\x1b[<0;{x + 16};6m\x02p")
+            t.wait_for("│MIDDLE")
+            assert divider_x() == x
+            raw(t, "\x02z")
+            t.wait_for("ZOOM")
+            raw(t, "\x022")
+            t.wait_for("ALTERNATE")
+            assert "ZOOM" not in t.screen()
+            raw(t, "\x021")
+            t.wait_for("ZOOM")
+            raw(t, f"\x02\x1b[Decho $X > {s.root}/arrow\r")
+            check_file(s.root / "arrow", "left")
+            assert "ZOOM" not in t.screen()
+
+            def read(name):
+                return f"echo $X > {s.root}/{name}\r"
+
+            # The whole sequence is one write, with no wait for any of the
+            # intermediate server layouts to be painted.
+            raw(
+                t,
+                "\x02\x1b[C\x02%X=right\r\x02\x1b[D"
+                + read("left")
+                + "\x02o"
+                + read("next")
+                + "\x02O"
+                + read("previous")
+                + '\x02"X=bottom\r\x02\x1b[A'
+                + read("up")
+                + "\x02\x1b[B"
+                + read("down")
+                + "\x02z"
+                + read("zoom"),
+            )
+            for name, value in [
+                ("left", "middle"),
+                ("next", "right"),
+                ("previous", "middle"),
+                ("up", "middle"),
+                ("down", "bottom"),
+                ("zoom", "bottom"),
+            ]:
+                check_file(s.root / name, value)
+            t.wait_for("ZOOM")
+            t.screenshot(OUT / f"{tag}-navigation-{ms}.png")
+            raw(
+                t,
+                "\x02cX=new\r\x02p\rX=second\r"
+                + read("prevtab")
+                + "\x02n"
+                + read("nexttab")
+                + "\x022"
+                + read("number")
+                + "\x02cX=last\r"
+                + read("detach")
+                + "\x02d",
+            )
+            detached(t)
+            for name, value in [
+                ("prevtab", "second"),
+                ("nexttab", "new"),
+                ("number", "second"),
+                ("detach", "last"),
+            ]:
+                check_file(s.root / name, value)
+        print(tag, ms, "ordered startup, splits, navigation, zoom and detach passed", flush=True)
+
+
+def finish(tag, ms):
+    with private() as s, latency(s, ms) as sockets:
+        seed(s)
+        opts = ("--backend", backend(tag), "--socket", f"{backend(tag)}={sockets[tag]}")
+        with wrapped(s, *opts) as t:
+            t.wait_for("HISTORYEND")
+            paste(t, "exec bash --norc -i")
+            t.wait_for("bash-")
+            raw(t, f"\x1b[200~echo PASTED > {s.root}/paste\x1b[201~\r\x02d")
+            detached(t)
+            check_file(s.root / "paste", "PASTED")
+        with wrapped(s, *opts) as t:
+            t.wait_for("bash-")
+            raw(t, f"echo NEXT > {s.root}/next\r")
+            check_file(s.root / "next", "NEXT")
+            probe = s.root / "busy.py"
+            probe.write_text(r"""import os,select,tty
+tty.setraw(0)
+with open(__file__+".bin","wb",buffering=0) as f:
+    os.write(1,b"\033[2J\033[H\033[?1002h\033[?1006h\033[?2004h\033[>3u")
+    while True:
+        if select.select([0],[],[],.02)[0]: f.write(os.read(0,8192))
+        os.write(1,b"\033[HBUSY"+b"+"*256)
+""")
+            paste(t, f"exec python3 {probe}")
+            t.wait_for("│BUSY")
+            result = s.root / "busy.py.bin"
+            raw(t, "\x1b[97;;97u\x1b[<0;35;6M\x1b[<32;40;7M")
+            until(lambda: b"15;5M" in result.read_bytes(), "held key and drag")
+            raw(t, "\x1b[200~hello\x1b[201~\r\x02d")
+            detached(t)
+            until(lambda: result.read_bytes().endswith(b"3u"), "held key release")
+            data = result.read_bytes()
+            assert (
+                data == b"a\x1b[<0;10;4M\x1b[<32;15;5M\x1b[200~hello\x1b[201~\r\x1b[<0;15;5m\x1b[97;1:3u"
+            ), data
+        print(tag, ms, "detach with paste, busy shell and releases passed", flush=True)
+
+
+def uncertain(tag, ms):
+    with private() as s, latency(s, ms) as sockets:
+        seed(s)
+        replies = threading.Event()
+
+        def suppress():
+            if not replies.is_set():
+                return False
+            if tag == "H":
+                return True  # block preflight, before the write
+            # Delay inbound traffic briefly so that the sink can observe the
+            # RPC's effect. Lose the ACK, even with zero added link delay.
+            time.sleep(0.08)
+            return result.read_bytes().endswith(b"\x1b[200~")
+
+        with proxy(s, tag, sockets[tag], suppress) as (opts, _, cut), launch(s, *opts) as t:
+            t.wait_for("HISTORYEND")
+            result = sink(s, t, True)
+            # XKB keycodes for AltGr+] and ! on each private X display.
+            layout, close, resume = (
+                ("fr", "ISO_Level3_Shift+20", "61")
+                if tag == "H"
+                else ("de", "ISO_Level3_Shift+18", "shift+10")
+            )
+            t._run("setxkbmap", "-layout", layout)
+            expected = b""
+            for key in (close, resume):
+                count = s.log().count("Connected")
+                replies.set()
+                raw(t, "\x1b[200~HEAD")
+                if tag == "R":
+                    expected += b"\x1b[200~"
+                    until(
+                        lambda expected=expected: result.read_bytes() == expected,
+                        "unacknowledged opening",
+                    )
+                else:
+                    time.sleep(0.45)
+                    assert result.read_bytes() == expected, result.read_bytes()
+                cut()
+                replies.clear()
+                until(lambda count=count: s.log().count("Connected") > count, "reconnect", timeout=15)
+                t.wait_for("SINK-READY")
+                t.wait_for("Paste may be unfinished")
+                raw(t, "TAIL\x1b[201~DROPME\x02?")
+                t.wait_for("Close unfinished paste")
+                t.screenshot(OUT / f"{layout}-interrupted-{ms}.png")
+                t.key("Escape", "ctrl+b", key)
+                raw(t, "AFTER")
+                expected += (b"\x1b[201~" if key == close else b"") + b"AFTER"
+                until(lambda expected=expected: result.read_bytes() == expected, f"{layout} {key}")
+        print(tag, ms, layout, "explicit interrupted paste choices passed", flush=True)
+
+
+def force(s, tag):
+    with proxy(s, tag) as (opts, gate, _), wrapped(s, *opts) as t:
+        t.wait_for("HISTORYEND")
+        gate.clear()
+        try:
+            raw(t, "\x02cecho BLOCKED\r\x02d")
+            t.wait_for("Sending")
+            raw(t, "\x02d")
+            t.wait_for("EXITDONE", timeout=2)
+            assert t.screen().count("corral:") == 1, t.screen()
+        finally:
+            gate.set()
+
+
+def parallel_detach(s, tag):
+    other = "H" if tag == "R" else "R"
+    with proxy(s, tag) as (opts, gate, _), wrapped(s, *opts[2:]) as t:
+        t.wait_for("Hseed")
+        t.wait_for("Rseed")
+        switch(t, tag + "seed")
+        t.wait_for("HISTORYEND")
+        raw(t, "\x02z")
+        t.wait_for("ZOOM")
+        gate.clear()
+        try:
+            raw(t, "\x02cecho STALLED\r")
+            t.wait_for("Creating pane")
+            switch(t, other + "seed")
+            t.wait_for("HISTORYEND")
+            assert "ZOOM" not in t.screen()
+            start = time.monotonic()
+            raw(t, f"\x02cecho HEALTHY > {s.root}/sent\r\x02d")
+            t.wait_for("Sending")
+            check_file(s.root / "sent", "HEALTHY")
+            t.wait_for("EXITDONE", timeout=8)
+            assert time.monotonic() - start < 8
+            assert t.screen().count("corral:") == 1, t.screen()
+        finally:
+            gate.set()
+
+
+def interrupt_detach(s, tag):
+    with proxy(s, tag) as (opts, gate, _), wrapped(s, *opts) as t:
+        t.wait_for("HISTORYEND")
+        gate.clear()
+        try:
+            raw(t, "\x02cecho QUEUED\r\x02d")
+            t.wait_for("Sending")
+            parent = int((Path(t.env["HOME"]) / "parent").read_text())
+            pid = int(Path(f"/proc/{parent}/task/{parent}/children").read_text().split()[0])
+            assert Path(f"/proc/{pid}/exe").resolve() == BINARY
+            os.kill(pid, signal.SIGTERM)
+            t.wait_for("EXITDONE", timeout=2)
+            assert t.screen().count("corral:") == 1, t.screen()
+        finally:
+            gate.set()
+
+
+def startup():
+    with private() as s:
+        with wrapped(s, "--backend", "rex") as t:
+            t.wait_for("No sessions")
+            t.wait_for("corral · rex")
+            t.screenshot(OUT / "empty-sessions.png")
+            raw(t, "\x02d")
+            detached(t)
+        seed(s)
+        position = s.root / "XDG_STATE_HOME/corral/position.json"
+        # Rex responds first. The configured first server still wins.
+        with latency(s, 30) as sockets, wrapped(s, "--socket", f"herdr-core={sockets['H']}") as t:
+            t.wait_for("HISTORYEND")
+            assert "Hseed / History" in t.screen(), t.screen()
+            switch(t, "Rseed tab 2")
+            t.wait_for("ALTERNATE")
+            raw(t, "\x02d")
+            detached(t)
+        assert position.stat().st_mode & 0o777 == 0o600
+        saved = json.loads(position.read_text())
+        assert saved["connection"] == "rex" and saved["kind"] == "rex"
+        assert all(name not in position.read_text() for name in ["Hseed", "Rseed", "ALTERNATE"])
+        # Distinguish the saved selection from Rex's own preference.
+        s.api("session.focus_block", session_id=s.sid, block_id=s.bid)
+        with wrapped(s) as t:
+            t.wait_for("ALTERNATE")
+            t.screenshot(OUT / "remember-rex.png")
+            raw(t, "\x02d")
+            detached(t)
+        position.unlink()
+        s.api("session.focus_block", session_id=s.sid, block_id=s.ralt)
+        with wrapped(s, "--backend", "rex", "--backend", "herdr-core") as t:
+            t.wait_for("ALTERNATE")
+            raw(t, "\x02d")
+            detached(t)
+        # A slow saved server must never steal the selection later.
+        with proxy(s, "R") as (opts, gate, _):
+            gate.clear()
+            with wrapped(s, "--backend", "herdr-core", *opts) as t:
+                t.wait_for("HISTORYEND")
+                gate.set()
+                t.wait_for("Rseed")
+                t.settle()
+                assert "Hseed / History" in t.screen(), t.screen()
+                raw(t, "\x02d")
+                detached(t)
+        print(
+            "Configured order, saved position, server preference and late reconnect passed", flush=True
+        )
+
+
+def offline(s, tag):
+    kind = backend(tag)
+    with wrapped(s, "--backend", kind, "--socket", f"{kind}={s.root}/not-running") as t:
+        t.wait_for("Disconnected")
+        raw(t, "\x02d")
+        t.wait_for("EXITDONE", timeout=2)
+        assert "Sending" not in t.screen() and "corral:" not in t.screen(), t.screen()
+
+
 def run(case):
     fn, tag = case
     with private() as s:
@@ -394,10 +734,29 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(6) as pool:
         futures = [
             pool.submit(run, (fn, tag))
-            for fn in [race, interruption, stall, theme, divider, failed, pressure, drag_reconnect]
+            for fn in [
+                race,
+                interruption,
+                stall,
+                theme,
+                divider,
+                failed,
+                pressure,
+                drag_reconnect,
+                force,
+                parallel_detach,
+                interrupt_detach,
+                offline,
+            ]
             for tag in ("H" if fn in (divider, failed) else "HR")
         ]
-        futures.extend(pool.submit(commands, tag, ms) for ms in (0, 50, 200) for tag in "HR")
+        futures.extend(
+            pool.submit(fn, tag, ms)
+            for fn in (commands, ordered, finish, uncertain)
+            for ms in (0, 50, 200)
+            for tag in "HR"
+        )
+        futures.append(pool.submit(startup))
         for f in futures:
             if e := f.exception():
                 print("FAIL", repr(e), flush=True)

@@ -7,6 +7,7 @@ use ratatui::{
     style::{Color, Style, Styled},
     widgets::{Block, Clear},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 // Evaluate only Corral's own labels and borders. The same contrast
@@ -62,13 +63,24 @@ impl App {
 }
 fn tail(text: &str, width: usize) -> &str {
     let mut start = text.len();
-    for (index, _) in text.char_indices().rev() {
+    for (index, _) in text.grapheme_indices(true).rev() {
         if text[index..].width() > width {
             break;
         }
         start = index;
     }
     &text[start..]
+}
+fn directory(path: &str, width: usize) -> String {
+    if width < 2 || path.is_empty() {
+        return String::new();
+    }
+    if path.width() <= width {
+        return path.to_owned();
+    }
+    let suffix = tail(path.trim_end_matches('/'), width - 1);
+    // Keep complete trailing components whenever the last one fits.
+    format!("…{}", suffix.find('/').map_or(suffix, |i| &suffix[i..]))
 }
 fn accent() -> Style {
     Style::default().cyan().bold()
@@ -255,10 +267,20 @@ impl App {
             self.sidebar.min(area.width / 3)
         };
         let body = Rect::new(width, 1, area.width - width, area.height - 2);
+        self.body = body;
         if let Some((_, tab)) = self.current()
             && let Some(focus) = &self.focus
         {
-            self.tiles = Tiles::new(&tab.root, body, focus, self.zoom);
+            self.tiles = Tiles::new(&tab.root, body, focus, self.zoomed());
+        }
+        if self.drag.as_ref().is_some_and(|d| {
+            !self
+                .tiles
+                .dividers
+                .iter()
+                .any(|n| n.id == d.id && n.area == d.area && n.axis == d.axis)
+        }) {
+            self.drag = None;
         }
         self.sync_panes();
         if width > 0 {
@@ -278,12 +300,19 @@ impl App {
                         format!("No terminal tabs · Ctrl-{} c to create a tab", self.prefix)
                     }
                     _ if s.supports(Cap::CREATE_SESSION) => {
-                        format!("No sessions · Ctrl-{} c to create", self.prefix)
+                        format!(
+                            "No sessions · Ctrl-{} c or C to create one here",
+                            self.prefix
+                        )
                     }
                     _ => "No sessions".into(),
                 },
             };
-            self.border(f, body, "corral", true);
+            let title = self.servers.get(self.active).map_or_else(
+                || "corral".to_string(),
+                |s| format!("corral · {}", s.host.title),
+            );
+            self.border(f, body, &title, true);
             self.line(f, inner(body), &info, Style::default());
             if body.height > 3 {
                 self.quit_hint = self.can_quit_empty() && body.width >= 11;
@@ -366,7 +395,13 @@ impl App {
             let first = host.panes().next().map(|p| p.id.clone());
             lines.push((
                 format!(" {icon} {}", host.host.title),
-                if connected { accent() } else { muted() },
+                if i == self.active && self.focus.is_none() {
+                    accent().reversed()
+                } else if connected {
+                    accent()
+                } else {
+                    muted()
+                },
                 i,
                 first,
             ));
@@ -506,7 +541,13 @@ impl App {
             self.links.push((r, *i, id.clone()));
         }
     }
-    fn tabs(&mut self, f: &mut Frame, bar: Rect) {
+    fn tabs(&mut self, f: &mut Frame, mut bar: Rect) {
+        if let Some(state) = &self.updates {
+            let badge = state.badge(bar.width);
+            let width = badge.width() as u16;
+            bar.width -= width;
+            self.line(f, Rect::new(bar.right(), 0, width, 1), &badge, accent());
+        }
         let Some((session, active)) = self.current() else {
             return;
         };
@@ -585,10 +626,11 @@ impl App {
             }
             self.border(f, *rect, &name, focused);
             let r = inner(*rect);
-            let (ox, mut oy) = origin(s, r.width, r.height);
-            if focused && let Overlay::Copy(CopyView { row, .. }) = self.overlay {
-                oy = row.saturating_add(1).saturating_sub(r.height)
-            }
+            let (ox, oy) = if focused && let Overlay::Copy(view) = self.overlay {
+                view.origin(r.width, r.height)
+            } else {
+                origin(s, r.width, r.height)
+            };
             for y in 0..r.height.min(s.size.rows) {
                 let mut x = 0;
                 while x < r.width.min(s.size.cols) {
@@ -638,12 +680,31 @@ impl App {
                     anchor,
                     offscreen,
                     columns,
+                    column,
+                    ..
                 }) = self.overlay
                 {
                     let end = i32::from(row) + offscreen - i32::from(oy);
                     let start = anchor.map_or(end, |a| a + s.offset() as i32 - i32::from(oy));
                     let (first, last) = (start.min(end), start.max(end));
-                    let (left, right) = columns.unwrap_or((0, s.size.cols - 1));
+                    let (mut left, mut right) = if anchor.is_none() {
+                        (column, column)
+                    } else {
+                        columns.unwrap_or((0, s.size.cols - 1))
+                    };
+                    if first >= 0
+                        && first < i32::from(r.height)
+                        && left > 0
+                        && cell_width(&s.cell(left - 1, first as u16 + oy, false).text) == 2
+                    {
+                        left -= 1;
+                    }
+                    if last >= 0
+                        && last < i32::from(r.height)
+                        && cell_width(&s.cell(right, last as u16 + oy, false).text) == 2
+                    {
+                        right += 1;
+                    }
                     for y in first.max(0)..=last.min(i32::from(r.height) - 1) {
                         let x = if y == first {
                             left.saturating_sub(ox).min(r.width)
@@ -750,7 +811,14 @@ impl App {
         }
     }
     fn status(&self, f: &mut Frame, r: Rect) {
-        let mut text = if self.pending {
+        let mut text = if self.show_sending {
+            format!(" Sending… · Ctrl-{} d again to force detach", self.prefix)
+        } else if self.uncertain_paste() {
+            format!(
+                " Paste may be unfinished · Ctrl-{} ] close it · Ctrl-{} ! continue",
+                self.prefix, self.prefix
+            )
+        } else if self.pending {
             let split = if self.supports(Cap::SPLIT) {
                 "  % split"
             } else {
@@ -764,7 +832,7 @@ impl App {
             format!(" PREFIX{split}{tab}  w switch  ? help  d detach")
         } else if let Overlay::Copy(..) = self.overlay {
             format!(
-                " COPY ↑{}  ↑↓ move  PgUp/PgDn scroll  Space mark  y copy  q exit",
+                " COPY ↑{}  Arrows move  b/w word  Space mark  V lines  y copy  q exit",
                 self.screen().map_or(0, Screen::offset)
             )
         } else if self
@@ -800,7 +868,7 @@ impl App {
         } else {
             format!(
                 " {}Ctrl-{}  ? help  w switch  d detach",
-                if self.zoom { "ZOOM  " } else { "" },
+                if self.zoomed() { "ZOOM  " } else { "" },
                 self.prefix
             )
         };
@@ -818,33 +886,54 @@ impl App {
     }
     fn popup(&mut self, f: &mut Frame) {
         let area = f.area();
-        let width = area.width.min(62);
+        let width = area.width.min(self.popup_width());
         let available = usize::from(width - 4);
         let (mut title, mut lines, selected) = match &self.overlay {
+            Overlay::Update => self.update_box(),
             Overlay::Help(_) => {
                 let actions = [
                     ("?  Help              d  Detach", Cap::empty()),
                     ("w  Switch            b  Toggle sidebar", Cap::empty()),
-                    ("z  Zoom              [  Copy mode", Cap::empty()),
+                    ("z  Zoom              [ or i  Copy mode", Cap::empty()),
                     ("n / p  Next / previous tab     1–9  Tab", Cap::empty()),
-                    ("o / arrows  Focus pane", Cap::empty()),
-                    ("%  Split columns     \"  Split rows", Cap::SPLIT),
+                    ("o / O  Next / previous pane    Arrows  Focus", Cap::empty()),
+                    ("% or v  Split columns     \" or -  Split rows", Cap::SPLIT),
                     ("c  Create tab", Cap::CREATE_TAB),
                     ("C  Create session", Cap::CREATE_SESSION),
-                    (",  Rename tab", Cap::RENAME_TAB),
-                    ("$  Rename session", Cap::RENAME_SESSION),
+                    (", or t  Rename tab", Cap::RENAME_TAB),
+                    ("$ or S  Rename session", Cap::RENAME_SESSION),
                     ("r  Rename pane", Cap::RENAME_PANE),
                     ("x  Close pane", Cap::CLOSE_PANE),
-                    ("&  Close tab", Cap::CLOSE_TAB),
+                    ("& or T  Close tab", Cap::CLOSE_TAB),
                     ("X  Close session", Cap::CLOSE_SESSION),
                     ("Drag a divider to resize", Cap::DIVIDER),
+                    (
+                        "Copy · arrows, Home/End, b/w words, g/G top/bottom",
+                        Cap::empty(),
+                    ),
+                    ("Space mark · V lines · y copy · q leave", Cap::empty()),
+                    ("Drag to copy · Shift-drag in mouse apps", Cap::empty()),
+                    ("Double-click a word · Triple-click a line", Cap::empty()),
+                    (
+                        "Switch · ↑↓ or Ctrl-N/P · Search tab or pane number",
+                        Cap::empty(),
+                    ),
+                    ("Edit · ←→ Home End · Ctrl-A/E/B/F/W/U/K", Cap::empty()),
+                    ("Alt-B/F/Backspace · Ctrl-C or Esc cancel", Cap::empty()),
                     ("R  Reconnect", Cap::RECONNECT),
                     ("Repeat prefix to send it · Esc to return", Cap::empty()),
                 ];
                 (
                     format!("Help · Ctrl-{} then · ↑↓ scroll", self.prefix),
-                    actions
+                    self.uncertain_paste()
+                        .then_some(("]  Close unfinished paste   !  Continue", Cap::empty()))
                         .into_iter()
+                        .chain(
+                            self.updates
+                                .as_ref()
+                                .map(|_| ("U  Update corral", Cap::empty())),
+                        )
+                        .chain(actions)
                         .filter(|(_, c)| c.is_empty() || self.supports(*c))
                         .map(|(a, _)| (a.into(), Style::default()))
                         .collect(),
@@ -852,12 +941,25 @@ impl App {
                 )
             }
             Overlay::Switch(query, index) => {
-                let mut lines = vec![(format!("› {}▏", tail(query, available - 3)), accent())];
+                let mut lines = vec![(query.display(available), accent())];
                 let items = self.matches(query);
                 if items.is_empty() {
                     lines.push(("No matches".into(), muted()))
                 }
-                for (n, (_, _, _, mut name)) in items.into_iter().enumerate() {
+                let column = items
+                    .iter()
+                    .map(|item| item.name.width())
+                    .max()
+                    .unwrap_or(0)
+                    + 2;
+                let room = available.saturating_sub(column);
+                for (n, item) in items.into_iter().enumerate() {
+                    let mut name = item.name;
+                    let path = directory(&item.cwd, room);
+                    if !path.is_empty() {
+                        name.push_str(&" ".repeat(column - name.width()));
+                        name.push_str(&path);
+                    }
                     if n == *index {
                         let last = name.len() - tail(&name, available).len();
                         self.popup_offset = self.popup_offset.min(name[..last].chars().count());
@@ -872,15 +974,56 @@ impl App {
                         },
                     ))
                 }
-                ("Switch · Enter to focus".into(), lines, index + 1)
+                (
+                    "Switch · ↑↓ select · Shift-←→ pan · Enter to focus".into(),
+                    lines,
+                    index + 1,
+                )
             }
             Overlay::PendingRename(_, _, name) | Overlay::Rename(_, name) => (
                 if name.chars().count() >= EDIT_LIMIT {
                     format!("Rename · {EDIT_LIMIT} character limit")
                 } else {
-                    "Rename · Enter to save".into()
+                    match &self.overlay {
+                        Overlay::Rename(target, _) => {
+                            format!("Rename {}", self.target_label(target))
+                        }
+                        Overlay::PendingRename(key, Destination::Pane(id), _) => self.servers
+                            [self.active]
+                            .locate(id)
+                            .map(|(s, t)| {
+                                format!(
+                                    "Rename {}",
+                                    self.target_label(&match key {
+                                        K::Char(',') => Target::Tab(t.id.clone()),
+                                        K::Char('$') => Target::Session(s.id.clone()),
+                                        _ => Target::Pane(id.clone()),
+                                    })
+                                )
+                            })
+                            .unwrap_or_else(|| "Rename".into()),
+                        _ => "Rename · waiting for new destination".into(),
+                    }
                 },
-                vec![(format!("› {}▏", tail(name, available - 3)), accent())],
+                vec![
+                    (
+                        name.display(available),
+                        if name.selected {
+                            accent().reversed()
+                        } else {
+                            accent()
+                        },
+                    ),
+                    (
+                        if name.selected {
+                            "Type to replace · ← → edit · Esc cancel"
+                        } else {
+                            "Enter save · Esc cancel"
+                        }
+                        .into(),
+                        muted(),
+                    ),
+                ],
                 0,
             ),
             Overlay::Waiting(..) => (
@@ -928,7 +1071,7 @@ impl App {
         };
         if matches!(
             self.overlay,
-            Overlay::Help(_) | Overlay::Confirm(_) | Overlay::Cancelled(_)
+            Overlay::Help(_) | Overlay::Confirm(_) | Overlay::Cancelled(_) | Overlay::Update
         ) {
             lines = lines
                 .into_iter()
@@ -977,13 +1120,26 @@ impl App {
                 title = if name.chars().count() >= EDIT_LIMIT {
                     "Limit".into()
                 } else {
-                    "Rename ↵".into()
+                    title
+                        .split(" · ")
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                        .trim()
+                        .to_owned()
+                };
+                if title.width() > available {
+                    title = title.split(" · ").next().unwrap_or("Rename").to_string();
+                }
+                if title.width() > available {
+                    title = "Rename ↵".into()
                 }
             }
             _ => {}
         }
         self.presented = title.width() <= available
-            && (!matches!(self.overlay, Overlay::Confirm(_)) || lines.len() <= count);
+            && (!matches!(self.overlay, Overlay::Confirm(_) | Overlay::Update)
+                || lines.len() <= count);
         if !self.presented {
             title = "Enlarge".into();
             lines = vec![("Esc back".into(), accent())];

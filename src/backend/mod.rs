@@ -10,7 +10,10 @@
 //! output. Visibility(id, Some(size)) resumes a cached stream without replay
 //! or implicit focus. Never resize or claim a hidden stream. Detach stops output.
 //! Reconnect publishes Connected and a fresh Tree, and
-//! invalidates attachments. Dropping the request channel ends the actor.
+//! invalidates attachments. On request channel closure, drain queued work
+//! before ending the actor. Report failures through InputRejected, Error,
+//! or the corresponding Created/Attached result. DeliveryProgress means
+//! the worker advanced, not that the application consumed the input.
 //!
 //! Flow control is per exact pane incarnation. Always drain the shared
 //! request channel promptly, even during connection setup, reconnect,
@@ -212,7 +215,8 @@ impl Target {
 #[derive(Debug, Clone)]
 pub enum Creation {
     Session,
-    Tab(Id),
+    /// Session and source pane resolved in the ordered input stream.
+    Tab(Id, Option<Id>),
     Split(Id, Axis),
 }
 
@@ -279,6 +283,8 @@ impl Request {
 }
 #[derive(Debug)]
 pub enum Event {
+    /// A command or part of a long write completed. May be coalesced.
+    DeliveryProgress,
     /// Exactly once per pressure transition. True pauses this pane's input
     /// only. False resumes it. Stale/removal/disconnect imply a reset.
     InputBlocked(Id, bool),
@@ -294,6 +300,8 @@ pub enum Event {
     DesktopContent(std::collections::HashMap<Id, usize>),
     /// When available, immediately precedes the one Tree it describes.
     TreeVersion(u64),
+    /// Server-reported active pane for the next tree. Never an instruction to claim it.
+    Preferred(Option<Id>),
     Tree(Vec<Session>),
     /// Complete set of attached agent turns, ordered after their PTY output.
     AgentTurns(std::collections::HashMap<Id, u64>),
@@ -369,6 +377,7 @@ pub struct Cursor {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Shape {
+    Default,
     Block,
     Underline,
     Bar,

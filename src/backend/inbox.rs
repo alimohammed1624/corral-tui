@@ -66,7 +66,7 @@ fn target(req: &Request) -> Option<&Id> {
         | Resize(p, _)
         | Seen(p, _)
         | Rename(Target::Pane(p), _)
-        | Create(_, Creation::Split(p, _)) => Some(p),
+        | Create(_, Creation::Tab(_, Some(p)) | Creation::Split(p, _)) => Some(p),
         _ => None,
     }
 }

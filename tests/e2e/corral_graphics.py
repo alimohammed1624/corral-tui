@@ -298,7 +298,7 @@ def run(binary, out):
         top = expected([left], 2, 2)
         check(t, out, "scroll", [[*a, *b] for a, b in zip(top, expected([right]))])
         prefix(t, "[")
-        t.key("home")
+        t.key("g")
         check(t, out, "copy", expected([left, right]))
         t.key("q")
         check(t, out, "copy-exit", [[*a, *b] for a, b in zip(top, expected([right]))])

@@ -32,6 +32,7 @@ struct Case {
     lines: Vec<Vec<&'static str>>,
     a: usize,
     b: usize,
+    line: bool,
     ops: Vec<Op>,
 }
 
@@ -91,6 +92,7 @@ fn generate(seed: u64) -> Case {
         lines,
         a: rng.pick(65536),
         b: rng.pick(65536),
+        line: rng.pick(5) == 0,
         ops,
     }
 }
@@ -210,7 +212,21 @@ impl Case {
         let n = rows.len();
         let a = self.a % ((n - 1) * self.width);
         let b = self.b % ((n - 1) * self.width);
-        let ids = selected(&rows, self.width, a.min(b), a.max(b));
+        // Generate both directions on one row, as well as across rows.
+        let b = if self.a.is_multiple_of(4) {
+            a / self.width * self.width + b % self.width
+        } else {
+            b
+        };
+        let (lo, hi) = if self.line {
+            (
+                a.min(b) / self.width * self.width,
+                (a.max(b) / self.width + 1) * self.width - 1,
+            )
+        } else {
+            (a.min(b), a.max(b))
+        };
+        let ids = selected(&rows, self.width, lo, hi);
         let mut expected = contents(&tape, &ids);
         let mut screen = Screen::new(Size::new(self.width as u16, n as u16));
         let mut bytes = String::new();
@@ -220,15 +236,17 @@ impl Case {
         }
         bytes.push_str("#\r");
         screen.apply(Output::Live(bytes.into_bytes()));
+        // Exercise the same endpoint transitions as keyboard and mouse.
+        // Only the independent tape above decides what should be copied.
         let mut view = CopyView {
-            row: (b / self.width) as u16,
-            anchor: Some((a / self.width) as i32),
-            columns: Some((
-                (a.min(b) % self.width) as u16,
-                (a.max(b) % self.width) as u16,
-            )),
-            offscreen: 0,
+            row: (a / self.width) as u16,
+            column: (a % self.width) as u16,
+            ..CopyView::default()
         };
+        view.mark(0, self.line);
+        view.row = (b / self.width) as u16;
+        view.column = (b % self.width) as u16;
+        view.extend(0);
         let mut lo = (a.min(b) / self.width) as i32;
         let mut hi = (a.max(b) / self.width) as i32;
         // If a clear or a downward scroll erases an unselected
@@ -314,6 +332,12 @@ impl Case {
                 break;
             }
             let y = i32::from(view.row) + view.offscreen - screen.offset() as i32;
+            if (a / self.width != b / self.width || !self.line) && view.reverse != (a > b) {
+                return Err(format!("{op:?}: active endpoint reversed {a}..{b}"));
+            }
+            if view.anchor != Some(y) && (y < view.anchor.unwrap()) != view.reverse {
+                return Err(format!("{op:?}: anchor and cursor swapped {a}..{b}"));
+            }
             let got = screen.copy_text(view.anchor.unwrap(), y, view.columns);
             if got != expected {
                 return Err(format!("{op:?}: {a}..{b} {got:?} != {expected:?}"));

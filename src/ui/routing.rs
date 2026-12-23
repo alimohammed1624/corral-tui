@@ -14,7 +14,7 @@ pub(super) enum Destination {
 }
 
 pub(super) enum Stroke {
-    Create(u64, K),
+    Then(u64, K),
     Rename(K, String),
     Key(input::Key),
     Start,
@@ -34,6 +34,8 @@ pub(super) struct Routing {
     serial: u64,
     creations: HashMap<u64, usize>,
     pub(super) follow: Option<u64>,
+    startup: Option<u64>,
+    pub(super) discard_line: bool,
     held: HashMap<Destination, Queue>,
     pub(super) paste: Option<Destination>,
     bracketed: HashSet<Id>,
@@ -41,6 +43,7 @@ pub(super) struct Routing {
     // events. Never infer the latter from a successful channel send.
     pending_open: HashMap<Id, usize>,
     acknowledged: HashSet<Id>,
+    pub(super) uncertain: HashSet<Id>,
     pub(super) repair: HashSet<Id>,
     pub(super) blocked: HashSet<Id>,
     // The terminal may have changed modes before focus is lost. Capture
@@ -48,6 +51,21 @@ pub(super) struct Routing {
     keys: HashMap<Id, HashMap<u32, Vec<u8>>>,
     releases: HashMap<Id, Vec<Request>>,
     pub(super) stale: HashMap<Id, String>,
+}
+impl Queue {
+    fn incomplete_line(&self) -> bool {
+        self.strokes
+            .iter()
+            .rev()
+            .find_map(|stroke| match stroke {
+                Stroke::Key(key) if key.kind != KeyEventKind::Release => {
+                    Some(key.ui(false).code != K::Enter)
+                }
+                Stroke::Text(_) => Some(true),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
 }
 impl Routing {
     pub(super) fn pinned(&self, id: &Id) -> bool {
@@ -72,7 +90,7 @@ impl Routing {
             return false;
         };
         for stroke in queue.strokes {
-            if let Stroke::Create(token, _) = stroke {
+            if let Stroke::Then(token, _) = stroke {
                 self.creations.remove(&token);
                 self.discard(&Destination::Creating(token));
                 if self.follow == Some(token) {
@@ -91,6 +109,7 @@ impl Routing {
         self.pending_open.remove(id);
         self.acknowledged.remove(id);
         self.repair.remove(id);
+        self.uncertain.remove(id);
         self.discard(&Destination::Pane(id.clone()))
     }
     pub(super) fn boundary(&mut self, id: Id, open: bool) {
@@ -121,11 +140,62 @@ impl Routing {
             self.repair.insert(id.clone());
             return true;
         }
+        if uncertain {
+            // An opening can reach the PTY even when its reply was lost.
+            // Only the user can decide whether to inject a closing marker.
+            self.uncertain.insert(id.clone());
+        }
         active || uncertain
     }
 }
 
 impl App {
+    pub(super) fn uncertain_paste(&self) -> bool {
+        self.focus
+            .as_ref()
+            .is_some_and(|id| self.route.uncertain.contains(id))
+    }
+    pub(super) fn resolve_paste(&mut self, close: bool) {
+        let id = self.focus.clone().unwrap();
+        self.route.uncertain.remove(&id);
+        if close {
+            self.route.repair.insert(id);
+        } else {
+            self.notice("Resuming without a closing paste marker");
+        }
+        self.resolve_input(self.active);
+    }
+    pub fn paste_outstanding(&self) -> bool {
+        !self.route.uncertain.is_empty()
+            || !self.route.pending_open.is_empty()
+            || !self.route.acknowledged.is_empty()
+            || !self.route.repair.is_empty()
+    }
+    pub fn waiting_for_delivery(&self, i: usize) -> bool {
+        let server = &self.servers[i];
+        self.route.creations.values().any(|&host| host == i)
+            || self.route.outstanding().any(|id| {
+                id.backend == server.host.id
+                    && server.loaded
+                    && !self.route.stale.contains_key(id)
+                    && !self.route.uncertain.contains(id)
+                    && !self.failed.contains_key(id)
+            })
+    }
+    pub fn offline(&self, i: usize) -> bool {
+        let server = &self.servers[i];
+        matches!(
+            server.connection,
+            Connection::Disconnected(_) | Connection::Reconnecting
+        ) || server.loaded
+            && server.panes().any(|p| self.route.stale.contains_key(&p.id))
+            && server
+                .panes()
+                .all(|p| p.id.exited || self.route.stale.contains_key(&p.id))
+    }
+    pub fn unsent_releases(&self) -> bool {
+        !self.route.releases.is_empty()
+    }
     pub fn waiting_for_input(&self) -> bool {
         !self.route.held.is_empty()
     }
@@ -195,16 +265,15 @@ impl App {
             return false;
         };
         match key {
-            K::Char('C' | 'c' | '%' | '"' | '|' | '-') => {
+            key if matches!(key, K::Char('C' | 'c' | '%' | '"' | '|' | '-'))
+                || self.route.follow.is_some() && Self::navigation(key) =>
+            {
                 if let Some(child) = self.reserve_creation() {
-                    if !matches!(key, K::Char('C' | 'c')) {
-                        self.zoom = false;
-                    }
-                    self.route_input(destination, Stroke::Create(child, key));
+                    self.route_input(destination, Stroke::Then(child, key));
                 }
             }
             K::Char(',' | '$' | 'r') => {
-                self.overlay = Overlay::PendingRename(key, destination, String::new())
+                self.overlay = Overlay::PendingRename(key, destination, Editor::default())
             }
             K::Char('x' | 'X' | '&' | '[') | K::PageUp => {
                 self.overlay = Overlay::Waiting(key, destination)
@@ -218,7 +287,7 @@ impl App {
     fn dependent(&mut self, i: usize, id: &Id, stroke: Stroke) {
         let server = &self.servers[i];
         let Some((session, tab)) = server.locate(id) else {
-            if let Stroke::Create(token, _) = stroke {
+            if let Stroke::Then(token, _) = stroke {
                 self.created(i, token, Err("Destination disappeared".to_owned()));
             } else {
                 self.notice("Rename destination disappeared");
@@ -226,10 +295,21 @@ impl App {
             return;
         };
         match stroke {
-            Stroke::Create(token, key) if self.route.creations.contains_key(&token) => {
+            Stroke::Then(token, key) if self.route.creations.contains_key(&token) => {
+                if Self::navigation(key) {
+                    let next = self.navigate(i, id, key).unwrap_or_else(|| id.clone());
+                    self.created(i, token, Ok(next));
+                    return;
+                }
+                if !matches!(key, K::Char('c' | 'C')) {
+                    self.zoomed.remove(&tab.id);
+                }
                 let (cap, creation) = match key {
                     K::Char('C') => (Cap::CREATE_SESSION, Creation::Session),
-                    K::Char('c') => (Cap::CREATE_TAB, Creation::Tab(session.id.clone())),
+                    K::Char('c') => (
+                        Cap::CREATE_TAB,
+                        Creation::Tab(session.id.clone(), Some(id.clone())),
+                    ),
                     K::Char('%' | '|') => (Cap::SPLIT, Creation::Split(id.clone(), Axis::Columns)),
                     _ => (Cap::SPLIT, Creation::Split(id.clone(), Axis::Rows)),
                 };
@@ -292,6 +372,7 @@ impl App {
         let id = match result {
             Ok(id) => id,
             Err(reason) => {
+                self.delivery_failed |= self.sending;
                 self.route.discard(&source);
                 if self.route.follow.is_none()
                     && matches!(
@@ -310,13 +391,34 @@ impl App {
         if self.route.paste.as_ref() == Some(&source) {
             self.route.paste = Some(target.clone());
         }
-        if let Some(mut queue) = self.route.held.remove(&source) {
-            if let Some(other) = self.route.held.remove(&target) {
-                queue.overflow |= other.overflow;
-                queue.bytes += other.bytes;
-                queue.strokes.extend(other.strokes);
+        // A detach immediately following a creation must still wait for
+        // the new incarnation's first attachment, even without a keystroke.
+        if !id.exited && server.locate(&id).is_some() && !self.ready.contains(&id) {
+            self.route.held.entry(source.clone()).or_default();
+        }
+        if let Some(next) = self.route.held.remove(&source) {
+            let queue = self.route.held.entry(target).or_default();
+            queue.bytes += next.bytes;
+            queue.overflow |= next.overflow
+                || queue.bytes > INPUT_BYTES
+                || queue.strokes.len() + next.strokes.len() > INPUT_REQUESTS;
+            queue.strokes.extend(next.strokes);
+        }
+        // Intermediate panes have a logical focus even when no frame
+        // is displayed between two queued navigation commands.
+        if let Some((_, tab)) = server.locate(&id)
+            && self.route.follow.is_some()
+        {
+            let tab_id = tab.id.clone();
+            self.tab_history.insert(tab_id.clone(), id.clone());
+            if let Some(tab) = self.servers[i]
+                .sessions
+                .iter_mut()
+                .flat_map(|s| &mut s.tabs)
+                .find(|t| t.id == tab_id)
+            {
+                tab.focused = Some(id.clone());
             }
-            self.route.held.insert(target, queue);
         }
         let keys: Vec<_> = self
             .forwarded
@@ -348,6 +450,14 @@ impl App {
             .filter_map(|(&token, &server)| (server == i).then_some(token))
             .collect();
         for token in tokens {
+            if self.route.startup == Some(token) {
+                self.route.startup = None;
+                self.route.discard_line = self
+                    .route
+                    .held
+                    .get(&Destination::Creating(token))
+                    .is_some_and(Queue::incomplete_line);
+            }
             self.route.creations.remove(&token);
             if self.route.follow == Some(token) {
                 self.route.follow = None;
@@ -359,6 +469,7 @@ impl App {
             self.route.stale.remove(&p.id);
             lost |= self.route.discard(&Destination::Pane(p.id.clone()));
         }
+        self.delivery_failed |= self.sending && (interrupted || lost);
         if interrupted {
             self.notice("Connection lost · paste may be incomplete");
         } else if lost {
@@ -377,6 +488,7 @@ impl App {
             }
             let interrupted = self.route.interrupt(&id);
             let lost = self.route.discard(&Destination::Pane(id));
+            self.delivery_failed |= self.sending && (interrupted || lost);
             if interrupted {
                 self.notice("Stale pane · paste may be incomplete");
             } else if lost {
@@ -386,6 +498,30 @@ impl App {
             self.route.stale.remove(&id);
         }
     }
+    pub(super) fn startup_ready(&mut self, i: usize) {
+        if let Some(token) = self.route.startup
+            && i == self.active
+            && self.servers[i].loaded
+        {
+            self.route.startup = None;
+            let result = self
+                .focus
+                .clone()
+                .filter(|id| self.servers[i].locate(id).is_some())
+                .ok_or_else(|| "No active pane".to_string());
+            if result.is_err() {
+                self.route.discard_line = self
+                    .route
+                    .held
+                    .get(&Destination::Creating(token))
+                    .is_some_and(Queue::incomplete_line);
+            }
+            if self.route.follow == Some(token) {
+                self.route.follow = None;
+            }
+            self.created(i, token, result);
+        }
+    }
     pub(super) fn destination(&mut self) -> Option<Destination> {
         if let Some(token) = self.route.follow {
             return Some(Destination::Creating(token));
@@ -393,12 +529,32 @@ impl App {
         if let Some(id) = &self.focus {
             return Some(Destination::Pane(id.clone()));
         }
-        self.notice("No active pane");
+        if self.initial_selection
+            && self.servers.len() == 1
+            && !self.servers[0].loaded
+            && matches!(
+                self.servers[0].connection,
+                Connection::Connecting | Connection::Connected
+            )
+            && let Some(token) = self.reserve_creation()
+        {
+            self.route.startup = Some(token);
+            return Some(Destination::Creating(token));
+        }
+        if self.initial_selection {
+            self.route.discard_line = true;
+            self.notice("No active pane · ignoring this line until Return");
+        } else {
+            self.notice("No active pane");
+        }
         None
     }
     fn check_input(&self, i: usize, id: &Id) -> Result<bool, String> {
         let server = &self.servers[i];
 
+        if self.route.uncertain.contains(id) {
+            return Err("Paste may be unfinished · input not sent".into());
+        }
         if id.exited {
             return Err("Program has ended".into());
         }
@@ -430,8 +586,9 @@ impl App {
                 Ok(true) => return self.deliver(i, id, stroke),
                 Ok(false) => (),
                 Err(reason) => {
+                    self.delivery_failed |= self.sending;
                     self.route.discard(&dest);
-                    if let Stroke::Create(token, _) = stroke {
+                    if let Stroke::Then(token, _) = stroke {
                         self.created(i, token, Err(reason));
                         return;
                     }
@@ -452,7 +609,7 @@ impl App {
             .get(&dest)
             .is_some_and(|queue| queue.overflow)
         {
-            if let Stroke::Create(token, _) = stroke {
+            if let Stroke::Then(token, _) = stroke {
                 self.created(self.active, token, Err("Input queue full".into()));
             }
             self.notice("Input queue full · input not sent");
@@ -467,7 +624,7 @@ impl App {
             || (!self.route.held.contains_key(&dest) && self.route.held.len() >= MAX_DESTINATIONS)
         {
             self.route.discard(&dest);
-            if let Stroke::Create(token, _) = stroke {
+            if let Stroke::Then(token, _) = stroke {
                 self.created(self.active, token, Err("Input queue full".into()));
             }
             if self.route.held.len() < MAX_DESTINATIONS {
@@ -499,6 +656,7 @@ impl App {
             .collect();
         for id in repairs {
             self.route.repair.remove(&id);
+            self.route.acknowledged.insert(id.clone());
             self.outbox.push((i, Request::Input(id, CLOSE.to_vec())));
             self.notice("Incomplete paste · closing bracketed paste before input");
         }
@@ -521,19 +679,15 @@ impl App {
                     .map(|req| (i, req)),
             );
         }
-        let pending: Vec<_> = self
-            .route
-            .outstanding()
-            .filter(|id| {
-                id.backend == self.servers[i].host.id
-                    && self
-                        .route
-                        .held
-                        .contains_key(&Destination::Pane((*id).clone()))
-            })
-            .cloned()
-            .collect();
-        for id in pending {
+        // A queued navigation can resolve to a pane already ready in
+        // this same event. Drain its continuation before the next tty read.
+        while let Some(id) = self.route.held.keys().find_map(|dest| {
+            let Destination::Pane(id) = dest else {
+                return None;
+            };
+            (id.backend == self.servers[i].host.id && !matches!(self.check_input(i, id), Ok(false)))
+                .then(|| id.clone())
+        }) {
             let dest = Destination::Pane(id.clone());
             match self.check_input(i, &id) {
                 Ok(true) => {
@@ -541,6 +695,9 @@ impl App {
                         continue;
                     };
                     if queue.overflow {
+                        self.route.held.insert(dest.clone(), queue);
+                        self.route.discard(&dest);
+                        self.delivery_failed |= self.sending;
                         self.notice("Input queue full · queued input not sent");
                         continue;
                     }
@@ -550,9 +707,30 @@ impl App {
                 }
                 Ok(false) => (),
                 Err(reason) => {
+                    self.delivery_failed |= self.sending;
                     self.route.discard(&dest);
                     self.notice(&format!("Input not sent · {reason}"));
                 }
+            }
+        }
+        if i == self.active
+            && let Overlay::PendingRename(key, Destination::Pane(id), field) = &mut self.overlay
+            && !field.touched
+            && !field.selected
+            && let Some((s, t)) = self.servers[i].locate(id)
+        {
+            let name = match key {
+                K::Char(',') => Some(t.title.as_str()),
+                K::Char('$') => Some(s.title.as_str()),
+                _ => t
+                    .root
+                    .panes()
+                    .into_iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.title.as_str()),
+            };
+            if let Some(name) = name {
+                *field = Editor::select(name);
             }
         }
         if let Overlay::Waiting(_, Destination::Creating(token))
@@ -575,7 +753,7 @@ impl App {
         let screen = self.screens.get_mut(id).unwrap();
         let modes = screen.modes();
         let bytes = match stroke {
-            Stroke::Create(..) | Stroke::Rename(..) => return self.dependent(i, id, stroke),
+            Stroke::Then(..) | Stroke::Rename(..) => return self.dependent(i, id, stroke),
             Stroke::Key(mut key) => {
                 screen.bottom();
                 if key.kind == KeyEventKind::Release

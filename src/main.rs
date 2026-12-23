@@ -41,6 +41,11 @@ use tokio::{
     after_help = "Ctrl-b ?  Help    Ctrl-b d  Detach    Ctrl-b w  Switch\nConfig: $XDG_CONFIG_HOME/corral/config.toml"
 )]
 struct Cli {
+    #[command(subcommand)]
+    action: Option<corral::update::Action>,
+    /// Disable background release checks and update notices
+    #[arg(long)]
+    no_update_check: bool,
     /// Run private local Bash shells without connecting to any server
     #[arg(long)]
     demo: bool,
@@ -60,6 +65,7 @@ struct Cli {
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    update_check: bool,
     prefix: String,
     sidebar_width: u16,
     backends: Vec<String>,
@@ -75,6 +81,7 @@ impl Default for Config {
             backends: vec!["herdr-core".into(), "rex".into()],
             sockets: Default::default(),
             ssh: Default::default(),
+            update_check: true,
             log: false,
         }
     }
@@ -345,6 +352,7 @@ fn probe(palette: &mut Palette) -> Result<Probe> {
 
 fn cursor(c: Cursor) -> ShapeCmd {
     match (c.shape, c.blinking) {
+        (Shape::Default, _) => ShapeCmd::DefaultUserShape,
         (Shape::Block, false) => ShapeCmd::SteadyBlock,
         (Shape::Block, true) => ShapeCmd::BlinkingBlock,
         (Shape::Bar, false) => ShapeCmd::SteadyBar,
@@ -601,8 +609,44 @@ fn enable_input(keyboard: bool) -> Result<()> {
     Ok(())
 }
 
+// Drain each adapter independently. Traffic from a busy PTY is not
+// progress, and a healthy worker cannot prolong a stalled peer's grace.
+#[derive(Default)]
+struct Drain {
+    progress: Option<Instant>,
+    finished: bool,
+}
+impl Drain {
+    fn observe(&mut self, event: &Event) -> bool {
+        if matches!(
+            event,
+            Event::DeliveryProgress
+                | Event::Created(..)
+                | Event::Attached(..)
+                | Event::PasteBoundary(..)
+        ) {
+            self.progress = Some(Instant::now());
+        }
+        matches!(
+            event,
+            Event::Created(_, Err(_))
+                | Event::Attached(_, Err(_))
+                | Event::InputRejected(..)
+                | Event::Error(_)
+                | Event::Connection(Connection::Disconnected(_) | Connection::Reconnecting)
+        )
+    }
+    fn expired(&self, start: Instant) -> bool {
+        start.elapsed() >= Duration::from_secs(30)
+            || self.progress.unwrap_or(start).elapsed() >= Duration::from_secs(5)
+    }
+}
 async fn run() -> Result<()> {
     let cli = Cli::parse();
+    let state = xdg("XDG_STATE_HOME", ".local/state").ok();
+    if let Some(action) = cli.action {
+        return action.run(state).await;
+    }
     let config = Config::read()?;
     let prefix = config.key()?;
     let adapters = register(&cli, &config)?;
@@ -640,7 +684,7 @@ async fn run() -> Result<()> {
         awaiting_version,
         keyboard,
         widths,
-        mut early,
+        early,
     } = probe(&mut palette)?;
     enable_input(keyboard)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(TtyOutput))?;
@@ -657,6 +701,12 @@ async fn run() -> Result<()> {
     let mut painter = Painter::default();
 
     let mut app = App::for_backends(&adapters, prefix, config.sidebar_width);
+    if let Ok(home) = env::var("HOME") {
+        app.set_local_home(&home, |id| {
+            cli.demo
+                || (!config.ssh.contains_key(id) && !cli.ssh.iter().any(|(name, _)| name == id))
+        });
+    }
     let (palette_tx, palette_rx) = tokio::sync::watch::channel(palette.clone());
     app.palette = palette;
     app.palette_tx = Some(palette_tx);
@@ -664,19 +714,38 @@ async fn run() -> Result<()> {
     app.native_kitty = native_kitty;
     app.cell = pixel_size();
     app.local_demo = cli.demo;
+    if !cli.demo
+        && let Some(dir) = state.clone()
+    {
+        app.restore_position(
+            dir,
+            if cli.backend.is_empty() {
+                &config.backends
+            } else {
+                &cli.backend
+            },
+        );
+    }
+    if corral::update::enabled(cli.no_update_check, config.update_check)
+        && let Some(dir) = state
+    {
+        app.enable_updates(dir);
+    }
     let mut senders = vec![];
+    let mut workers = vec![];
     // A queued PTY read can cost a full frame in a debug build. Keep the
     // backlog small at every hop so the focused shell's echo gets a turn.
     let (bus, mut events) = mpsc::channel::<(usize, Event)>(4);
     for (i, backend) in adapters.into_iter().enumerate() {
         let (tx, rx) = mpsc::channel(512);
-        senders.push(tx.clone());
+        senders.push(Some(tx.clone()));
+        let client = tx.downgrade();
         tx.send(Request::List).await?;
         tx.send(Request::Subscribe).await?;
         let (out, mut incoming) = mpsc::channel(2);
         let relay = bus.clone();
         let task = tokio::spawn(backend.run_with_palette(rx, out, palette_rx.clone()));
-        tokio::spawn(async move {
+        workers.push(tokio::spawn(async move {
             while let Some(event) = incoming.recv().await {
                 const CHUNK: usize = 16384;
                 if let Event::Terminal(id, Output::Live(bytes) | Output::Replay(bytes)) = &event
@@ -704,6 +773,7 @@ async fn run() -> Result<()> {
                 }
             }
             let reason = match task.await {
+                Ok(Ok(())) if client.strong_count() == 0 => return,
                 Ok(Ok(())) => "Connection closed".into(),
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => e.to_string(),
@@ -711,8 +781,9 @@ async fn run() -> Result<()> {
             let _ = relay
                 .send((i, Event::Connection(Connection::Disconnected(reason))))
                 .await;
-        });
+        }));
     }
+    drop(bus);
     // Open a separate file description so O_NONBLOCK cannot affect the shell.
     let mut options = OpenOptions::new();
     options
@@ -731,11 +802,19 @@ async fn run() -> Result<()> {
     let mut backlog: Vec<_> = senders.iter().map(|_| Backlog::default()).collect();
     let mut batch = Vec::with_capacity(4);
     let mut last_frame = terminal::size()?;
+    let mut last_bell: Option<Instant> = None;
+    let mut shape = ShapeCmd::DefaultUserShape;
     let mut buf = [0; 16384];
     app.enhanced_keyboard = keyboard;
     use corral::input::Outer;
     use crossterm::event::KeyEventKind;
     let mut exit_key = None;
+    let mut start = None;
+    let mut drains: Vec<_> = workers.iter().map(|_| Drain::default()).collect();
+    let mut clean = false;
+    // The first tty read can arrive during probing. Route it through the
+    // same startup holding policy as subsequent input.
+    parser.push(&early, |event| app.outer(event));
     let mut interval = time::interval(Duration::from_millis(16));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
@@ -767,18 +846,18 @@ async fn run() -> Result<()> {
                 // SIGWINCH and an answer can arrive in the same poll cycle.
                 let (cols,rows)=terminal::size()?;
                 if (cols, rows) != last_frame {app.input(Input::Resize(cols, rows));}
-                if !early.is_empty(){parser.push(&std::mem::take(&mut early),|event|app.outer(event))}
                 parser.push(&buf[..n],|event|{
-                    if app.quit {
-                        if let Outer::Key(k)=event && k.kind==KeyEventKind::Release && exit_key==Some(k.number) {exit_key=None;}
-                        return;
-                    }
+                    if let Outer::Key(k)=&event && k.kind==KeyEventKind::Release && exit_key==Some(k.number) {exit_key=None;}
+                    if app.quit && app.sending {return;}
                     let pressed=match &event {
                         Outer::Key(k) if k.enhanced && k.kind==KeyEventKind::Press=>Some(k.number),
                         _=>None,
                     };
                     app.outer(event);
-                    if app.quit {exit_key=pressed;}
+                    if app.quit {
+                        exit_key=pressed;
+                        if !app.sending {app.begin_detach();}
+                    }
                 });
             }
             _=resize.recv()=>{
@@ -791,6 +870,10 @@ async fn run() -> Result<()> {
                 parser.expire(|e|app.outer(e));
                 app.tick();
                 if app.dirty {
+                    if app.focused_bell() && last_bell.is_none_or(|at| at.elapsed() >= Duration::from_millis(250)) {
+                        execute!(io::stdout(), crossterm::style::Print('\x07'))?;
+                        last_bell=Some(Instant::now());
+                    }
                     let kitty=app.kitty;
                     if kitty {execute!(io::stdout(),terminal::BeginSynchronizedUpdate)?;}
                     terminal.try_draw(|f| -> io::Result<()> {
@@ -810,9 +893,14 @@ async fn run() -> Result<()> {
                         }
                         Ok(())
                     })?;
-                    if let Some(c)=app.cursor{execute!(io::stdout(),cursor(c))?}
+                    let next = app.cursor.map(cursor).unwrap_or(ShapeCmd::DefaultUserShape);
+                    if next != shape {
+                        execute!(io::stdout(),next)?;
+                        shape = next;
+                    }
                     if kitty {execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
                 }
+                app.poll_updates();
             }
             Some((i,event))=next_event(&mut events,&mut batch,app.focused_id())=>{
                 if let Some(log)=&mut log {
@@ -822,27 +910,43 @@ async fn run() -> Result<()> {
                         _=>{}
                     }
                 }
-                if backlog[i].invalidate(&event) {app.notice("Pane unavailable · queued input not sent");}
-                app.event(i,event)
+                if app.sending {
+                    app.delivery_failed |= drains[i].observe(&event);
+                }
+                // After closing the sender only acknowledgements matter.
+                // No more screen events can generate requests.
+                if senders[i].is_some() || matches!(event,Event::PasteBoundary(..)) {
+                    if backlog[i].invalidate(&event) {
+                        app.delivery_failed |= app.sending;
+                        app.notice("Pane unavailable · queued input not sent");
+                    }
+                    if !matches!(event,Event::DeliveryProgress){app.event(i,event)}
+                }
             }
         }
         if app.quit {
-            break;
+            if app.sending {
+                break;
+            }
+            app.begin_detach();
+        }
+        if app.sending {
+            let since = *start.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(150) && !app.show_sending {
+                app.show_sending = true;
+                app.dirty = true;
+            }
         }
         if let Some(data) = app.clipboard.take() {
             write!(io::stdout(), "\x1b]52;c;{data}\x07")?;
             io::stdout().flush()?;
         }
-        if !early.is_empty()
-            && app
-                .outbox
-                .iter()
-                .any(|(_, r)| matches!(r, Request::Attach(..)))
-        {
-            parser.push(&std::mem::take(&mut early), |event| app.outer(event));
-        }
         for (i, req) in std::mem::take(&mut app.outbox) {
+            if senders[i].is_none() {
+                continue;
+            }
             if let Err(req) = backlog[i].push(req) {
+                app.delivery_failed |= app.sending;
                 if let Request::Create(token, _) = *req {
                     app.event(i, Event::Created(token, Err("Request queue full".into())));
                 } else {
@@ -851,10 +955,12 @@ async fn run() -> Result<()> {
             }
         }
         for (q, tx) in backlog.iter_mut().zip(&senders) {
+            let Some(tx) = tx else { continue };
             while !q.requests.is_empty() {
                 match tx.try_reserve() {
                     Ok(permit) => permit.send(q.pop()),
                     Err(mpsc::error::TrySendError::Closed(_)) => {
+                        app.delivery_failed |= app.sending;
                         *q = Backlog::default();
                         app.notice("Backend disconnected · request not sent");
                     }
@@ -862,6 +968,54 @@ async fn run() -> Result<()> {
                 }
             }
         }
+        if let Some(since) = start {
+            for (i, drain) in drains.iter_mut().enumerate() {
+                if drain.finished {
+                    continue;
+                }
+                let waiting = app.waiting_for_delivery(i) || !backlog[i].requests.is_empty();
+                let offline = app.offline(i);
+                if !waiting || offline {
+                    // Closing the channel asks the worker to finish every
+                    // accepted write, including its final acknowledgement.
+                    senders[i].take();
+                }
+                if workers[i].is_finished() || offline {
+                    app.delivery_failed |= waiting;
+                    drain.finished = true;
+                    if offline {
+                        workers[i].abort();
+                    }
+                } else if drain.expired(since) {
+                    app.delivery_failed = true;
+                    senders[i].take();
+                    workers[i].abort();
+                    drain.finished = true;
+                }
+            }
+            if drains.iter().all(|d| d.finished) && events.is_empty() && batch.is_empty() {
+                clean = true;
+                break;
+            }
+        }
+    }
+    if !app.sending {
+        // Signals and tty EOF never wait on a backend. Offer the closing
+        // markers and releases without overtaking an older queued write.
+        app.begin_detach();
+        for (i, req) in std::mem::take(&mut app.outbox) {
+            if !backlog[i].requests.is_empty()
+                || senders[i]
+                    .as_ref()
+                    .is_none_or(|tx| tx.try_send(req).is_err())
+            {
+                app.delivery_failed = true;
+            }
+        }
+        app.delivery_failed |= backlog.iter().any(|q| !q.requests.is_empty())
+            || (0..workers.len()).any(|i| app.waiting_for_delivery(i));
+        drop(senders);
+        clean = true;
     }
     painter.update(&mut io::stdout(), vec![])?;
     drop(input);
@@ -878,28 +1032,43 @@ async fn run() -> Result<()> {
         });
     }
     Guard::restore();
-    app.detach_all();
-    drop(bus);
-    // Give adapters a bounded opportunity to unsubscribe before runtime shutdown.
-    let _ = time::timeout(Duration::from_millis(500), async {
-        for (i, req) in backlog
-            .into_iter()
-            .enumerate()
-            .flat_map(|(i, q)| q.requests.into_iter().map(move |r| (i, r)))
-            .chain(app.outbox)
-        {
-            let _ = senders[i].send(req).await;
-        }
-        drop(senders);
-        while events.recv().await.is_some() {}
-    })
-    .await;
+    app.save_position();
+    if app.delivery_failed
+        || app.paste_outstanding()
+        || app.unsent_releases()
+        || app.waiting_for_input()
+        || !clean
+    {
+        let what = if app.paste_outstanding() {
+            "paste may be unfinished, subsequent input may be missing"
+        } else if app.unsent_releases() {
+            "some key or mouse releases were not sent"
+        } else {
+            "some queued input or pane changes could not be confirmed"
+        };
+        eprintln!("corral: {what}");
+    }
+    if let Some(exe) = app.restart {
+        corral::update::restart(&exe)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod registration {
     use super::*;
+
+    #[test]
+    fn detach_idle_timeout_ignores_pty_output_and_total_time_is_bounded() {
+        let mut drain = Drain::default();
+        let start = Instant::now() - Duration::from_secs(6);
+        assert!(!drain.observe(&Event::Terminal(Id::new("demo", 1), Output::Live(vec![42]))));
+        assert!(drain.expired(start));
+        assert!(!drain.observe(&Event::DeliveryProgress));
+        assert!(!drain.expired(start));
+        assert!(drain.expired(Instant::now() - Duration::from_secs(31)));
+        assert!(drain.observe(&Event::Error("lost".into())));
+    }
 
     #[test]
     fn ambiguous_legacy_prefixes_have_an_actionable_warning() {

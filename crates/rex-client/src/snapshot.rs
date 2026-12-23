@@ -386,11 +386,13 @@ fn restore_modes(vt: &mut String, modes: u64, shape: u8) {
         let action = if enabled(bit) { 'h' } else { 'l' };
         let _ = write!(vt, "\x1b[?{mode}{action}");
     }
+    // A v1 snapshot cannot distinguish an untouched default block
+    // from an explicit block. Do not override the user's outer default.
     let style = match shape {
-        0 => 5,
-        2 => 3,
-        _ => 1,
-    } + i32::from(!enabled(12));
+        0 => 5 + i32::from(!enabled(12)),
+        2 => 3 + i32::from(!enabled(12)),
+        _ => 0,
+    };
     let _ = write!(vt, "\x1b[{style} q");
 }
 type Style = [u8; 16];
@@ -442,7 +444,8 @@ struct Wrap {
 
 // Page strings are untrusted. Only reconstruct links the viewer can show,
 // never interpolate the peer's OSC parameters or explicit IDs.
-fn safe_uri(bytes: &[u8]) -> Option<&str> {
+/// OSC 8 targets safe to forward across a local or remote terminal boundary.
+pub fn safe_uri(bytes: &[u8]) -> Option<&str> {
     if bytes.len() > 2048 {
         return None;
     }
@@ -450,6 +453,15 @@ fn safe_uri(bytes: &[u8]) -> Option<&str> {
     if uri.chars().any(|c|c.is_control() || c.is_whitespace() ||
         matches!(c,'\\'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{10eeee}')) {
         return None;
+    }
+    if let Some(mail) = uri.strip_prefix("mailto:") {
+        return (!mail.is_empty()
+            && !mail.starts_with('/')
+            && !mail
+                .as_bytes()
+                .windows(3)
+                .any(|w| w.eq_ignore_ascii_case(b"%0a") || w.eq_ignore_ascii_case(b"%0d")))
+        .then_some(uri);
     }
     let authority = uri
         .strip_prefix("https://")
@@ -663,13 +675,20 @@ mod tests {
         data
     }
     #[test]
-    fn only_safe_web_links_can_enter_replay() {
+    fn only_safe_links_can_enter_replay() {
+        assert_eq!(
+            safe_uri(b"mailto:me@example.org?subject=hi"),
+            Some("mailto:me@example.org?subject=hi")
+        );
         assert_eq!(
             safe_uri(b"https://example.org/a"),
             Some("https://example.org/a")
         );
         for bad in [
             "file:///etc/passwd",
+            "mailto:",
+            "mailto://bad",
+            "mailto:a@b%0D%0ACC:c@d",
             "https://bad@ok",
             "https://bad/\x1b]52;;",
             "https://bad/\u{202e}",

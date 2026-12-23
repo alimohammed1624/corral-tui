@@ -185,7 +185,7 @@ impl Demo {
     fn create(&mut self, creation: Creation) -> anyhow::Result<Id> {
         match creation {
             Creation::Session => Ok(self.session()),
-            Creation::Tab(id) => {
+            Creation::Tab(id, _) => {
                 let tab = self.tab();
                 let pane = tab.focused.clone().unwrap();
                 let session = self
@@ -374,7 +374,11 @@ impl Backend for Demo {
             .await?;
         let (tx, mut rx) = mpsc::channel::<PtyOutput>(2);
         let (written, mut completed) = mpsc::channel::<Written>(256);
+        let mut draining = false;
         loop {
+            if draining && self.shells.values().all(|s| s.pending == 0) {
+                break;
+            }
             tokio::select! {
                 Some((id,n,boundary,ok))=completed.recv()=>{
                     let Some(shell)=self.shells.get_mut(&id) else {continue};
@@ -384,14 +388,16 @@ impl Backend for Demo {
                         events.send(Event::InputRejected(id.clone(),"Shell input closed".into())).await?;
                     }else if let Some(open)=boundary {
                         events.send(Event::PasteBoundary(id.clone(),open)).await?;
+                    }else if draining {
+                        events.send(Event::DeliveryProgress).await?;
                     }
                     if shell.blocked && shell.pending<INPUT_REQUESTS/4 && shell.bytes<INPUT_BYTES/4 {
                         shell.blocked=false;
                         events.send(Event::InputBlocked(id,false)).await?;
                     }
                 }
-                req=requests.recv()=>{
-                    let Some(req)=req else{break};
+                req=requests.recv(),if !draining=>{
+                    let Some(req)=req else{draining=true;continue};
                     use Request::*;
                     let req=match req {
                         FocusReport(id,on)=>Input(id,if on {b"\x1b[I"}else{b"\x1b[O"}.to_vec()),

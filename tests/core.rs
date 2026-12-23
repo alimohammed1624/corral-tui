@@ -1242,6 +1242,7 @@ fn creation_follows_only_the_returned_id_and_preserves_input_across_navigation()
             assert_eq!(app.focused_id(), Some(&Id::new("demo", 1)));
             app.event(0, Event::Created(token, Ok(Id::new("demo", 2))));
             render(&mut app);
+            let navigate = navigate && action == 'c';
             assert_eq!(
                 input_bytes(&app, 2),
                 if navigate {
@@ -1279,7 +1280,7 @@ fn copy_tracks_history_reflow_and_reports_eviction() {
     );
     prefix(&mut app);
     key(&mut app, '[');
-    for k in ['g', ' ', 'j', 'j'] {
+    for k in ['g', 'V', 'j', 'j'] {
         key(&mut app, k)
     }
     emit(&mut app, &"added\r\n".repeat(7));
@@ -1293,7 +1294,7 @@ fn copy_tracks_history_reflow_and_reports_eviction() {
     );
     prefix(&mut app);
     key(&mut app, '[');
-    for k in ['g', ' ', 'j'] {
+    for k in ['g', 'V', 'j'] {
         key(&mut app, k)
     }
     emit(&mut app, &"new\r\n".repeat(5100));
@@ -1403,7 +1404,7 @@ fn reflow_preserves_partial_logical_line() {
     );
     prefix(&mut app);
     key(&mut app, '[');
-    for c in ['g', 'j', ' '] {
+    for c in ['g', 'j', 'V'] {
         key(&mut app, c);
     }
     for width in [12, 4, 20] {
@@ -1858,7 +1859,17 @@ fn only_confirmed_open_pastes_are_repaired_for_the_exact_incarnation() {
         }
         key(&mut app, 'z');
         let frame = render(&mut app);
-        if !closed {
+        if !ack && stamp == 1 {
+            assert!(frame.contains("Paste may be unfinished"));
+            assert!(
+                !app.outbox
+                    .iter()
+                    .any(|(_, r)| matches!(r, Request::Input(..)))
+            );
+            tty_bytes(&mut app, b"\x02?");
+            assert!(render(&mut app).contains("Close unfinished paste"));
+            tty_bytes(&mut app, b"q\x02]z");
+        } else if !closed {
             assert!(frame.contains("incomplete"));
         }
         let bytes: Vec<_> = app
@@ -1872,7 +1883,7 @@ fn only_confirmed_open_pastes_are_repaired_for_the_exact_incarnation() {
                 }
             })
             .collect();
-        if ack && !closed && stamp == 1 {
+        if !closed && stamp == 1 {
             assert_eq!(bytes, vec![b"\x1b[201~".as_slice(), b"z"]);
         } else {
             assert_eq!(bytes, vec![b"z"]);
@@ -2201,7 +2212,7 @@ fn dependent_creation_waits_for_prior_input_and_fails_as_a_chain() {
         tty_bytes(&mut app, b"\x02c\x02,build\rA\x02%B");
         assert!(matches!(
             &app.outbox[..],
-            [(0, Request::Create(1, Creation::Tab(_)))]
+            [(0, Request::Create(1, Creation::Tab(..)))]
         ));
         if !success {
             app.event(0, Event::Created(1, Err("denied".into())));
@@ -2326,4 +2337,477 @@ fn closing_the_rightmost_nested_leaf_selects_its_neighbour() {
     app.event(0, Event::Tree(next));
     assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
     assert!(!render(&mut app).contains("Closing"));
+}
+
+#[test]
+fn startup_holds_one_servers_input_or_discards_the_whole_ambiguous_line() {
+    for count in [1, 2] {
+        let mut app = App::new(
+            (0..count)
+                .map(|i| Host {
+                    id: if i == 0 {
+                        "demo".into()
+                    } else {
+                        "other".into()
+                    },
+                    title: format!("host {i}"),
+                    capabilities: Capabilities::all(),
+                })
+                .collect(),
+            'b',
+            24,
+        );
+        tty_bytes(&mut app, b"echo ");
+        app.event(0, Event::Connection(Connection::Connected));
+        app.event(0, Event::Tree(sessions(1)));
+        draw_without_ack(&mut app);
+        tty_bytes(&mut app, b"\x1b[200~NOTACOMMAND\x1b[201~");
+        app.event(0, Event::Attached(Id::new("demo", 1), Ok(())));
+        tty_bytes(&mut app, b" suffix\rnext\r");
+        assert_eq!(
+            input_bytes(&app, 1),
+            if count == 1 {
+                b"echo NOTACOMMAND suffix\rnext\r".as_slice()
+            } else {
+                b"next\r"
+            }
+        );
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Focus(_)))
+        );
+    }
+}
+
+#[test]
+fn pending_navigation_uses_the_new_tree_before_a_redraw_and_remembers_logical_focus() {
+    let mut app = tree_app(2);
+    let mut tree = sessions(2);
+    // The second tab has a distinct pane ID.
+    tree[0].tabs[1].root = pane(9);
+    tree[0].tabs[0].root = split();
+    app.event(0, Event::Tree(tree.clone()));
+    render(&mut app);
+    tty_bytes(
+        &mut app,
+        b"\x02o\x02%\x02\x1b[Dmiddle\x02nother\x02pback\x02z",
+    );
+    let token = app
+        .outbox
+        .iter()
+        .find_map(|(_, req)| match req {
+            Request::Create(token, _) => Some(*token),
+            _ => None,
+        })
+        .unwrap();
+    let Layout::Split { second, .. } = &mut tree[0].tabs[0].root else {
+        unreachable!()
+    };
+    **second = Layout::Split {
+        id: Id::new("demo", "inner"),
+        axis: Axis::Columns,
+        ratio: 500,
+        first: Box::new(pane(2)),
+        second: Box::new(pane(3)),
+    };
+    tree[0].tabs[0].focused = Some(Id::new("demo", 3));
+    app.event(0, Event::Tree(tree.clone()));
+    app.event(0, Event::Created(token, Ok(Id::new("demo", 3))));
+    for _ in 0..4 {
+        render(&mut app);
+        app.event(0, Event::Tree(tree.clone()));
+    }
+    assert!(render(&mut app).contains("ZOOM"));
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+    assert_eq!(input_bytes(&app, 2), b"middleback");
+    assert_eq!(input_bytes(&app, 9), b"other");
+    assert!(input_bytes(&app, 1).is_empty() && input_bytes(&app, 3).is_empty());
+    tty_bytes(&mut app, b"\x02\x1b[C");
+    assert!(!render(&mut app).contains("ZOOM"));
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 3)));
+    tty_bytes(&mut app, b"\x02\x1b[Z");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+}
+
+#[test]
+fn detach_waits_for_attachment_and_reports_failed_dependencies() {
+    for step in 0..=2 {
+        let mut app = tree_app(1);
+        tty_bytes(&mut app, b"\x02cecho hi\r\x02d");
+        assert!(app.quit);
+        app.begin_detach();
+        let token = app
+            .outbox
+            .iter()
+            .find_map(|(_, r)| match r {
+                Request::Create(token, _) => Some(*token),
+                _ => None,
+            })
+            .unwrap();
+        assert!(app.waiting_for_delivery(0));
+        tty_bytes(&mut app, b"ignored");
+        assert!(!app.quit);
+        if step == 0 {
+            app.event(0, Event::Created(token, Err("refused".into())));
+        } else {
+            let id = Id::new("demo", 2);
+            app.event(0, Event::Tree(sessions(2)));
+            app.event(0, Event::Created(token, Ok(id.clone())));
+            draw_without_ack(&mut app);
+            assert!(app.waiting_for_delivery(0));
+            app.event(
+                0,
+                Event::Attached(
+                    id,
+                    if step == 1 {
+                        Err("gone".into())
+                    } else {
+                        Ok(())
+                    },
+                ),
+            );
+        }
+        assert!(!app.waiting_for_delivery(0));
+        assert_eq!(app.delivery_failed, step != 2);
+        assert!(input_bytes(&app, 1).is_empty());
+        assert_eq!(
+            input_bytes(&app, 2),
+            if step == 2 {
+                b"echo hi\r".as_slice()
+            } else {
+                b""
+            }
+        );
+        tty_bytes(&mut app, b"\x02d");
+        assert!(app.quit);
+    }
+}
+
+#[test]
+fn pending_new_tab_inherits_from_the_pane_selected_by_the_preceding_keys() {
+    for (sequence, expected) in [
+        (b"\x02%\x02c".as_slice(), "2"),
+        (b"\x02%\x02\x1b[D\x02c", "1"),
+    ] {
+        let mut app = tree_app(1);
+        app.outbox.clear();
+        tty_bytes(&mut app, sequence);
+        let mut tree = sessions(1);
+        tree[0].tabs[0].root = split();
+        app.event(0, Event::Tree(tree));
+        app.event(0, Event::Created(1, Ok(Id::new("demo", 2))));
+        render(&mut app);
+        assert!(app.outbox.iter().any(|(_,req)|matches!(req,Request::Create(_,Creation::Tab(_,Some(source))) if source.local==expected)));
+    }
+}
+
+#[test]
+fn explicit_reselection_claims_size_but_automatic_focus_and_noop_moves_do_not() {
+    for (name, data) in [
+        ("digit", "\x021"),
+        ("switch", "\x02w"),
+        ("tab click", "\x1b[<0;27;1M"),
+        ("pane click", "\x1b[<0;31;6M"),
+        ("sidebar tab", "\x1b[<0;8;4M"),
+        ("sidebar pane", "\x1b[<0;8;5M"),
+    ] {
+        let mut app = tree_app(1);
+        let claims = |app: &App| {
+            app.outbox
+                .iter()
+                .filter(|(_, r)| matches!(r,Request::Focus(id) if *id==Id::new("demo",1)))
+                .count()
+        };
+        assert_eq!(claims(&app), 0);
+        tty_bytes(&mut app, b"\x02z\x02\x1b[C\x02o\x02n\x029");
+        app.event(0, Event::Tree(sessions(1)));
+        assert!(render(&mut app).contains("ZOOM"));
+        assert_eq!(claims(&app), 0);
+        tty_bytes(&mut app, data.as_bytes());
+        render(&mut app);
+        if name == "switch" {
+            tty_bytes(&mut app, b"\r");
+            render(&mut app);
+        }
+        assert_eq!(claims(&app), 1, "{name}");
+    }
+}
+
+#[test]
+fn rename_and_switch_share_grapheme_and_word_editing() {
+    for (keys, expected) in [
+        ("ab cd\x17", "ab"),
+        ("abc\x01X\x05Y", "XabcY"),
+        ("abc\x02X\x06Y", "abXcY"),
+        ("abc\x02\x15", "c"),
+        ("abc\x02\x0b", "ab"),
+        ("abc\x08X", "abX"),
+        ("ab cd\x1bbX\x1bfY", "ab XcdY"),
+        ("ab cd\x1b\x7fX", "ab X"),
+        ("a界e\u{301}z\x1b[D\x7f\x1b[D\x1b[3~", "az"),
+        ("界\x1b[Hx\x1b[Fy", "x界y"),
+        ("abc\x1b[120;5u\x1b[120;9u", "abc"),
+        ("\x1b[Ha\x1b[Fz", "ashell1z"),
+    ] {
+        let mut app = tree_app(1);
+        tty_bytes(&mut app, b"\x02t");
+        let frame = render(&mut app);
+        assert!(frame.contains("Rename tab 1") && frame.contains("› shell1"));
+        tty_bytes(&mut app, keys.as_bytes());
+        tty_bytes(&mut app, b"\r");
+        assert!(
+            matches!(app.outbox.last(),Some((_,Request::Rename(_,s))) if s==expected),
+            "{keys:?} -> {:?}",
+            app.outbox.last()
+        );
+    }
+    let mut app = tree_app(14);
+    tty_bytes(&mut app, b"\x02r");
+    render(&mut app);
+    tty_bytes(&mut app, b"first\x03");
+    assert!(!render(&mut app).contains("Rename"));
+    tty_bytes(&mut app, b"\x02w");
+    assert!(render(&mut app).contains("tab 14 · pane 1"));
+    tty_bytes(&mut app, b"\x0e\x0e\x10\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+    tty_bytes(&mut app, b"\x02w");
+    render(&mut app);
+    tty_bytes(&mut app, b"tab 4\x1b[D1\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 14)));
+    tty_bytes(&mut app, b"\x02T");
+    assert!(render(&mut app).contains("tab 14 · Demo / work"));
+}
+
+fn hosts(names: &[&str]) -> App {
+    App::new(
+        names
+            .iter()
+            .map(|id| Host {
+                id: id.to_string(),
+                title: id.to_string(),
+                capabilities: Capabilities::all(),
+            })
+            .collect(),
+        'b',
+        24,
+    )
+}
+fn publish(app: &mut App, i: usize, mut tree: Vec<Session>, name: &str, preferred: u8) {
+    for s in &mut tree {
+        s.id.backend = name.into();
+        for t in &mut s.tabs {
+            t.id.backend = name.into();
+            if let Layout::Leaf(p) = &mut t.root {
+                p.id.backend = name.into();
+            }
+        }
+    }
+    app.event(i, Event::Connection(Connection::Connected));
+    app.event(i, Event::Preferred(Some(Id::new(name, preferred))));
+    app.event(i, Event::Tree(tree));
+}
+#[test]
+fn configured_order_waits_briefly_without_stealing_focus_after_action_or_timeout() {
+    for choice in ["immediate", "keypress", "timeout"] {
+        let mut app = hosts(&["first", "second"]);
+        publish(&mut app, 1, sessions(2), "second", 2);
+        assert!(app.focused_id().is_none());
+        match choice {
+            "keypress" => tty_bytes(&mut app, b"\x02b"),
+            "timeout" => {
+                std::thread::sleep(std::time::Duration::from_millis(260));
+                app.tick();
+            }
+            _ => {}
+        }
+        publish(&mut app, 0, sessions(2), "first", 2);
+        let (i, name) = if choice == "immediate" {
+            (0, "first")
+        } else {
+            (1, "second")
+        };
+        assert_eq!(app.focused_id(), Some(&Id::new(name, 2)));
+        app.event(i, Event::Connection(Connection::Reconnecting));
+        publish(&mut app, i, sessions(2), name, 1);
+        assert_eq!(app.focused_id(), Some(&Id::new(name, 2)));
+        render(&mut app);
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Focus(_)))
+        );
+    }
+}
+
+#[test]
+fn remembered_position_matches_identity_then_tab_then_session_and_ignores_bad_state() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("position.json");
+    let load = |kind: &str, demo: bool| {
+        let mut app = hosts(&["first", "demo"]);
+        app.local_demo = demo;
+        app.restore_position(
+            dir.path().into(),
+            &["first=rex".into(), format!("demo={kind}")],
+        );
+        app
+    };
+    let mut app = load("rex", false);
+    app.event(
+        0,
+        Event::Connection(Connection::Disconnected("offline".into())),
+    );
+    publish(&mut app, 1, sessions(3), "demo", 2);
+    app.save_position();
+    let raw = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!raw.contains("work") && !raw.contains("shell"));
+    for (case, n, expected) in [
+        ("exact", 3, 2),
+        ("missing pane", 3, 8),
+        ("missing tab", 1, 1),
+        ("missing session", 3, 3),
+    ] {
+        let mut app = load("rex", false);
+        publish(&mut app, 0, sessions(3), "first", 3);
+        assert!(app.focused_id().is_none());
+        let mut tree = sessions(n);
+        if case == "missing pane" {
+            tree[0].tabs[1].root = pane(8);
+        }
+        if case == "missing session" {
+            tree[0].id.local = "changed".into();
+        }
+        publish(&mut app, 1, tree, "demo", 3);
+        let server = if case == "missing session" {
+            "first"
+        } else {
+            "demo"
+        };
+        assert_eq!(app.focused_id(), Some(&Id::new(server, expected)), "{case}");
+    }
+    for (kind, demo) in [("herdr-core", false), ("rex", true)] {
+        let mut app = load(kind, demo);
+        publish(&mut app, 0, sessions(1), "first", 1);
+        assert_eq!(app.focused_id(), Some(&Id::new("first", 1)));
+        if demo {
+            app.save_position();
+            assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+        }
+    }
+    fs::write(&file, b"invalid").unwrap();
+    let mut app = load("rex", false);
+    publish(&mut app, 0, sessions(1), "first", 1);
+    assert_eq!(app.focused_id(), Some(&Id::new("first", 1)));
+}
+
+#[test]
+fn offline_commands_and_empty_servers_name_the_connection() {
+    let mut app = hosts(&["desk"]);
+    publish(&mut app, 0, vec![], "desk", 1);
+    let frame = render(&mut app);
+    assert!(frame.contains("corral · desk") && frame.contains("Ctrl-b c or C"));
+    app.event(
+        0,
+        Event::Connection(Connection::Disconnected("gone".into())),
+    );
+    tty_bytes(&mut app, b"\x02c");
+    assert!(render(&mut app).contains("desk is offline"));
+}
+
+#[test]
+fn partial_copy_ignores_blank_ranges_and_shift_drag_overrides_mouse_reporting() {
+    let mut app = tree_app(1);
+    app.event(
+        0,
+        Event::Terminal(
+            Id::new("demo", 1),
+            Output::Live(
+                "abc 界e\u{301}z xyz\x1b[?1002h\x1b[?1006h"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ),
+    );
+    render(&mut app);
+    tty_bytes(&mut app, b"\x02igw ll");
+    render(&mut app);
+    key(&mut app, 'y');
+    assert_eq!(
+        STANDARD.decode(app.clipboard.take().unwrap()).unwrap(),
+        "界e\u{301}z".as_bytes()
+    );
+    tty_bytes(&mut app, b"\x02igj ");
+    render(&mut app);
+    key(&mut app, 'y');
+    assert!(render(&mut app).contains("Selection is blank"));
+    assert!(app.clipboard.is_none());
+    app.outbox.clear();
+    tty_bytes(&mut app, b"\x1b[<4;26;3M\x1b[<36;28;3M\x1b[<4;28;3m");
+    assert_eq!(
+        STANDARD.decode(app.clipboard.take().unwrap()).unwrap(),
+        b"abc"
+    );
+    assert!(
+        !app.outbox
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Pointer(..)))
+    );
+    tty_bytes(&mut app, b"\x1b[<0;26;3M\x1b[<32;28;3M\x1b[<0;28;3m");
+    assert_eq!(
+        app.outbox
+            .iter()
+            .filter(|(_, r)| matches!(r, Request::Pointer(..)))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn switch_opens_on_current_pane_and_searches_full_paths_behind_aligned_suffixes() {
+    let mut app = hosts(&["desk", "host"]);
+    app.set_local_home("/home/al", |id| id == "desk");
+    let tree = |paths: &[&str]| {
+        let mut tree = sessions(paths.len() as u8);
+        for (tab, path) in tree[0].tabs.iter_mut().zip(paths) {
+            let Layout::Leaf(pane) = &mut tab.root else {
+                unreachable!()
+            };
+            pane.cwd = Some((*path).into());
+            tab.title = "sh".into();
+        }
+        tree
+    };
+    publish(
+        &mut app,
+        0,
+        tree(&[
+            "/home/al",
+            "/home/al/vault/hidden/project/src",
+            "/home/al/docs",
+            "/home/alan",
+        ]),
+        "desk",
+        3,
+    );
+    publish(&mut app, 1, tree(&["/home/al/docs"]), "host", 1);
+    render(&mut app);
+    tty_bytes(&mut app, b"\x02w");
+    let frame = render(&mut app);
+    let cells = |text: &str| frame[..frame.find(text).unwrap()].chars().count() % 100;
+    assert!(frame.contains("/ shell  ~ "));
+    assert_eq!(cells("…/project/src"), cells("~/docs"));
+    assert_eq!(cells("~/docs"), cells("/home/al/docs"));
+    assert!(frame.contains("/home/alan"));
+    tty_bytes(&mut app, b"\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("desk", 3)));
+    tty_bytes(&mut app, b"\x02w");
+    render(&mut app);
+    tty_bytes(&mut app, b"/home/al/vault/hidden\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("desk", 2)));
 }

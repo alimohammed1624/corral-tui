@@ -82,7 +82,9 @@ struct Pending {
     close: Option<mpsc::OwnedPermit<u32>>,
 }
 
-type Inbox = Arc<StdMutex<VecDeque<Frame>>>;
+// One position per uninterrupted run on a channel. In particular a size
+// event on the subscription must split old-grid and new-grid PTY data.
+type Inbox = Arc<StdMutex<VecDeque<(u64, Frame)>>>;
 
 struct Route {
     inbox: Inbox,
@@ -91,12 +93,13 @@ struct Route {
 }
 
 impl Route {
-    fn enqueue(&self, frame: Frame) -> Result<()> {
+    fn enqueue(&self, position: u64, frame: Frame) -> Result<()> {
         let mut queue = self.inbox.lock().map_err(|_| Error::Disconnected)?;
         // A full window may be fragmented into 262144 one-byte frames.
         // Coalesce only adjacent DATA so display markers stay in order.
         if frame.kind == DATA
-            && let Some(last) = queue.back_mut()
+            && let Some((at, last)) = queue.back_mut()
+            && *at == position
             && last.kind == DATA
         {
             last.data.extend(frame.data);
@@ -104,7 +107,7 @@ impl Route {
             if queue.len() >= 4096 {
                 return Err(Error::Protocol("excessive display markers"));
             }
-            queue.push_back(frame);
+            queue.push_back((position, frame));
         }
         // A single wake covers all queued frames.
         let _ = self.ready.try_send(());
@@ -114,6 +117,8 @@ impl Route {
 
 #[derive(Default)]
 struct Routes {
+    position: u64,
+    last_channel: u32,
     calls: HashMap<u64, Pending>,
     streams: HashMap<u32, Route>,
 }
@@ -184,7 +189,11 @@ impl Routes {
             _ => return Ok(()),
         }
         let closed = frame.kind == CLOSE;
-        route.enqueue(frame)?;
+        if id != self.last_channel {
+            self.position += 1;
+            self.last_channel = id;
+        }
+        route.enqueue(self.position, frame)?;
         if closed || route.ready.is_closed() {
             self.streams.remove(&id);
         }
@@ -317,6 +326,10 @@ impl Client {
         })))
     }
 
+    pub(crate) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn hello(&self) -> &Hello {
         &self.0.hello
     }
@@ -417,7 +430,7 @@ impl Stream {
 
     // Credit the previous delivery on the next poll. No await between taking
     // a frame and handing it to the caller, so select! cannot lose output.
-    pub async fn recv(&mut self, client: &Client) -> Result<(u8, Vec<u8>)> {
+    async fn credit(&mut self, client: &Client) {
         if self.consumed != 0 {
             let frame = Frame {
                 channel: self.channel,
@@ -435,8 +448,51 @@ impl Stream {
                 .await;
             self.consumed = 0;
         }
+    }
+
+    /// Wait for any queue, then find the earliest frame. The single reader
+    /// has already enqueued every earlier arrival before waking that queue.
+    /// Checking again after wake avoids races with the first scan.
+    pub async fn earliest(client: &Client, streams: &mut [&mut Self]) -> Result<usize> {
+        use std::task::Poll;
+        for stream in streams.iter_mut() {
+            stream.credit(client).await;
+        }
+        std::future::poll_fn(|cx| {
+            for stream in streams.iter_mut() {
+                loop {
+                    if !stream
+                        .inbox
+                        .lock()
+                        .map_err(|_| Error::Disconnected)?
+                        .is_empty()
+                    {
+                        return Poll::Ready(Ok(()));
+                    }
+                    match stream.rx.poll_recv(cx) {
+                        Poll::Ready(Some(())) => continue,
+                        Poll::Ready(None) => return Poll::Ready(Err(Error::Disconnected)),
+                        Poll::Pending => break,
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await?;
+        let mut first = None;
+        for (i, stream) in streams.iter().enumerate() {
+            let queue = stream.inbox.lock().map_err(|_| Error::Disconnected)?;
+            if let Some(&(position, _)) = queue.front() {
+                first = Some(first.map_or((position, i), |p| std::cmp::min(p, (position, i))));
+            }
+        }
+        Ok(first.expect("only the receiver removes frames").1)
+    }
+
+    pub async fn recv(&mut self, client: &Client) -> Result<(u8, Vec<u8>)> {
+        self.credit(client).await;
         let f = loop {
-            if let Some(frame) = self
+            if let Some((_, frame)) = self
                 .inbox
                 .lock()
                 .map_err(|_| Error::Disconnected)?
@@ -596,6 +652,71 @@ mod tests {
             assert_eq!(kills, i32::from(case == "exhausted"));
             assert_eq!(result.is_ok(), case == "success", "{result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_size_events_split_queued_terminal_bytes_in_wire_order() {
+        use crate::Delivery;
+        let (c, mut peer) = mock(json!([])).await;
+        let (result, ()) = tokio::join!(c.subscribe(), async {
+            Frame::read(&mut peer).await.unwrap();
+            reply(&mut peer, 1, json!({"channel":4,"seq":0,"terminals":[]})).await;
+        });
+        let (_, mut events) = result.unwrap();
+        let opts = Attach::new("t1", 80, 24);
+        let (attachment, ()) = tokio::join!(c.attach(&opts), async {
+            Frame::read(&mut peer).await.unwrap();
+            reply(
+                &mut peer,
+                2,
+                json!({"channel":9,"terminal":{"address":"t1","state":"live","cols":80,"rows":24}}),
+            )
+            .await;
+        });
+        let mut a = attachment.unwrap();
+        // A cancelled partial event must not hold up the next PTY frame.
+        send(&mut peer, 4, DATA, b"{\"meth").await;
+        assert!(
+            timeout(
+                Duration::from_millis(10),
+                events.recv_ordered(vec![(1, &mut a)])
+            )
+            .await
+            .is_err()
+        );
+        send(&mut peer, 9, DATA, b"old").await;
+        send(&mut peer, 4, DATA, b"od\":\"heartbeat\",\"params\":{\"seq\":0}}\n{\"method\":\"event\",\"params\":{\"seq\":1,\"type\":\"size\",\"terminal\":\"t1\",\"data\":{\"cols\":42,\"rows\":11}}}\n").await;
+        send(&mut peer, 9, DATA, b"new").await;
+        send(
+            &mut peer,
+            4,
+            DATA,
+            b"{\"method\":\"event\",\"params\":{\"seq\":2,\"type\":\"size\"}}\n",
+        )
+        .await;
+        send(&mut peer, 9, DATA, b"last").await;
+        send(&mut peer, 9, CLOSE, b"").await;
+        // Force a backlog so racing two independent recv futures would be wrong.
+        timeout(Duration::from_secs(1), async {
+            while !a.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match events.recv_ordered(vec![(1, &mut a)]).await.unwrap() {
+                Delivery::Terminal(1, Output::Data(bytes)) => {
+                    seen.push(String::from_utf8(bytes).unwrap())
+                }
+                Delivery::Terminal(1, Output::Closed(_)) => break,
+                Delivery::Event(Event::Heartbeat(0)) => seen.push("heartbeat".into()),
+                Delivery::Event(Event::Change(e)) => seen.push(format!("{}{}", e.kind, e.seq)),
+                _ => panic!("unexpected delivery"),
+            }
+        }
+        assert_eq!(seen, ["old", "heartbeat", "size1", "new", "size2", "last"]);
     }
 
     #[tokio::test]

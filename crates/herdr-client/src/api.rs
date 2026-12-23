@@ -339,6 +339,12 @@ pub enum Event {
     Unknown(Value),
 }
 
+/// A complete event or terminal output from a shared framed connection.
+pub enum Delivery<K> {
+    Event(Event),
+    Terminal(K, Output),
+}
+
 pub struct Events {
     stream: Stream,
     client: Client,
@@ -350,47 +356,86 @@ impl Events {
     /// Cancel-safe, including partial lines and multiple events in one frame.
     pub async fn recv(&mut self) -> Result<Event> {
         loop {
-            if self.offset == self.chunk.len() {
-                let (kind, data) = self.stream.recv(&self.client).await?;
-                match kind {
-                    wire::CLOSE => return Err(Error::Disconnected),
-                    wire::DATA => {
-                        self.chunk = data;
-                        self.offset = 0;
-                    }
-                    _ => continue,
-                }
+            if let Some(event) = self.recv_one().await? {
+                return Ok(event);
             }
-            let rest = &self.chunk[self.offset..];
-            let newline = rest.iter().position(|&b| b == b'\n');
-            let n = newline.unwrap_or(rest.len());
-            if self.line.len() + n > wire::MAX {
-                return Err(Error::Protocol("oversized event"));
-            }
-            self.line.extend_from_slice(&rest[..n]);
-            self.offset += n;
-            if newline.is_none() {
-                continue;
-            }
-            self.offset += 1;
-            let parsed = serde_json::from_slice::<Value>(&self.line);
-            self.line.clear();
-            let mut msg = parsed?;
-            let params = msg.get_mut("params").map(Value::take).unwrap_or_default();
-            return Ok(match msg["method"].as_str() {
-                Some("event") => Event::Change(serde_json::from_value(params)?),
-                Some("heartbeat") => {
-                    Event::Heartbeat(serde_json::from_value(params["seq"].clone())?)
-                }
-                Some("missed") => Event::Missed(serde_json::from_value(params)?),
-                _ => {
-                    if msg.is_object() {
-                        msg["params"] = params;
-                    }
-                    Event::Unknown(msg)
-                }
-            });
         }
+    }
+
+    /// Merge the subscription and attached terminals in connection arrival
+    /// order. On older cores only the subscription carries size changes for
+    /// a typing viewer. Events are ordered by the frame ending their line.
+    /// Cancel-safe. Finish initial paints before switching to this reader.
+    pub async fn recv_ordered<K>(
+        &mut self,
+        mut terminals: Vec<(K, &mut Attachment)>,
+    ) -> Result<Delivery<K>> {
+        if terminals
+            .iter()
+            .any(|(_, a)| !a.client.same_connection(&self.client))
+        {
+            return Err(Error::Protocol("unrelated subscription and attachment"));
+        }
+        loop {
+            // A frame may contain several events. Consume its remaining
+            // lines before looking at later frames on any channel.
+            if self.offset == self.chunk.len() {
+                let mut streams = Vec::with_capacity(1 + terminals.len());
+                streams.push(&mut self.stream);
+                streams.extend(terminals.iter_mut().map(|(_, a)| &mut a.stream));
+                let i = Stream::earliest(&self.client, &mut streams).await?;
+                if i > 0 {
+                    if let Some(output) = terminals[i - 1].1.recv_one().await? {
+                        return Ok(Delivery::Terminal(terminals.swap_remove(i - 1).0, output));
+                    }
+                    continue;
+                }
+            }
+            if let Some(event) = self.recv_one().await? {
+                return Ok(Delivery::Event(event));
+            }
+        }
+    }
+
+    async fn recv_one(&mut self) -> Result<Option<Event>> {
+        if self.offset == self.chunk.len() {
+            let (kind, data) = self.stream.recv(&self.client).await?;
+            match kind {
+                wire::CLOSE => return Err(Error::Disconnected),
+                wire::DATA => {
+                    self.chunk = data;
+                    self.offset = 0;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let rest = &self.chunk[self.offset..];
+        let newline = rest.iter().position(|&b| b == b'\n');
+        let n = newline.unwrap_or(rest.len());
+        if self.line.len() + n > wire::MAX {
+            return Err(Error::Protocol("oversized event"));
+        }
+        self.line.extend_from_slice(&rest[..n]);
+        self.offset += n;
+        if newline.is_none() {
+            return Ok(None);
+        }
+        self.offset += 1;
+        let parsed = serde_json::from_slice::<Value>(&self.line);
+        self.line.clear();
+        let mut msg = parsed?;
+        let params = msg.get_mut("params").map(Value::take).unwrap_or_default();
+        Ok(Some(match msg["method"].as_str() {
+            Some("event") => Event::Change(serde_json::from_value(params)?),
+            Some("heartbeat") => Event::Heartbeat(serde_json::from_value(params["seq"].clone())?),
+            Some("missed") => Event::Missed(serde_json::from_value(params)?),
+            _ => {
+                if msg.is_object() {
+                    msg["params"] = params;
+                }
+                Event::Unknown(msg)
+            }
+        }))
     }
     pub async fn detach(self) -> Result<()> {
         self.stream.detach(&self.client).await
@@ -517,39 +562,46 @@ impl Attachment {
     /// delivery first. Cancel-safe in tokio::select!.
     pub async fn recv(&mut self) -> Result<Output> {
         loop {
-            let (kind, data) = self.stream.recv(&self.client).await?;
-            match (kind, data.as_slice()) {
-                (wire::DATA, _) => {
-                    let data = self.paint.filter(data, self.terminal.rows);
-                    if !data.is_empty() {
-                        return Ok(Output::Data(data));
-                    }
-                }
-                (wire::CLOSE, []) => return Ok(Output::Closed(None)),
-                (wire::CLOSE, _) => {
-                    return Ok(Output::Closed(Some(serde_json::from_slice(&data)?)));
-                }
-                (_, [a, b, c, d, tail @ ..]) => {
-                    let size = Size {
-                        cols: u16::from_le_bytes([*a, *b]),
-                        rows: u16::from_le_bytes([*c, *d]),
-                    };
-                    match (kind, tail) {
-                        (wire::RESIZE, []) if self.resize_notifications => {
-                            return Ok(Output::Resize(size));
-                        }
-                        (wire::CONTROL, [flags]) if self.size_control => {
-                            return Ok(Output::SizeControl {
-                                size,
-                                leader: flags & 1 != 0,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
+            if let Some(output) = self.recv_one().await? {
+                return Ok(output);
             }
         }
+    }
+
+    async fn recv_one(&mut self) -> Result<Option<Output>> {
+        let (kind, data) = self.stream.recv(&self.client).await?;
+        match (kind, data.as_slice()) {
+            (wire::DATA, _) => {
+                let data = self.paint.filter(data, self.terminal.rows);
+                if !data.is_empty() {
+                    return Ok(Some(Output::Data(data)));
+                }
+            }
+            (wire::CLOSE, []) => return Ok(Some(Output::Closed(None))),
+            (wire::CLOSE, _) => {
+                return Ok(Some(Output::Closed(Some(serde_json::from_slice(&data)?))));
+            }
+            (_, [a, b, c, d, tail @ ..]) => {
+                let size = Size {
+                    cols: u16::from_le_bytes([*a, *b]),
+                    rows: u16::from_le_bytes([*c, *d]),
+                };
+                match (kind, tail) {
+                    (wire::RESIZE, []) if self.resize_notifications => {
+                        return Ok(Some(Output::Resize(size)));
+                    }
+                    (wire::CONTROL, [flags]) if self.size_control => {
+                        return Ok(Some(Output::SizeControl {
+                            size,
+                            leader: flags & 1 != 0,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Ok(None)
     }
     async fn send(&self, kind: u8, data: Vec<u8>) -> Result<()> {
         if self.observer {

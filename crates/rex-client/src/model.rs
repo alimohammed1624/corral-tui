@@ -249,7 +249,7 @@ impl Follower {
             "block_event" => {
                 let i = match event.payload["name"].as_str() {
                     Some("title_changed") => 0,
-                    Some("program_status_changed") => 1,
+                    Some("program_status_changed" | "program_status_removed") => 1,
                     _ => return Ok(false),
                 };
                 let Some(bid) = event.payload["block_id"].as_str() else {

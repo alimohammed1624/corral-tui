@@ -345,6 +345,24 @@ impl Control {
             })
         });
         tx.send(Event::Limits(limits)).await?;
+        // session.list reports creation/manual order, never recency.
+        let preferred = match (model.sessions.as_slice(), sessions.as_slice()) {
+            ([remote], [session]) => session
+                .tabs
+                .iter()
+                .find(|tab| Some(&tab.id.local) == remote.active_window_id.as_ref())
+                .and_then(|tab| {
+                    tab.focused.as_ref().filter(|id| {
+                        tab.root
+                            .panes()
+                            .iter()
+                            .any(|p| p.id == **id && !p.id.exited)
+                    })
+                })
+                .cloned(),
+            _ => None,
+        };
+        tx.send(Event::Preferred(preferred)).await?;
         tx.send(Event::Tree(sessions)).await?;
         self.publish_turns(tx).await?;
         ensure!(present, "Created terminal disappeared");
@@ -482,9 +500,18 @@ impl Control {
                         .collect(),
                 )
             }
-            Creation::Tab(id) => {
+            Creation::Tab(id, source) => {
                 ensure!(id.backend == self.name, "Session disappeared");
-                (None, c.new_window(&id.local, "", true).await?.block_ids)
+                let source = source
+                    .as_ref()
+                    .filter(|p| !p.exited && p.backend == self.name)
+                    .map(|p| p.local.as_str());
+                (
+                    None,
+                    c.new_window_from(&id.local, "", true, source)
+                        .await?
+                        .block_ids,
+                )
             }
             Creation::Split(id, axis) => {
                 ensure!(id.backend == self.name, "Block disappeared");
@@ -694,6 +721,9 @@ impl Control {
                     ensure!(!stream.data.interrupted(), "Stale pane, input interrupted");
                     self.client.write(sid, &id.local, &text[..n]).await?;
                     text = &text[n..];
+                    if !text.is_empty() {
+                        requests.progress(tx).await?;
+                    }
                 }
             }
             Create(..) => unreachable!("handled by serve"),
@@ -810,12 +840,14 @@ impl Live for Control {
                     requests.start(&req);
                     if let Request::Create(_, kind) = req {
                         requests.created(tx, self.create(kind, tx).await).await?;
+                        requests.progress(tx).await?;
                         continue;
                     }
                     let reveal=matches!(req, Request::Attach(..)|Request::Visibility(_,Some(_)));
                     let result = self.request(req,tx,requests).await;
                     requests.finish(tx,result).await?;
                     if input {rx.complete(tx).await?;}
+                    requests.progress(tx).await?;
                     if reveal {self.publish_turns(tx).await?;}
                 }
                 _=self.colors.changed()=>{

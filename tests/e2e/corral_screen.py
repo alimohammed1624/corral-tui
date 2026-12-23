@@ -468,6 +468,172 @@ def partially_filled(t, s, tag, args, *, combined=False):
     print(tag, "partial fill 0..12, split, zoom, CPR redraw, UTF-8 passed", flush=True)
 
 
+# These cases have a known 80x24 page and no history. Compare the server's
+# independent physical paint, including colour/attributes, with kitty's ANSI
+# dump. The mixed resize/history runs below retain their blank-row boundary.
+def vt_program(number):
+    rng = random.Random(number)
+    esc, csi = "\033", "\033["
+
+    def cup(y, x=1):
+        return f"{csi}{y};{x}H"
+
+    def style():
+        return csi + rng.choice(["1", "3", "4", "4:2", "21", "7", "9", "1;21", "31;44",
+                                 "38;5;124", "48;5;39", "38;2;96;128;200"]) + "m"
+
+    def at(y, margin):
+        return cup(y, 80) + "W" if margin else cup(y, rng.randrange(4, 19))
+
+    operations = [csi + cmd for cmd in (
+        "K", "0K", "1K", "2K", "J", "1J", "2J", "3J", "?K", "?J", "X", "P", "@",
+        "2X", "3P", "2@", "L", "M", "2L", "2M", "S", "T", "I", "Z", "2I", "2Z", "g",
+        "3g", "1D", "1C", "1A", "1B", "3G", "3d", "2e", "2a", "2E", "2F", "2;2H",
+        "4h", "4l", "?7l", "?7h", "21m", "0m", "31m", "2b", "s", "u", "?1048h",
+        "?1048l", "5;14r", "?6h", "?6l", "?47h", "?1047h", "?1049h", "!p",
+    )] + [esc + t for t in ("7", "8", "D", "M", "E", "H", "(0", "(A", ")0")]
+    operations += list("\r\n\t\b\v\f\x0e\x0f") + ["界", "\u0301"]
+    operations += [csi + tail for tail in ("?2K", "?1J", "?2J", "?3J", "?47l", "?1047l", "?1049l")]
+    data = csi + "?1049l" + esc + "c" + csi + "3J"
+    # Repeated partial wide-glyph edits across varying offsets and counts.
+    for y in (2, 3, 4):
+        data += cup(y) + "ab界中語de\u0301" + cup(y, rng.randint(3, 8))
+        data += csi + rng.choice(["@", "P", "X", "2P", "2X", "3@", "K", "1K"])
+    data += cup(13) + "中中中中" + cup(13, 4) + csi + "4hA" + csi + "4l"
+    data += cup(5) + style() + "red界e\u0301" + csi + "0m Q"
+    data += cup(6) + esc + "(0lqqk" + esc + "(B " + esc + "(A#" + esc + "(B"
+    data += csi + "3g" + cup(7, 6) + esc + "H" + cup(7, 15) + esc + "H" + cup(7) + "\tA\tB"
+    data += csi + "9;14r" + csi + "?6h" + cup(2, 2) + esc + "7" + csi + "?6l" + esc + "8X"
+    data += cup(1, 1) + "Y" + csi + "3Bz" + csi + "?6l" + csi + "r"
+    data += cup(15, 1) + csi + "?7l" + ("x" * 80) + "Z" + csi + "?7h"
+    mode = rng.choice(("47", "1047", "1049"))
+    data += cup(16) + "main" + csi + "?" + mode + "hALT" + csi + "?" + mode + "lBACK"
+    data += cup(17) + "p" + csi + "5b" + "界" + csi + "2b"
+    for y in (19, 20, 21):
+        data += at(y, rng.choice((True, False))) + rng.choice(operations[:38]) + "A"
+    # One independently observable pending wrap before every operation.
+    data += at(8, True) + operations[number % len(operations)] + "Z"
+    return data
+
+
+def styled_row(text, style):
+    import unicodedata
+    text = re.sub(r"\033\]66;[^;]*;([^\a]*)\a", r"\1", text)
+    row = []
+    erase = 0
+    for part in re.split(r"(\033\[[\d:;]*[mCX])", text):
+        if part.startswith("\033["):
+            if part.endswith("X"):
+                erase = int(part[2:-1] or 1)
+                continue
+            if part.endswith("C"):
+                count = int(part[2:-1] or 1)
+                row.extend((" ", (("bg", style["bg"]),) if "bg" in style and i < erase else ())
+                           for i in range(count))
+                erase = 0
+                continue
+            values = iter(part[2:-1].split(";"))
+            for item in values:
+                code, *args = map(int, (item or "0").split(":"))
+                if code == 0:
+                    style.clear()
+                elif code in (1, 2, 3, 4, 7, 9):
+                    style[code] = args[0] if args else 1
+                elif code in (22, 23, 24, 27, 29):
+                    style.pop(code - 20, None)
+                    if code == 22:
+                        style.pop(1, None)
+                elif code in (38, 48):
+                    if not args:
+                        mode = int(next(values))
+                        args = [mode] + [int(next(values)) for _ in range(3 if mode == 2 else 1)]
+                    style["fg" if code == 38 else "bg"] = tuple(args)
+                elif code in (39, 49):
+                    style.pop("fg" if code == 39 else "bg", None)
+                elif 30 <= code <= 37 or 40 <= code <= 47:
+                    style["fg" if code < 40 else "bg"] = (5, code % 10)
+                else:
+                    raise AssertionError(("unknown SGR", part))
+            continue
+        assert "\033" not in part, repr(part)
+        attrs = tuple(sorted(style.items(), key=lambda item: str(item[0])))
+        for c in part:
+            if unicodedata.combining(c):
+                # Combining marks on a wide glyph belong to its lead cell.
+                i = -2 if row and row[-1][0] == "" else -1
+                if row:
+                    row[i] = (row[i][0] + c, row[i][1])
+                continue
+            # No styled spaces are emitted by this fixture. Core pads
+            # gaps in the preceding rendition whereas Rex moves via CUF.
+            if c == " ":
+                row.append((c, (("bg", style["bg"]),) if "bg" in style else ()))
+            else:
+                row.append((c, attrs))
+            if unicodedata.east_asian_width(c) in ("W", "F"):
+                row.append(("", attrs))
+    return row
+
+
+def styled_view(t, s, tag):
+    if tag == "H":
+        vt = core_paint(s, "t1").rsplit(b"\033[H", 1)[1].decode()
+    else:
+        vt = s.api("com.superlogical.terminal.format", session_id=s.sid, block_id=s.bid,
+                   args=dict(format="vt", extra_cursor=True, max_bytes=65536))["content"]
+    match = re.search(r"\033\[(\d+);(\d+)H", vt)
+    assert match, repr(vt[-120:])
+    ref_cursor = (int(match[2]), int(match[1]))
+    page = re.sub(r"\033\[\d+;\d+r", "", vt[:match.start()])
+    # herdr-core writes literal runs of spaces, Rex uses ECH + CUF.
+    style = {}
+    ref = [styled_row(row, style) for row in page.split("\r\n")][-24:]
+    ref.extend([] for _ in range(24 - len(ref)))
+    outer = t._remote("get-text", "--ansi", "--add-cursor")
+    cur = re.search(r"\033\[(\d+);(\d+)H", outer)
+    cursor = (int(cur[2]) - 25, int(cur[1]) - 2) if cur else None
+    actual = [styled_row(row, {})[25:105] for row in outer.splitlines()[2:26]]
+    for y, (a, b) in enumerate(zip(ref, actual, strict=True), 1):
+        a.extend([(" ", ())] * (80 - len(a)))
+        if a != b:
+            for x, (left, right) in enumerate(itertools.zip_longest(a, b), 1):
+                if left != right:
+                    return (x, y, left, right)
+    if ref_cursor != cursor:
+        return ("cursor", ref_cursor, cursor)
+
+
+def extended(tag, numbers, args):
+    with private() as s:
+        seed(s)
+        cmd = s.corral("--backend", "herdr-core" if tag == "H" else "rex")
+        cmd[cmd.index("--log") - 1] = args.binary.resolve()
+        failures = []
+        with Terminal(cmd, cols=106, rows=28) as t:
+            t.wait_for("HISTORYEND")
+            raw(t, "\x021")
+            start_fixture(s, tag)
+            until(lambda: server_grid(s, tag) == (80, 24), "extended VT size")
+            for number in numbers:
+                data = vt_program(number)
+                emit(s, data)
+                time.sleep(.06)
+                diff = styled_view(t, s, tag)
+                if diff:
+                    time.sleep(.25)
+                    diff = styled_view(t, s, tag)
+                if diff:
+                    failures.append((number, diff))
+                    path = args.out / f"vt-{tag}-{number}"
+                    path.with_suffix(".bin").write_bytes(data.encode())
+                    if len(failures) <= 5:
+                        t.screenshot(path.with_suffix(".png"))
+                    print(tag, number, diff, flush=True)
+            t.screenshot(args.out / f"vt-{tag}-end.png")
+            print(tag, len(numbers), "VT seeds", len(failures), "mismatches", flush=True)
+            assert not failures, failures[:3]
+
+
 def run(tag, number, args):
     rng = random.Random(number)
     backend = "herdr-core" if tag == "H" else "rex"
@@ -731,6 +897,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=TARGET / "debug/corral")
     parser.add_argument("--out", type=Path, default=HERE.parent / "artifacts/corral-screen")
     parser.add_argument("--seed", type=int, nargs="+", action="extend")
+    parser.add_argument("--extended", action="store_true", help="run 100 styled VT seeds per server, or --seed cases")
     parser.add_argument("--steps", type=int, default=36)
     parser.add_argument("--tag", choices=["H", "R"])
     parser.add_argument("--fixture", type=Path)
@@ -741,7 +908,7 @@ if __name__ == "__main__":
         args.out.mkdir(parents=True, exist_ok=True)
         seeds = args.seed or [61, 743, 1002, 2004]
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            jobs = [
+            jobs = [pool.submit(extended, tag, args.seed or range(100), args) for tag in (args.tag or "HR")] if args.extended else [
                 pool.submit(run, tag, n, args)
                 for n in [-5, -4, -3, -2, *seeds, -1]
                 for tag in (args.tag or "HR")

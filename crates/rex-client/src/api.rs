@@ -207,9 +207,36 @@ impl Client {
         self.op("session.destroy", json!({"session_id":sid})).await
     }
     pub async fn new_window(&self, sid: &str, label: &str, focus: bool) -> Result<CreatedWindow> {
+        self.new_window_from(sid, label, focus, None).await
+    }
+
+    // Read process.cwd at creation time. OSC 7 is optional, can be stale,
+    // and may contain a file URL for an entirely different host.
+    async fn shell_from(&self, sid: &str, source: Option<&str>) -> Value {
+        let mut layout = shell_layout();
+        if let Some(bid) = source
+            && let Ok(process) = self.terminal_call(sid, bid, "process", json!({})).await
+            && process["last_exit"].is_null()
+            && let Some(cwd) = ["foreground", "child"]
+                .iter()
+                .find_map(|key| process[*key]["cwd"].as_str().filter(|s| !s.is_empty()))
+        {
+            layout["block"]["options"] = json!({"cwd":cwd});
+        }
+        layout
+    }
+
+    pub async fn new_window_from(
+        &self,
+        sid: &str,
+        label: &str,
+        focus: bool,
+        source: Option<&str>,
+    ) -> Result<CreatedWindow> {
+        let layout = self.shell_from(sid, source).await;
         self.typed(
             "session.new_window",
-            json!({"session_id":sid,"window_label":label,"layout":shell_layout(),"focus":focus}),
+            json!({"session_id":sid,"window_label":label,"layout":layout,"focus":focus}),
         )
         .await
     }
@@ -221,11 +248,12 @@ impl Client {
         side: Side,
         focus: bool,
     ) -> Result<CreatedSplit> {
+        let layout = self.shell_from(sid, Some(anchor)).await;
         self.typed(
             "session.new_split",
             json!({
                 "session_id":sid, "anchor_id":anchor, "direction":direction,
-                "side":side, "layout":shell_layout(), "focus":focus
+                "side":side, "layout":layout, "focus":focus
             }),
         )
         .await

@@ -4,6 +4,7 @@ pub mod input;
 pub mod layout;
 pub mod terminal;
 pub mod ui;
+pub mod update;
 
 /// Keep presentation text single-line and prevent terminal and bidi controls
 /// from leaking out of server metadata, grid cells, titles and error messages.

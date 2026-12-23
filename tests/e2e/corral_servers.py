@@ -36,7 +36,8 @@ class Servers:
     def __init__(self, root):
         self.root = root
         env = dict(PATH="/usr/bin:/bin", LANG="C.UTF-8", SHELL="/bin/sh",
-                   TERM="xterm-256color", HC_SESSION="private", REX_AUTOSTART="0")
+                   TERM="xterm-256color", HC_SESSION="private", REX_AUTOSTART="0",
+                   CORRAL_NO_UPDATE_CHECK="1")
         for key in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME",
                     "XDG_STATE_HOME", "XDG_CACHE_HOME", "REX_RUNTIME_DIR"):
             path = root / key
@@ -225,6 +226,7 @@ def seed(s):
     s.sid = reply["session_id"]
     s.bid = reply["initial_windows"][0]["block_ids"][0]
     s.ralt = reply["initial_windows"][1]["block_ids"][0]
+    s.api("session.focus_block", session_id=s.sid, block_id=s.bid)
     time.sleep(.25)
 
 
@@ -1757,6 +1759,42 @@ def split_r(s):
     split_sizes(s, "R")
 
 
+def owner_redraw(s):
+    """A single SIGWINCH paint must use the new grid, with no later repair."""
+    probe = s.root / "winch.py"
+    probe.write_text(r"""import os, signal, tty
+tty.setraw(0)
+os.write(1, b"\033[?1049h")
+def draw(*_):
+    w, h = os.get_terminal_size()
+    page = "".join(f"\033[{y};1H{w}x{h} {y:02} " + "*"*(w-9) for y in range(1, h+1))
+    os.write(1, ("\033[H\033[2J" + page + f"\033[{h};{w}H").encode())
+signal.signal(signal.SIGWINCH, draw)
+draw()
+while True:
+    signal.pause()
+""")
+    with delayed_connection(s, "H", 50, False) as args, Terminal(args, cols=106, rows=16) as t:
+        t.wait_for("HISTORYEND")
+        paste(t, f"exec python3 {probe}")
+        t.wait_for("80x12 01")
+        for width, height in [(78, 21), (118, 12), (66, 15), (106, 20), (106, 16)] * 3:
+            left = min(24, width // 3) + 1
+            w, h = width - left - 1, height - 4
+            t.resize(width, height)
+            until(lambda: server_grid(s, "H") == (w, h), "owner resize")
+            expected = [f"{w}x{h} {y:02} " + "*"*(w-9) for y in range(1, h+1)]
+
+            def ready():
+                text = t._remote("get-text", "--add-cursor")
+                rows = [row[left:left+w].rstrip() for row in text.splitlines()[2:2+h]]
+                return rows == expected and f"\x1b[{h+2};{w+left}H" in text
+
+            until(ready, f"single redraw and cursor at {w}x{h}")
+        t.screenshot(OUT / "H-owner-redraw.png")
+        detach(t)
+
+
 def resize_h(s):
     resize_cases(s, "H")
 
@@ -2028,10 +2066,10 @@ os.write(1,b"\r\nQUERIED")
 
 def snapshot_links_and_crop(s):
     print("R saved links and a scrolled image", flush=True)
-    cmd = r"""printf '\033c\033[3J\033_Ga=T,i=79,f=24,s=1,v=2,q=2,c=10,r=6,C=1;/wAAAP8A\033\\'; seq 1 25; printf '\033]8;id=test;https://example.com/ok\033\\LINKED\033]8;;\033\\\r\n'; sleep 60"""
+    cmd = r"""printf '\033c\033[3J\033_Ga=T,i=79,f=24,s=1,v=2,q=2,c=10,r=6,C=1;/wAAAP8A\033\\'; seq 1 25; printf '\033]8;id=test;https://example.com/ok\033\\LINKED\033]8;;\033\\\033]8;;mailto:test@example.org\033\\MAIL\033]8;;\033\\\033]8;;file:///tmp/private\033\\FILE\033]8;;\033\\\r\n'; sleep 60"""
     s.api("com.superlogical.terminal.write", session_id=s.sid, block_id=s.bid,
           args=dict(data=cmd + "\r"))
-    until(lambda: "LINKED" in server_screen(s, "R")["screen"], "saved screen")
+    until(lambda: "LINKEDMAILFILE" in server_screen(s, "R")["screen"], "saved screen")
     with Terminal(s.corral("--backend", "rex"), cols=106, rows=28) as t:
         for stage in ("attach", "reconnect"):
             if stage == "reconnect":
@@ -2044,6 +2082,7 @@ def snapshot_links_and_crop(s):
             assert not contains_color(path, "#ff0000", tolerance=2), path
             ansi = t._remote("get-text", "--ansi")
             assert "https://example.com/ok" in ansi, repr(ansi[-700:])
+            assert "mailto:test@example.org" in ansi and "file:///tmp/private" not in ansi
         detach(t)
 
 
@@ -2388,6 +2427,128 @@ while True:
             detach(t)
 
 
+def desktop_focus(s):
+    """Use desktop focus on startup. User navigation leaves that document unchanged."""
+    doc = s.hc("doc.get", name="herdr-app")
+    doc["value"]["active"] = "work"
+    space = doc["value"]["spaces"][0]
+    space["active"] = "tab1"
+    space["tabs"][1]["focused"] = "pane1"
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral(), cols=120, rows=28) as t:
+        t.wait_for("ALTERNATE")
+        shot(t, "H-active")
+        prefix(t, "1")
+        t.wait_for("HISTORYEND")
+        assert hc_doc(s) == doc["value"]
+        detach(t)
+
+
+def desktop_tab_without_focus(s):
+    doc = s.hc("doc.get", name="herdr-app")
+    doc["value"]["active"] = "work"
+    space = doc["value"]["spaces"][0]
+    space["active"] = "tab1"
+    # An exited desktop reference before the live pane cannot accept input.
+    children = space["tabs"][1]["root"]["children"]
+    children.insert(0, dict(type="block", id="gone", content=dict(terminal="t999")))
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral("--backend", "herdr-core"), cols=120, rows=28) as t:
+        t.wait_for("ALTERNATE")
+        paste(t, "leave alternate")
+        until(lambda: "ALTERNATE" not in t.screen(), "the live pane has input focus")
+        detach(t)
+
+
+def desktop_space_without_tab(s):
+    doc = s.hc("doc.get", name="herdr-app")
+    doc["value"]["active"] = "another"
+    spaces = doc["value"]["spaces"]
+    spaces.append(dict(id="another", name="Another", tabs=[spaces[0]["tabs"].pop()]))
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral("--backend", "herdr-core"), cols=120, rows=28) as t:
+        t.wait_for("ALTERNATE")
+        assert "Another / Alt" in t.screen()
+        detach(t)
+
+
+def agent_directory(s, tag):
+    """An exiting foreground agent clears its mark. New shells inherit its parent's cwd."""
+    project = s.root / "project with spaces"
+    project.mkdir()
+    status = s.root / "status.py"
+    status.write_text(r'''import os, time
+os.write(1, b"\033]7501;state=working:app=claude\033\\")
+time.sleep(1.7)
+''')
+    with Terminal(s.corral("--backend", backend(tag)), cols=126, rows=32) as t:
+        t.wait_for("HISTORYEND")
+        paste(t, f"cd '{project}'; python3 {status}; echo FINISHED")
+        t.wait_for("● working")
+        shot(t, tag + "-working")
+        t.wait_for("│FINISHED")
+        until(lambda: "● working" not in t.screen(), "agent marker removed on exit")
+        shot(t, tag + "-removed")
+        for index, key in enumerate(("c", "shift+5")):
+            prefix(t, key)
+            path = s.root / f"cwd{index}"
+            paste(t, f"pwd > {path}")
+            until(lambda: path.exists() and path.stat().st_size, "new shell cwd")
+            assert path.read_text().strip() == str(project)
+        detach(t)
+
+
+def agent_h(s):
+    agent_directory(s, "H")
+
+
+def agent_r(s):
+    agent_directory(s, "R")
+
+
+def outer_effects(s):
+    """Check the bytes reaching kitty, even for events invisible in text dumps."""
+    import shlex
+
+    if not shutil.which("script"):
+        print("SKIP outer effects require util-linux script")
+        return
+    wrapper = s.root / "kitty"
+    wrapper.write_text('#!/bin/sh\nexec ' + shlex.quote(shutil.which("kitty")) +
+                       ' -o cursor_shape=beam "$@"\n')
+    wrapper.chmod(0o700)
+    emit = s.root / "report.py"
+    emit.write_text(r'''import os
+os.write(1, b"\a\a\a\033[2 q\033]8;;mailto:me@example.org\033\\MAIL\033]8;;\033\\"
+            b"\033]8;;file:///tmp/private\033\\FILE\033]8;;\033\\\n")
+''')
+    for tag in "HR":
+        record = s.root / (tag + ".tty")
+        cmd = shlex.join(map(str, s.corral("--backend", backend(tag))))
+        env = {"PATH": str(s.root) + ":" + os.environ["PATH"]}
+
+        def effects():
+            # Kitty's OSC 66 width markers use BEL as a terminator.
+            tty = re.sub(rb"\x1b\][^\x07\x1b]*\x07", b"", record.read_bytes())
+            return tty.count(b"\x07"), re.findall(rb"\x1b\[(\d*) q", tty)
+
+        with Terminal(["script", "-qefc", cmd, record], cols=126, rows=32, env=env) as t:
+            t.wait_for("HISTORYEND")
+            shot(t, tag + "-beam")
+            assert effects() == (0, []), effects()
+            paste(t, f"python3 {emit}")
+            t.wait_for("MAILFILE")
+            shot(t, tag + "-block")
+            assert effects() == (1, [b"2"]), effects()
+            ansi = t._remote("get-text", "--ansi")
+            assert "mailto:me@example.org" in ansi and "file:///tmp/private" not in ansi
+            time.sleep(.3)
+            paste(t, r"printf '\007\033[0 q'")
+            until(lambda: effects() == (2, [b"2", b"0"]), "bell and default cursor")
+            detach(t)
+            assert effects() == (2, [b"2", b"0", b"0"]), effects()
+
+
 def isolated(check):
     with private() as s:
         seed(s)
@@ -2412,7 +2573,9 @@ def main():
     OUT = args.out.resolve()
     OUT.mkdir(parents=True, exist_ok=True)
     cases = [
-        frozen_rex, frozen, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
+        desktop_focus, desktop_tab_without_focus, desktop_space_without_tab,
+        outer_effects, agent_h, agent_r,
+        frozen_rex, frozen, owner_redraw, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
         split_h, split_r, pressure_h, pressure_r,
         focus_cases, rapid_cases, input_cases, edits, close_on_exit,
         nvim_focus, first_focus_loss, close_churn, named_agents,

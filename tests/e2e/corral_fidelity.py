@@ -606,7 +606,7 @@ def copy_mode():
         t.wait_for("│row075")
         prefix(t, "bracketleft")
         t.wait_for("COPY")
-        t.key("g", "down", "space", "down", "down")
+        t.key("g", "down", "shift+v", "down", "down")
         t.wait_for("│row002")
         (home / "go").touch()
         until((home / "sent").exists, "new output")
@@ -637,7 +637,7 @@ def copy_mode():
         t.wait_for("BBBBBBBBBBBB")
         prefix(t, "bracketleft")
         t.wait_for("COPY")
-        t.key("up", "up", "up", "space")
+        t.key("up", "up", "up", "shift+v")
         t.resize(155, 28)
         t.settle()
         t.wheel(570, 200, -1)
@@ -649,13 +649,67 @@ def copy_mode():
         t.wait_for("│WAITING")
         prefix(t, "bracketleft")
         t.wait_for("COPY")
-        t.key("g", "space", "down")
+        t.key("g", "shift+v", "down")
         t.wait_for("│row001")
         (home / "evict").touch()
         t.wait_for("evicted")
         t.key("y")
         shot(t, "copy-evicted")
         assert clipboard() == last
+
+
+def mouse_copy():
+    with Terminal([BINARY, "--demo"], cols=106, rows=28) as t:
+        t.wait_for("@demo")
+        paste(t, r"clear; printf 'token: abc123 rest\nword 二é界 end\n'")
+        t.wait_for("│token: abc123 rest")
+        w, h = t.cell
+
+        def point(x, y):
+            return ((25 + x) * w + w // 2, (2 + y) * h + h // 2)
+
+        def clipboard(want):
+            def check():
+                return t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode() == want
+
+            t.wait_for("Copied via OSC")
+            until(check, "clipboard " + want)
+
+        t._x(
+            "mousemove",
+            "--window",
+            t.window,
+            *point(7, 0),
+            "mousedown",
+            1,
+            "sleep",
+            ".06",
+            "mousemove",
+            "--window",
+            t.window,
+            *point(12, 0),
+        )
+        try:
+            t.wait_for("COPY")
+            shot(t, "mouse-drag")
+        finally:
+            t._x("mouseup", 1)
+        clipboard("abc123")
+        t.drag(*point(9, 1), *point(6, 1))
+        clipboard("二é界")
+        t._x("mousemove", *point(2, 0), "click", "--repeat", 2, "--delay", 60, 1)
+        clipboard("token")
+        t._x("mousemove", *point(11, 1), "click", "--repeat", 3, "--delay", 60, 1)
+        clipboard("word 二é界 end")
+        shot(t, "mouse-copy")
+        paste(t, r"printf '\033[?1002h\033[?1006hMOUSE-READY'; sleep 30")
+        t.wait_for("MOUSE-READY")
+        # Shift can be reserved by the host terminal. Exercise the actual
+        # SGR reports a forwarding terminal delivers to the application.
+        t._remote(
+            "send-text", "--bracketed-paste=disable", "--", "\x1b[<4;40;3M\x1b[<36;43;3M\x1b[<4;43;3m"
+        )
+        clipboard("rest")
 
 
 def copy_reference():
@@ -679,24 +733,25 @@ def copy_window(window):
     ]
     rows = []
     for n, line in enumerate(lines):
-        current = ""
+        current = []
         used = 0
         for cluster in line:
             w = 2 if cluster in ("界", "🍡", "👩‍💻") else 1
             if used + w > width:
                 rows.append((n, current))
-                current = ""
+                current = []
                 used = 0
-            current += cluster
+            current.append(cluster)
             used += w
         rows.append((n, current))
 
-    def expected(a, b):
+    def expected(a, ac, b, bc):
+        (a, ac), (b, bc) = sorted(((a, ac), (b, bc)))
         result = ""
-        for j in range(min(a, b), max(a, b) + 1):
-            if j > min(a, b) and rows[j - 1][0] != rows[j][0]:
+        for j in range(a, b + 1):
+            if j > a and rows[j - 1][0] != rows[j][0]:
                 result += "\n"
-            result += rows[j][1]
+            result += "".join(rows[j][1][ac if j == a else 0 : bc + 1 if j == b else None])
         return result
 
     with Terminal([BINARY, "--demo"], cols=106, rows=26) as t:
@@ -726,7 +781,7 @@ for j in range(60):
 """)
         paste(t, "exec python3 ~/rows.py")
         t.wait_for("MODEL-READY")
-        pairs = [(0, 0), (1, 1), (2, 0), (0, 1), (1, 0)] if window == 0 else []
+        pairs = [(0, 0), (1, 1), (2, 0), (0, 1), (1, 0)]
         pairs += [tuple(rng.sample(range(len(rows)), 2)) for _ in range(15 - len(pairs))]
         w, h = t.cell
         for i, (a, b) in enumerate(pairs):
@@ -735,7 +790,14 @@ for j in range(60):
                 t.wait_for("2 shell" if i == 4 else "3 shell")
                 raw("\x021")
                 t.wait_for("│new2")
-            raw("\x02[g" + "j" * a + " " + ("j" if a < b else "k") * abs(b - a))
+            move = ("j" if a < b else "k") * abs(b - a)
+            if i % 4 == 2:
+                ac, bc = (0, len(rows[b][1]) - 1) if a <= b else (len(rows[a][1]) - 1, 0)
+                select = "V" + move
+            else:
+                ac, bc = rng.randrange(len(rows[a][1])), rng.randrange(len(rows[b][1]))
+                select = "l" * ac + " " + move + "\x1b[H" + "l" * bc
+            raw("\x02[g" + "j" * a + select)
             t.wait_for("COPY")
             if i % 2 == 0:
                 t.wheel(w * 90, h * 8, 2)
@@ -752,7 +814,7 @@ for j in range(60):
             raw("y")
             t.wait_for("Copied via OSC")
             got = t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode()
-            assert got == expected(a, b), (window, i, a, b, got, expected(a, b))
+            assert got == expected(a, ac, b, bc), (window, i, a, ac, b, bc, got, expected(a, ac, b, bc))
             t.resize(106, 26)
             t.settle()
         return len(pairs)
@@ -789,6 +851,7 @@ CHECKS = (
     terminal_modes,
     delays,
     copy_mode,
+    mouse_copy,
     copy_reference,
     flood,
     exit_bytes,
