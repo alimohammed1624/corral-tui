@@ -211,6 +211,13 @@ def run(binary, out):
         check(t, out, "tab-away", NONE)
         prefix(t, "p")
         check(t, out, "tab-return", expected([left, right]))
+        for n in range(5):
+            prefix(t, "n")
+            t.wait_for("2 shell")
+            t._wait(lambda _: "Images ready" not in t.screen(), "tab hidden", 4)
+            prefix(t, "p")
+            t.wait_for("Images ready")
+            check(t, out, f"cache-return-{n}", expected([left, right]))
         t.type("python3 tests/e2e/graphics.py delete\n")
         t.wait_for("Images deleted")
         check(t, out, "delete-left", expected([right]))

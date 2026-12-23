@@ -74,6 +74,7 @@ impl App {
                 && !self.tiles.panes.iter().any(|(key, _)| key == id)
                 && let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend)
             {
+                self.ready.remove(id);
                 self.hidden.push_back(id.clone());
                 self.outbox.push((i, Request::Visibility(id.clone(), None)));
             }
@@ -82,6 +83,8 @@ impl App {
         self.hidden.retain(|id| {
             if let Some((_, rect)) = self.tiles.panes.iter().find(|(key, _)| key == id) {
                 let size = viewport_size(*rect, self.cell);
+                self.failed.remove(id);
+                *self.opening.entry(id.clone()).or_default() += 1;
                 self.attached.insert(id.clone(), size);
                 self.outbox
                     .push((self.active, Request::Visibility(id.clone(), Some(size))));
@@ -92,6 +95,8 @@ impl App {
         });
         while self.hidden.len() > MAX_HIDDEN {
             let id = self.hidden.pop_front().unwrap();
+            self.ready.remove(&id);
+            self.failed.remove(&id);
             self.attached.remove(&id);
             self.screens.remove(&id);
             if let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) {
@@ -105,19 +110,24 @@ impl App {
         }
         for (id, rect) in &self.tiles.panes {
             let size = viewport_size(*rect, self.cell);
+            if id.exited && self.screens.contains_key(id) && !self.attached.contains_key(id) {
+                continue; // Frozen final frame, never replace it with an exit placeholder.
+            }
             self.screens
                 .entry(id.clone())
                 .or_insert_with(|| Screen::with_palette(size, self.palette.clone()));
             if let Some(old) = self.attached.get_mut(id) {
-                if size != *old && s.supports(Cap::RESIZE) {
+                if size != *old && s.allows(id, Cap::RESIZE) {
                     *old = size;
                     self.outbox.push((i, Request::Resize(id.clone(), size)));
                 }
             } else {
+                self.failed.remove(id);
+                *self.opening.entry(id.clone()).or_default() += 1;
                 self.attached.insert(id.clone(), size);
                 self.outbox.push((i, Request::Attach(id.clone(), size)));
             }
-            if self.pending_focus.as_ref() == Some(id) && s.supports(Cap::FOCUS) {
+            if self.pending_focus.as_ref() == Some(id) && s.allows(id, Cap::FOCUS) {
                 self.pending_focus = None;
                 self.outbox.push((i, Request::Focus(id.clone())));
                 if self.screens[id].modes().focus {
@@ -493,7 +503,8 @@ impl App {
                             Style::default().reversed(),
                         );
                     }
-                } else if let Some(mut cursor) = s.cursor()
+                } else if !id.exited
+                    && let Some(mut cursor) = s.cursor()
                     && cursor.x - ox < r.width
                     && cursor.y - oy < r.height
                 {

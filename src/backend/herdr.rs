@@ -30,13 +30,21 @@ impl Backend for Herdr {
         }
     }
     async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
-        server::run(&*self, rx, tx).await
+        server::run(&*self, rx, tx, None).await
+    }
+    async fn run_with_palette(
+        self: Box<Self>,
+        rx: Receiver<Request>,
+        tx: Sender<Event>,
+        palette: OuterPalette,
+    ) -> Result<()> {
+        server::run(&*self, rx, tx, Some(palette)).await
     }
 }
 
 #[async_trait]
 impl Driver for Herdr {
-    async fn connect(&self) -> Result<Box<dyn Live>> {
+    async fn connect(&self, colors: server::Colors) -> Result<Box<dyn Live>> {
         let mut tunnel = None;
         let endpoint = match &self.address {
             Address::Local => hc::Endpoint::local()?,
@@ -56,6 +64,7 @@ impl Driver for Herdr {
         .await
         .context("Core stopped responding")??;
         Ok(Box::new(Core {
+            colors,
             name: self.name.clone(),
             client,
             model,
@@ -76,6 +85,7 @@ impl Driver for Herdr {
 type Cleanup = tokio::task::JoinHandle<(HashSet<String>, hc::Result<u64>)>;
 
 struct Core {
+    colors: server::Colors,
     name: String,
     client: hc::Client,
     model: hc::Model,
@@ -90,6 +100,14 @@ struct Core {
     cleanup: FuturesUnordered<Cleanup>,
     projection: Projection,
     _tunnel: Option<corral_rex::Transport>,
+}
+fn display(colors: &server::Colors) -> hc::Display {
+    hc::Display {
+        fg: colors.hex(256),
+        bg: colors.hex(257),
+        cursor: colors.hex(258),
+        cell: None,
+    }
 }
 struct Stream {
     io: hc::Attachment,
@@ -255,8 +273,9 @@ fn pane(id: Id, label: &str, t: &hc::Terminal) -> Pane {
     }
 }
 
-fn pane_id(name: &str, node: &hc::Node, addr: &str) -> Id {
-    Id::new(name, format!("{}:{}{}", node.id.len(), node.id, addr))
+fn pane_id(core: &Core, node: &hc::Node, addr: &str) -> Id {
+    let local = format!("{}:{}{}", node.id.len(), node.id, addr);
+    core.terminal_id(local, addr)
 }
 
 fn extent(layout: &Layout, desired: &HashMap<Id, Size>, row: bool) -> Option<f64> {
@@ -330,11 +349,16 @@ impl Projection {
     }
     fn node(&mut self, core: &Core, tab: &str, node: &hc::Node) -> Option<Layout> {
         if let Some(addr) = node.terminal() {
-            let id = pane_id(&core.name, node, addr);
+            let id = pane_id(core, node, addr);
             self.panes
                 .insert(id.clone(), (addr.into(), Some(node.id.clone()), tab.into()));
             let label = node.title.as_deref().unwrap_or_default();
-            if let Some(t) = core.model.terminals.get(addr).filter(|t| t.state == "live") {
+            if let Some(t) = core
+                .model
+                .terminals
+                .get(addr)
+                .filter(|t| t.incarnation().is_some())
+            {
                 return Some(Layout::Leaf(pane(id, label, t)));
             }
             use Capabilities as C;
@@ -397,20 +421,78 @@ impl Projection {
 }
 
 impl Core {
+    fn terminal_id(&self, local: String, addr: &str) -> Id {
+        let mut id = Id::new(&self.name, local);
+        id.incarnation = self.model.terminals.get(addr).and_then(|t| t.incarnation());
+        id.exited = id.incarnation.is_none();
+        id
+    }
+
+    async fn verify_live(&self, id: &Id) -> Result<()> {
+        let (addr, _, _) = self.binding(id)?;
+        let current = self.client.get(addr).await?;
+        ensure!(
+            !id.exited && current.address == *addr && current.incarnation() == id.incarnation,
+            "Terminal replaced, request not sent"
+        );
+        Ok(())
+    }
+
+    // Lifecycle notifications and terminal data use separate wire channels.
+    // On loss core ends the old attachment, even for kept shells. Drain it
+    // before publishing its replacement so the UI can freeze the final frame.
+    async fn drain_ended(&mut self, tx: &Sender<Event>) -> Result<()> {
+        let ended: Vec<_> = self
+            .streams
+            .iter()
+            .filter(|(id, s)| {
+                self.model
+                    .terminals
+                    .get(&s.io.terminal.address)
+                    .and_then(|t| t.incarnation())
+                    != id.incarnation
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            let mut s = self.streams.remove(&id).expect("attached stream");
+            loop {
+                match s.io.recv().await? {
+                    hc::Output::Closed(_) => break,
+                    hc::Output::Data(data) => server::bytes(tx, &id, data, false).await?,
+                    hc::Output::Resize(size) | hc::Output::SizeControl { size, .. } => {
+                        let actual = Size {
+                            cols: size.cols,
+                            rows: size.rows,
+                            ..self.desired[&id]
+                        };
+                        tx.send(Event::Size(id.clone(), actual)).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn publish(&mut self, tx: &Sender<Event>) -> Result<()> {
+        self.drain_ended(tx).await?;
         let mut projection = Projection::default();
         let id = |s: &str| Id::new(&self.name, s);
         let mut sessions = vec![];
         let mut desktop = HashMap::new();
         for s in &self.model.layout.spaces {
             let mut tabs = vec![];
+            let mut protected = false;
             for t in &s.tabs {
+                let mut opaque = false;
                 let mut count = 0;
                 t.root.visit(&mut |n| {
+                    opaque |= n.opaque();
                     if n.is_block() && n.terminal().is_none() {
                         count += 1;
                     }
                 });
+                protected |= opaque;
                 if count > 0 {
                     desktop.insert(id(&t.id), count);
                     *desktop.entry(id(&s.id)).or_default() += count;
@@ -419,13 +501,18 @@ impl Core {
                     let mut stack = false;
                     t.root
                         .visit(&mut |n| stack |= matches!(n.kind, hc::Kind::Stack { .. }));
-                    if stack {
+                    if stack || opaque {
                         for p in root.panes() {
-                            projection
+                            let limits = projection
                                 .limits
                                 .entry(p.id.clone())
-                                .or_insert(Capabilities::all())
-                                .remove(Capabilities::DIVIDER);
+                                .or_insert(Capabilities::all());
+                            if stack {
+                                limits.remove(Capabilities::DIVIDER);
+                            }
+                            if opaque {
+                                limits.remove(Capabilities::CLOSE_TAB);
+                            }
                         }
                     }
                     tabs.push(Tab {
@@ -434,6 +521,19 @@ impl Core {
                         root,
                         focused: self.focus.get(&t.id).cloned(),
                     });
+                }
+            }
+            if protected {
+                for key in std::iter::once(id(&s.id)).chain(
+                    tabs.iter()
+                        .flat_map(|t| t.root.panes())
+                        .map(|p| p.id.clone()),
+                ) {
+                    projection
+                        .limits
+                        .entry(key)
+                        .or_insert(Capabilities::all())
+                        .remove(Capabilities::CLOSE_SESSION);
                 }
             }
             sessions.push(Session {
@@ -447,8 +547,13 @@ impl Core {
             if self.closing.contains(addr) {
                 continue;
             }
-            if let Some(t) = self.model.terminals.get(addr).filter(|t| t.state == "live") {
-                let key = id(&format!("unplaced:{addr}"));
+            if let Some(t) = self
+                .model
+                .terminals
+                .get(addr)
+                .filter(|t| t.incarnation().is_some())
+            {
+                let key = self.terminal_id(format!("unplaced:{addr}"), addr);
                 projection
                     .panes
                     .insert(key.clone(), (addr.clone(), None, String::new()));
@@ -505,14 +610,10 @@ impl Core {
         Ok(())
     }
     async fn attach(&mut self, id: Id, size: Size, tx: &Sender<Event>) -> Result<()> {
-        let Some((addr, _, _)) = self.projection.panes.get(&id) else {
-            return Ok(());
-        };
+        let (addr, _, _) = self.projection.panes.get(&id).context("Pane disappeared")?;
         self.desired.insert(id.clone(), size);
-        if self.hidden.contains(&id) {
-            return Ok(());
-        }
-        let Some(record) = self.model.terminals.get(addr).filter(|t| t.state == "live") else {
+        ensure!(!self.hidden.contains(&id), "Pane hidden");
+        if id.exited {
             tx.send(Event::Terminal(id.clone(), Output::Reset(size)))
                 .await?;
             tx.send(Event::Terminal(
@@ -521,7 +622,13 @@ impl Core {
             ))
             .await?;
             return Ok(());
-        };
+        }
+        self.verify_live(&id).await?;
+        let record = self
+            .model
+            .terminals
+            .get(addr)
+            .context("Terminal disappeared")?;
         let (cols, rows) = if server::usable(size) {
             (size.cols, size.rows)
         } else {
@@ -530,8 +637,14 @@ impl Core {
         let mut params = hc::Attach::new(addr, cols, rows);
         params.history = 5000;
         params.resumed = true;
+        params.display = display(&self.colors);
         params.display.cell = Some([size.cell_width.into(), size.cell_height.into()]);
         let attachment = self.client.attach(&params).await?;
+        ensure!(
+            attachment.terminal.address == *addr
+                && attachment.terminal.incarnation() == id.incarnation,
+            "Terminal replaced during attach"
+        );
         let actual = Size {
             cols: attachment.terminal.cols,
             rows: attachment.terminal.rows,
@@ -544,13 +657,39 @@ impl Core {
         let changed = (record.cols, record.rows) != (actual.cols, actual.rows);
         let legacy = (!attachment.size_control())
             .then(|| LegacyGrid::new(actual, changed && actual == size));
-        self.streams.insert(
-            id,
-            Stream {
-                io: attachment,
-                legacy,
-            },
-        );
+        let mut stream = Stream {
+            io: attachment,
+            legacy,
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(item) = stream.io.recv_paint().await? {
+                match item {
+                    hc::Output::Closed(_) => anyhow::bail!("Terminal exited during attach"),
+                    hc::Output::Data(data) => {
+                        if let Some(grid) = stream.legacy.as_mut() {
+                            grid.parser.advance(&mut grid.mode, &data);
+                            stream.report().await?;
+                        }
+                        server::bytes(tx, &id, data, true).await?;
+                    }
+                    hc::Output::Resize(grid) | hc::Output::SizeControl { size: grid, .. } => {
+                        tx.send(Event::Size(
+                            id.clone(),
+                            Size {
+                                cols: grid.cols,
+                                rows: grid.rows,
+                                ..size
+                            },
+                        ))
+                        .await?;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("Core paint timed out")??;
+        self.streams.insert(id, stream);
         Ok(())
     }
     fn binding(&self, key: &Id) -> Result<&(String, Option<String>, String)> {
@@ -559,7 +698,14 @@ impl Core {
     // Check against the document last sent to the UI. The server
     // may already have rebound the same block by the time a request arrives.
     async fn editor(&self, target: hc::Target<'_>) -> Result<hc::Editor> {
-        let edit = self.client.edit().await?;
+        let mut edit = self.client.edit().await?;
+        if let hc::Target::Pane(block) = target {
+            for (id, (addr, key, _)) in &self.projection.panes {
+                if key.as_deref() == Some(block) {
+                    edit.expect_terminal(addr, id.incarnation);
+                }
+            }
+        }
         edit.verify(self.documents.back().context("Layout unavailable")?, target)?;
         Ok(edit)
     }
@@ -577,7 +723,11 @@ impl Core {
             .iter()
             .find(|d| Some(d.version) == version)
             .context(REVIEW)?;
-        let edit = self.client.edit().await?;
+        let mut edit = self.client.edit().await?;
+        for pane in &expected {
+            let (addr, _, _) = self.binding(pane).context(REVIEW)?;
+            edit.expect_terminal(addr, pane.incarnation);
+        }
         let layout = hc::Layout::project(&edit.base().value)?;
         let mut actual = HashSet::new();
         match &target {
@@ -595,7 +745,7 @@ impl Core {
                         {
                             tab.root.visit(&mut |n| {
                                 if let Some(addr) = n.terminal() {
-                                    actual.insert(pane_id(&self.name, n, addr));
+                                    actual.insert(pane_id(self, n, addr));
                                 }
                             });
                         }
@@ -611,7 +761,7 @@ impl Core {
                         if &n.id == block
                             && let Some(addr) = n.terminal()
                         {
-                            actual.insert(pane_id(&self.name, n, addr));
+                            actual.insert(pane_id(self, n, addr));
                         }
                     });
                 } else {
@@ -648,6 +798,7 @@ impl Core {
                         edit.remove(block).await?
                     }
                 } else {
+                    self.verify_live(&id).await?;
                     edit.unplaced(address)?
                 }
             }
@@ -656,9 +807,12 @@ impl Core {
     }
 
     async fn resize(&mut self, id: &Id, size: Size) -> Result<()> {
-        if self.hidden.contains(id) {
-            return Ok(());
-        }
+        ensure!(!self.hidden.contains(id), "Pane hidden, resize not sent");
+        self.verify_live(id).await?;
+        ensure!(
+            self.streams.contains_key(id),
+            "Pane disconnected, resize not sent"
+        );
         if let Some(desired) = self.desired.get_mut(id) {
             *desired = size;
         }
@@ -683,28 +837,8 @@ impl Core {
             _ => None,
         };
         let missed = matches!(event, hc::Event::Missed(_));
-        let restart = match &event {
-            hc::Event::Change(e) if e.kind == "restarted" => e.terminal.clone(),
-            _ => None,
-        };
         if !self.model.apply_event(&self.client, event).await? {
             return Ok(false);
-        }
-        if let Some(addr) = restart {
-            let keys: Vec<_> = self
-                .desired
-                .iter()
-                .filter(|(id, _)| {
-                    self.projection
-                        .panes
-                        .get(*id)
-                        .is_some_and(|(a, _, _)| a == &addr)
-                })
-                .map(|(id, size)| (id.clone(), *size))
-                .collect();
-            for (id, size) in keys {
-                self.attach(id, size, tx).await?;
-            }
         }
         if !missed && resized.is_none() {
             return Ok(true);
@@ -758,6 +892,7 @@ impl Core {
                 if self.hidden.contains(&id) {
                     return Ok(());
                 }
+                self.verify_live(&id).await?;
                 let tab = self.binding(&id)?.2.clone();
                 self.focus.insert(tab, id.clone());
                 // Core's FOCUS frame both claims the grid and writes ESC[I.
@@ -779,6 +914,7 @@ impl Core {
             }
             Input(id, data) | Pointer(id, data) => {
                 ensure!(!self.hidden.contains(&id), "Pane hidden, input not sent");
+                self.verify_live(&id).await?;
                 let s = self
                     .streams
                     .get_mut(&id)
@@ -902,6 +1038,7 @@ impl Live for Core {
         mut self: Box<Self>,
         rx: &mut Receiver<Request>,
         tx: &Sender<Event>,
+        requests: &mut server::Requests,
     ) -> Result<()> {
         let client = self.client.clone();
         // Probe in parallel with the whole actor, including blocked RPCs.
@@ -916,15 +1053,19 @@ impl Live for Core {
         };
         tokio::select! {
             result=watchdog=>result,
-            result=self.process(rx,tx)=>result,
+            result=self.process(rx,tx,requests)=>result,
         }
     }
 }
 impl Core {
-    async fn process(&mut self, rx: &mut Receiver<Request>, tx: &Sender<Event>) -> Result<()> {
+    async fn process(
+        &mut self,
+        rx: &mut Receiver<Request>,
+        tx: &Sender<Event>,
+        requests: &mut server::Requests,
+    ) -> Result<()> {
         self.publish(tx).await?;
         let mut publish = None;
-        let mut requests = server::Requests::default();
         loop {
             tokio::select! {
                 r=requests.recv(rx)=>{
@@ -941,9 +1082,11 @@ impl Core {
                     let edit=matches!(req, Request::CreateSession | Request::CreateTab(_)
                         | Request::Split(..) | Request::Close{..} | Request::Rename(..)
                         | Request::Divider(..));
-                    if let Err(e)=self.request(req,tx).await {
-                        tx.send(Event::Error(e.to_string())).await?;
-                    } else if edit {
+                    requests.start(&req);
+                    let result=self.request(req,tx).await;
+                    let edited=edit && result.is_ok();
+                    requests.finish(tx,result).await?;
+                    if edited {
                         self.model.reload(&self.client).await?;
                         self.publish(tx).await?;
                         publish=None;
@@ -960,6 +1103,12 @@ impl Core {
                 _=sleep_until(publish.unwrap_or_else(Instant::now)), if publish.is_some()=>{
                     self.publish(tx).await?;
                     publish=None;
+                }
+                _=self.colors.changed()=>{
+                    let facts=display(&self.colors);
+                    for s in self.streams.values(){
+                        s.io.facts(&facts).await?;
+                    }
                 }
                 event = self.changes.recv() => {
                     if self.update(event?,tx).await? {

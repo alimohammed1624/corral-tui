@@ -347,6 +347,13 @@ impl Client {
             .await?
             .payload)
     }
+    /// Sets this viewer's defaults, subject to the server's ownership rules.
+    /// OSC overrides set by programs remain part of the terminal state.
+    pub async fn set_theme(&self, sid: &str, bid: &str, theme: &crate::Theme) -> Result<()> {
+        self.terminal_call(sid, bid, "set_theme", serde_json::to_value(theme)?)
+            .await
+            .map(|_| ())
+    }
     pub async fn write(&self, sid: &str, bid: &str, text: &str) -> Result<()> {
         self.terminal_call(sid, bid, "write", json!({"data":text}))
             .await

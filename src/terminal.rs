@@ -10,7 +10,10 @@ use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::{Column, Line, Point, Side},
     selection::{Selection, SelectionType},
-    term::{Config, Osc52, TermMode as Mode, cell::Flags},
+    term::{
+        Config, Osc52, TermMode as Mode,
+        cell::{Flags, LineLength},
+    },
     vte,
     vte::ansi::{Color as VtColor, CursorShape, Processor, Rgb},
 };
@@ -82,6 +85,7 @@ enum Effect {
     Scroll(i32),
     Lines(i32),
     Margins(i32, i32),
+    ClearAbove,
     Clear,
     ClearHistory,
     Reset,
@@ -162,6 +166,7 @@ impl vte::Perform for Observe {
         let n = fields.next().unwrap_or(0);
         self.0 = match c {
             't' if n == 16 => Some(Effect::CellPixels),
+            'J' if n == 1 => Some(Effect::ClearAbove),
             'J' if n == 2 => Some(Effect::Clear),
             'J' if n == 3 => Some(Effect::ClearHistory),
             'r' => Some(Effect::Margins(n.max(1) - 1, fields.next().unwrap_or(0))),
@@ -216,6 +221,9 @@ impl Default for Palette {
     }
 }
 impl Palette {
+    pub fn rgb(&self, index: usize) -> Option<[u8; 3]> {
+        self.0.get(index)?.map(|c| [c.r, c.g, c.b])
+    }
     pub fn record(&mut self, response: &[u8]) -> Option<()> {
         let mut fields = std::str::from_utf8(response).ok()?.split(';');
         let index = match fields.next()? {
@@ -280,6 +288,9 @@ fn bounded(mut s: Size) -> Size {
     s
 }
 impl Screen {
+    pub(crate) fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
+    }
     pub fn new(size: Size) -> Self {
         Self::with_palette(size, Palette::default())
     }
@@ -317,15 +328,88 @@ impl Screen {
         if size == self.size {
             return;
         }
-        // Shrinking pushes lines up only when needed to keep the cursor
-        // visible. Growing pulls from history. Width reflow can change the
-        // *history length* without moving a single row on the visible page.
-        let shift = if size.rows > self.size.rows {
-            -i32::from(size.rows - self.size.rows).min(self.term.history_size() as i32)
-        } else {
-            (self.term.grid().cursor.point.line.0 + 1 - i32::from(size.rows)).max(0)
-        };
+        if self.term.mode().contains(Mode::ALT_SCREEN) {
+            // Term::resize always pulls history into the inactive primary
+            // grid. Resize that page with the same rules as a visible one.
+            // swap_alt clears the alternate grid on entry, so park its cells.
+            let selection = self.term.selection.take();
+            let mut alternate = std::mem::replace(
+                self.term.grid_mut(),
+                alacritty_terminal::grid::Grid::new(1, 2, 0),
+            );
+            self.term.swap_alt();
+            let images = std::mem::take(&mut self.graphics);
+            self.graphics = self.primary.take().unwrap_or_default();
+            self.resize(size);
+            self.primary = Some(std::mem::replace(&mut self.graphics, images));
+            self.term.swap_alt();
+            let point = alternate.cursor.point;
+            let last = (point.line.0 + 1..alternate.screen_lines() as i32)
+                .rev()
+                .find(|&n| alternate[Line(n)].line_length().0 > 0)
+                .unwrap_or(point.line.0);
+            let shift = (last + 1 - i32::from(size.rows)).max(0);
+            if shift > 0 {
+                alternate.cursor.point.line = Line(last);
+            }
+            alternate.resize(false, size.screen_lines(), size.columns());
+            if point.line.0 < shift {
+                alternate.cursor.point = Point::default();
+            } else {
+                alternate.cursor.point.line = Line(point.line.0 - shift);
+            }
+            self.graphics.scroll(shift, true);
+            *self.term.grid_mut() = alternate;
+            self.term.selection = selection;
+            return;
+        }
+        // Both servers anchor a growing primary page at the top unless
+        // the cursor was on the bottom row. On shrink, discard trailing
+        // blank rows first and preserve text below the cursor.
+        let old = i32::from(self.size.rows);
+        let new = i32::from(size.rows);
+        let point = self.term.grid().cursor.point;
+        let mut shift = 0;
+        let mut restore = None;
+        if new > old && self.term.history_size() > 0 && point.line.0 + 1 < old {
+            let grid = self.term.grid_mut();
+            let saved = grid.saved_cursor.point;
+            let offset = grid.display_offset();
+            grid.update_history(HISTORY + (new - old) as usize);
+            let mut added = new - old;
+            while added > 0 {
+                let n = added.min(old);
+                grid.scroll_up(&(Line(0)..Line(old)), n as usize);
+                added -= n;
+            }
+            restore = Some((point, saved, offset, self.term.selection.take()));
+        } else if new > old {
+            shift = -(new - old).min(self.term.history_size() as i32);
+        } else if new < old {
+            let last = (point.line.0 + 1..old)
+                .rev()
+                .find(|&n| self.term.grid()[Line(n)].line_length().0 > 0)
+                .unwrap_or(point.line.0);
+            shift = (last + 1 - new).max(0);
+            if shift > 0 {
+                self.term.grid_mut().cursor.point.line = Line(last);
+            }
+        }
         self.term.resize(size);
+        if let Some((point, saved, offset, selection)) = restore {
+            let grid = self.term.grid_mut();
+            grid.update_history(HISTORY);
+            grid.saved_cursor.point.line = saved.line;
+            grid.cursor.point.line = point.line;
+            grid.scroll_display(Scroll::Delta(offset as i32 - grid.display_offset() as i32));
+            self.term.selection = selection;
+        } else if shift > 0 {
+            if point.line.0 < shift {
+                self.term.grid_mut().cursor.point = Point::default();
+            } else {
+                self.term.grid_mut().cursor.point.line = Line(point.line.0 - shift);
+            }
+        }
         self.margins = 0..i32::from(size.rows);
         self.graphics.scroll(shift, self.modes().alternate);
         self.size = size;
@@ -666,7 +750,19 @@ impl Screen {
                     self.text(&chunk[..n - 1]);
                     let before = self.term.grid().cursor.point.line.0;
                     let alt = self.modes().alternate;
-                    self.parser.advance(&mut self.term, &chunk[n - 1..]);
+                    if matches!(effect, Effect::Clear) {
+                        // ED 2 erases the page in both servers. Alacritty's
+                        // default also pushes at least one row to history.
+                        self.parser.advance(&mut self.term, b"\x18");
+                        self.term.grid_mut().reset_region(..);
+                        self.term.selection = self
+                            .term
+                            .selection
+                            .take()
+                            .filter(|s| !s.intersects_range(Line(0)..));
+                    } else {
+                        self.parser.advance(&mut self.term, &chunk[n - 1..]);
+                    }
                     self.placement_effect(effect, before, alt);
                 } else {
                     self.text(chunk);
@@ -757,6 +853,8 @@ impl Screen {
                     self.margins = start..end
                 }
             }
+            // Alacritty 0.26 skips row zero for ED 1 from row one.
+            Effect::ClearAbove if y == 1 => self.term.grid_mut().reset_region(..Line(1)),
             Effect::Clear => self.graphics.clear_screen(alt),
             Effect::ClearHistory => self.graphics.clear_history(),
             Effect::Reset => {

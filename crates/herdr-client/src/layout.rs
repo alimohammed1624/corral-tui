@@ -3,7 +3,7 @@
 use crate::{Client, Document, Error, Result, Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const LAYOUT: &str = "herdr-app";
@@ -134,7 +134,7 @@ impl Node {
             None
         }
     }
-    fn opaque(&self) -> bool {
+    pub fn opaque(&self) -> bool {
         match &self.kind {
             Kind::Unknown => true,
             Kind::Block { content } => !BLOCK_KEYS.iter().any(|key| content.get(*key).is_some()),
@@ -313,9 +313,34 @@ pub struct Created {
     pub version: u64,
 }
 
+#[derive(Default, Clone)]
+struct Expected(HashMap<String, Option<crate::Incarnation>>);
+
+impl Expected {
+    async fn check(&self, client: &Client) -> Result<()> {
+        if !self.0.is_empty() {
+            let mut live = HashMap::new();
+            for t in client.list(false).await?.terminals {
+                if let Some(stamp) = t.incarnation() {
+                    live.insert(t.address, stamp);
+                }
+            }
+            if self
+                .0
+                .iter()
+                .any(|(addr, stamp)| live.get(addr) != stamp.as_ref())
+            {
+                return Err(invalid("Selection changed, review and try again"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One operation against the document read by [Client::edit]. Retries a
 /// stale write against fresh JSON, by stable id. Never replays a run or kill.
 pub struct Editor {
+    expected: Expected,
     client: Client,
     base: Document,
 }
@@ -325,6 +350,7 @@ impl Client {
         let base = self.doc_get(LAYOUT).await?;
         Layout::project(&base.value)?;
         Ok(Editor {
+            expected: Expected::default(),
             client: self.clone(),
             base,
         })
@@ -349,6 +375,12 @@ fn target_mut<'a>(
 }
 
 impl Editor {
+    /// Bind an edit and any delayed kills to the reviewed child processes.
+    /// None means the exact address must have no live child.
+    pub fn expect_terminal(&mut self, address: &str, stamp: Option<crate::Incarnation>) {
+        self.expected.0.insert(address.into(), stamp);
+    }
+
     pub fn base(&self) -> &Document {
         &self.base
     }
@@ -363,6 +395,7 @@ impl Editor {
             let protected = opaque_nodes(&doc, &layout);
             edit(&mut doc, &layout)?;
             protect(protected, &doc, &Layout::project(&doc)?)?;
+            self.expected.check(&self.client).await?;
             match self.client.doc_set(LAYOUT, &doc, self.base.version).await {
                 Err(e) if e.is_conflict() && attempt < 7 => {
                     self.base = self.client.doc_get(LAYOUT).await?
@@ -514,6 +547,7 @@ impl Editor {
             json!({"id":pane,"type":"block","content":{"terminal":"pending"}}),
         )?;
         protect(protected, &trial, &Layout::project(&trial)?)?;
+        self.expected.check(&self.client).await?;
         let terminal = self.client.run(&run).await?.address;
         let version = self
             .apply(|doc, layout| {
@@ -564,6 +598,7 @@ impl Editor {
             }
         }
         let client = self.client.clone();
+        let expected = self.expected.clone();
         let version = self
             .apply(|doc, layout| {
                 let path = layout.path(target)?;
@@ -590,6 +625,7 @@ impl Editor {
             })
             .await?;
         Ok(Removal {
+            expected,
             client,
             addresses,
             version,
@@ -702,6 +738,7 @@ impl Editor {
             return Err(invalid("terminal now placed"));
         }
         Ok(Removal {
+            expected: self.expected,
             client: self.client,
             version: self.base.version,
             addresses: HashSet::from([address.into()]),
@@ -738,6 +775,7 @@ impl Editor {
         };
         let was_last = last(&layout);
         let client = self.client.clone();
+        let expected = self.expected.clone();
         let version = self
             .apply(|doc, layout| {
                 let path = layout.path(target)?;
@@ -784,6 +822,7 @@ impl Editor {
             })
             .await?;
         Ok(Removal {
+            expected,
             client,
             addresses: HashSet::from([address]),
             version,
@@ -793,6 +832,7 @@ impl Editor {
 
 #[must_use = "finish the removal to shut down unplaced terminals"]
 pub struct Removal {
+    expected: Expected,
     client: Client,
     addresses: HashSet<String>,
     version: u64,
@@ -802,7 +842,7 @@ impl Removal {
         &self.addresses
     }
     pub async fn finish(self) -> Result<u64> {
-        kill_unplaced(&self.client, self.addresses).await?;
+        kill_unplaced(&self.client, self.addresses, self.expected).await?;
         Ok(self.version)
     }
 }
@@ -1038,7 +1078,11 @@ fn protect(before: Opaque, doc: &Value, layout: &Layout) -> Result<()> {
     Ok(())
 }
 
-async fn kill_unplaced(client: &Client, addresses: HashSet<String>) -> Result<()> {
+async fn kill_unplaced(
+    client: &Client,
+    addresses: HashSet<String>,
+    expected: Expected,
+) -> Result<()> {
     // A terminal can take seconds to process a hangup. Start independent
     // stops concurrently, leaving room for edits on the same connection.
     let mut tasks = tokio::task::JoinSet::new();
@@ -1053,6 +1097,15 @@ async fn kill_unplaced(client: &Client, addresses: HashSet<String>) -> Result<()
     loop {
         while tasks.len() < 16 {
             let Some(record) = live.next() else { break };
+            let stamp = record.incarnation();
+            if expected
+                .0
+                .get(&record.address)
+                .is_some_and(|id| *id != stamp || id.is_none())
+            {
+                failure = Some(invalid("Terminal replaced, shutdown skipped"));
+                continue;
+            }
             let c = client.clone();
             tasks.spawn(async move {
                 let address = record.address;
@@ -1060,6 +1113,12 @@ async fn kill_unplaced(client: &Client, addresses: HashSet<String>) -> Result<()
                 Layout::project(&c.doc_get(LAYOUT).await?.value)?
                     .visit(|n| shared |= n.terminal() == Some(&address));
                 if !shared {
+                    // There is no conditional kill RPC. Check again *after*
+                    // reading the sharing document, including delayed batches.
+                    let current = c.get(&address).await?;
+                    if current.address != address || current.incarnation() != stamp {
+                        return Err(invalid("Terminal replaced, shutdown skipped"));
+                    }
                     c.kill(&address)
                         .await
                         .map_err(|source| Error::CloseFailed {

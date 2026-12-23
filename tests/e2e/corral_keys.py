@@ -5,6 +5,7 @@ import concurrent.futures
 import os
 import re
 import shlex
+import subprocess
 import time
 import tty
 from pathlib import Path
@@ -75,7 +76,11 @@ def capture(dest, name, setup, end=b"END-TEST"):
 
 def fixture(dest):
     tty.setraw(0)
-    if dest.name == "actions":
+    if dest.name == "routing":
+        capture(dest, "legacy", "")
+    elif dest.name == "held":
+        capture(dest, "enhanced", "\033[=3u")
+    elif dest.name == "actions":
         capture(dest, "keys", "\033[=3u")
         capture(dest, "paste", "\033[=0u\033[?2004h")
     elif dest.name.startswith("other"):
@@ -263,6 +268,65 @@ def repeat_navigation():
         t._wait(lambda _: "Detach" not in t.screen(), "help wheel", 4)
 
 
+def routing():
+    dest = OUT / "routing"
+    dest.mkdir(exist_ok=True)
+    result = dest / "legacy"
+    result.unlink(missing_ok=True)
+    tmux = ["tmux", "-L", "corral-core-" + str(os.getpid()), "-f", "/dev/null"]
+    with Terminal([*tmux, "new-session", "-s", "routing", BINARY, "--demo"], cols=110, rows=28) as t:
+        try:
+            t.wait_for("@demo")
+            t._run(*tmux, "set-option", "-g", "prefix", "C-a")
+
+            def send(data):
+                t._run(*tmux, "send-keys", "-l", "--", data)
+
+            send("\x02c")
+            t.wait_for("2 shell")
+            send(shlex.join(["python3", str(HERE), "--fixture", str(dest)]) + "\r")
+            t.wait_for("READY-legacy-")
+            send("\x02p")
+            t._wait(lambda _: "READY-legacy-" not in t.screen(), "first tab", 4)
+            send("\x02nls -d /tmp\r\x02lls -d /tmp\r\x02oopen\r\x02?qquit\r\x02xnnnnna")
+            # One independent request for each paste, exceeding the
+            # 512-request backend queue without requiring a huge payload.
+            send("\x1b[200~x\x1b[201~" * 800 + "END-TEST")
+            t._wait(lambda _: result.exists(), "legacy input arrived", 5)
+            assert result.read_bytes() == b"ls -d /tmp\rls -d /tmp\ropen\rquit\ra" + b"x" * 800, (
+                result.read_bytes()
+            )
+            t.screenshot(dest / "routing.png")
+            print("tmux switch + legacy prefix, dismiss and repeat routing passed")
+        finally:
+            subprocess.run([*tmux, "kill-server"], env=t.env, capture_output=True, check=False)
+
+
+def held():
+    dest = OUT / "held"
+    dest.mkdir(exist_ok=True)
+    result = dest / "enhanced"
+    result.unlink(missing_ok=True)
+    with Terminal([BINARY, "--demo"], cols=100, rows=26) as t:
+        launch(t, ["python3", str(HERE), "--fixture", str(dest)])
+        t.wait_for("READY-enhanced-")
+        t._run("xset", "r", "rate", "300", "20")
+        t._x("keydown", "a")
+        try:
+            time.sleep(0.05)
+            t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[98;5u\x1b[44u")
+            t.wait_for("Rename")
+            time.sleep(0.8)
+        finally:
+            t._x("keyup", "a")
+        t.screenshot(dest / "held.png")
+        t.key("Escape")
+        t._remote("send-text", "--bracketed-paste=disable", "--", "END-TEST")
+        t._wait(lambda _: result.exists(), "held key release", 5)
+        assert result.read_bytes() == b"a\x1b[97;1:3u", result.read_bytes()
+        print("held pane key behind Rename delivered press and release only")
+
+
 def compare():
     diffs = []
     for layout, keys in KEYS.items():
@@ -321,7 +385,7 @@ if __name__ == "__main__":
                 for layout in (*KEYS, "other")
                 for inside in (False, True)
             ]
-            futures.append(pool.submit(actions))
+            futures.extend(pool.submit(job) for job in (actions, routing, held))
             futures.append(pool.submit(repeat_navigation))
             for job in futures:
                 job.result()

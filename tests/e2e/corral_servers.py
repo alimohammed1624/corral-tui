@@ -5,8 +5,10 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -147,6 +149,75 @@ def switch(t, query):
 
 def size(s, block=None):
     return s.api("com.superlogical.terminal.size", session_id=s.sid, block_id=block or s.bid, args={})
+
+
+def core_paint(s, addr, history=0):
+    """Read an observer's initial VT paint without taking size or input ownership."""
+    with socket.socket(socket.AF_UNIX) as c:
+        c.settimeout(3)
+        c.connect(str(s.core))
+        with c.makefile("rb") as r:
+            c.sendall(b'{"jsonrpc":"2.0","method":"hello","id":0,"params":{"generation":1,"framed":true}}\n')
+            assert json.loads(r.readline())["result"]["framed"]
+            request = dict(jsonrpc="2.0", id=1, method="terminal.attach",
+                           params=dict(terminal=addr, observe=True, cols=80, rows=24, history=history))
+            data = json.dumps(request).encode()
+            c.sendall(struct.pack("<IBI", 0, 0, len(data)) + data)
+            paint = bytearray()
+            while len(paint) < 256 * 1024:
+                channel, kind, length = struct.unpack("<IBI", r.read(9))
+                data = r.read(length)
+                if not channel:
+                    assert "result" in json.loads(data), data
+                elif kind == 0:
+                    paint.extend(data)
+                    if b"\x1b[?9001l" in paint or b"\x1b[?9001h" in paint:
+                        return bytes(paint)
+            raise AssertionError("core paint exceeds observer window")
+
+
+def server_screen(s, tag, addr=None):
+    """Read a settled H or R pane (default t1 or seed's first Rex block).
+
+    Returns screen and history as right-trimmed lines, cursor as zero-based
+    (x, y) or None, plus cols and rows. Core joins soft wraps. Rex drops trailing
+    blank rows, so put a marker on the last row of scrollback fixtures.
+    Never ask core to scroll an alternate-screen application.
+    """
+    if tag == "H":
+        addr = addr or "t1"
+        info = s.hc("terminal.get", terminal=addr)
+        cols, rows = info["cols"], info["rows"]
+        vt = core_paint(s, addr)
+        screen = s.hc("terminal.read", terminal=addr)["text"].split("\n")
+        history = []
+        if not re.search(rb"\x1b\[\?(?:47|1047|1049)h", vt):
+            full = s.hc("terminal.read", terminal=addr, lines=5000)["text"].split("\n")
+            history = full[:-len(screen)]
+    else:
+        assert tag == "R"
+        addr = addr or s.bid
+        info = size(s, addr)
+        cols, rows = info["columns"], info["rows"]
+
+        def formatted(fmt):
+            call = dict(session_id=s.sid, block_id=addr)
+            result = s.api("com.superlogical.terminal.format", **call,
+                           args=dict(format=fmt, extra_cursor=True, max_bytes=65536))
+            data = result["content"].encode()
+            while "id" in result and len(data) < result["total"]:
+                part = s.api("com.superlogical.terminal.blob_read", **call,
+                             args=dict(id=result["id"], offset=len(data)))
+                data += part["data"].encode()
+            return data
+
+        vt = formatted("vt")
+        full = formatted("text").decode().split("\n")
+        history, screen = full[:-rows], full[-rows:]
+    positions = re.findall(rb"\x1b\[(\d+);(\d+)H", vt)
+    cursor = (int(positions[-1][1]) - 1, int(positions[-1][0]) - 1) if positions else None
+    return dict(screen=[line.rstrip() for line in screen] + [""] * (rows - len(screen)),
+                history=[line.rstrip() for line in history], cursor=cursor, cols=cols, rows=rows)
 
 
 def shot(t, name):
@@ -712,11 +783,10 @@ def desktop_changes(t, s):
     assert hc_doc(s) == changed and len(s.hc("terminal.list")["terminals"]) == 3
     t.key("esc")
     children.pop()
-    children[-1]["content"] = dict(future_view={"complex": True})
     replace(changed)
     time.sleep(.2)
     assert "HISTORYEND" in t.screen() and "Hseed" in t.screen()
-    # One opaque block in this tab and one hidden, desktop-only tab.
+    # One known block in this tab and one hidden, desktop-only tab.
     changed["spaces"][0]["tabs"].append(dict(id="hidden", name="extra", root=dict(
         id="viewer", type="block", content=dict(mod="editor"))))
     replace(changed)
@@ -724,8 +794,15 @@ def desktop_changes(t, s):
     prefix(t, "shift+x")
     t.wait_for("2 desktop-only")
     shot(t, "H-space-warning")
-    t.key("y")
-    t.wait_for("future_view")
+    t.key("esc")
+    children[-1]["content"] = dict(future_view={"complex": True})
+    replace(changed)
+    time.sleep(.25)
+    for key in ("shift+7", "shift+x"):
+        prefix(t, key)
+        t.wait_for("Cannot close")
+        assert "Close " not in t.screen(), t.screen()
+    shot(t, "H-opaque")
     assert hc_doc(s) == changed
     rename(t, "r", "PRESERVED")
     children[0]["title"] = "PRESERVED"
@@ -1342,6 +1419,108 @@ def mutations(s):
     ui_case(s, exercise, 114)
 
 
+def incarnations(s):
+    """A stale close and a partial paste must never follow a reused address."""
+    print("H exited reference, PID replacement and queued paste", flush=True)
+    doc = s.hc("doc.get", name="herdr-app")
+    doc["value"]["spaces"][0]["tabs"][0]["root"]["children"][0]["content"]["terminal"] = "t4"
+    s.hc("doc.set", name="herdr-app", **doc)
+    with Terminal(s.corral("--backend", "herdr-core"), cols=116, rows=30) as t:
+        t.wait_for("exited")
+        prefix(t, "x")
+        t.wait_for("Close pane")
+        rec = s.hc("terminal.run", argv=["/bin/sh", "-c", "echo RUNNING; exec /bin/sh"],
+                   keep=True, size=dict(cols=90, rows=26))
+        assert rec["address"] == "t4"
+        t.wait_for("Cancelled")
+        t.wait_for("RUNNING")
+        t.key("y")
+        time.sleep(.2)
+        assert hc_doc(s) == doc["value"] and s.hc("terminal.get", terminal="t4")["pid"] == rec["pid"]
+        shot(t, "H-future-address")
+        t.key("esc")
+        prefix(t, "x")
+        t.wait_for("Close pane")
+        s.hc("terminal.send", terminal="t4", text="printf 'FINAL-%s\\n' 123; kill -9 $$")
+        t.wait_for("Cancelled")
+        t.wait_for("FINAL-123")
+        shot(t, "H-final-output")
+        t.key("y")
+        t.key("esc")
+
+        def changed(old):
+            info = s.hc("terminal.get", terminal="t4")
+            return info if info.get("pid") and info["pid"] != old["pid"] else None
+        next_rec = until(lambda: changed(rec), "kept terminal restarted")
+        assert next_rec["created_ms"] == rec["created_ms"] and hc_doc(s) == doc["value"]
+        time.sleep(.4)
+        # Have the private shell exit on the second client's signal during paste.
+        trigger = s.root / "terminate"
+        s.hc("terminal.send", terminal="t4", text=f"stty raw; echo READY; while [ ! -f {trigger} ]; do sleep .02; done; kill -9 $$")
+        t.wait_for("READY")
+        t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[200~first")
+        time.sleep(.2)
+        trigger.touch()
+        until(lambda: changed(next_rec), "second restart")
+        time.sleep(.4)
+        t._remote("send-text", "--bracketed-paste=disable", "--", "BAD-TAIL\x1b[201~")
+        time.sleep(.2)
+        assert "BAD-TAIL" not in s.hc("terminal.read", terminal="t4")["text"]
+        line(t, "echo SURVIVED")
+        t.wait_for("│SURVIVED")
+        shot(t, "H-kept")
+        detach(t)
+
+
+def colors(s):
+    """Check actual replies in raw mode, including an OSC program override."""
+    print("H/R color queries", flush=True)
+    probe = s.root / "colors.py"
+    probe.write_text(r"""import os, sys, tty, select
+tty.setraw(0)
+with open(sys.argv[1], "wb") as result:
+    for override in (b"", b"\033]11;#112233\007"):
+        os.write(1, override+b"\033]10;?\007\033]11;?\007\033]12;?\007")
+        while select.select([0], [], [], .4)[0]:
+            result.write(os.read(0, 2048))
+os.write(1,b"\r\nQUERIED")
+""")
+    with Terminal(s.corral(), cols=120, rows=30) as t:
+        for tag in "HR":
+            switch(t, tag + "seed")
+            t.wait_for("HISTORYEND")
+            path = s.root / (tag + ".colors")
+            line(t, f"python3 {probe} {path}")
+            t.wait_for("QUERIED")
+            replies = path.read_bytes()
+            assert all(replies.count(f"]{i};rgb:".encode()) == 2 for i in (10, 11, 12)), replies
+            assert replies.count(b"]11;rgb:0000/0000/0000") == 1, replies
+            assert replies.count(b"]11;rgb:1111/2222/3333") == 1, replies
+            (OUT / (tag + "-colors.bin")).write_bytes(replies)
+        detach(t)
+
+
+def snapshot_links_and_crop(s):
+    print("R saved links and a scrolled image", flush=True)
+    cmd = r"""printf '\033c\033[3J\033_Ga=T,i=79,f=24,s=1,v=2,q=2,c=10,r=6,C=1;/wAAAP8A\033\\'; seq 1 25; printf '\033]8;id=test;https://example.com/ok\033\\LINKED\033]8;;\033\\\r\n'; sleep 60"""
+    s.api("com.superlogical.terminal.write", session_id=s.sid, block_id=s.bid,
+          args=dict(data=cmd + "\r"))
+    until(lambda: "LINKED" in server_screen(s, "R")["screen"], "saved screen")
+    with Terminal(s.corral("--backend", "rex"), cols=106, rows=28) as t:
+        for stage in ("attach", "reconnect"):
+            if stage == "reconnect":
+                before = s.log().count("Connected")
+                prefix(t, "shift+r")
+                until(lambda: s.log().count("Connected") > before, "Rex reconnect")
+            t.wait_for("LINKED")
+            path = shot(t, "R-crop-" + stage)
+            assert contains_color(path, "#00ff00", tolerance=2), path
+            assert not contains_color(path, "#ff0000", tolerance=2), path
+            ansi = t._remote("get-text", "--ansi")
+            assert "https://example.com/ok" in ansi, repr(ansi[-700:])
+        detach(t)
+
+
 def isolated(check):
     with private() as s:
         seed(s)
@@ -1366,7 +1545,8 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     cases = [
         frozen_rex, frozen, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
-        focus_cases, rapid_cases, input_cases, edits, close_on_exit
+        focus_cases, rapid_cases, input_cases, edits, close_on_exit,
+        incarnations, colors, snapshot_links_and_crop,
     ] if args.regressions else [live, mutations, recovery]
     if args.ssh:
         cases.append(localhost_ssh)

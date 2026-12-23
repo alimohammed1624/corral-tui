@@ -574,10 +574,11 @@ impl Graphics {
 pub struct Painter {
     last: Vec<Draw>,
     refresh: Option<Instant>,
+    retry_once_more: bool,
 }
 impl Painter {
-    /// Kitty can finish loading a newly transmitted image after it has
-    /// presented the frame. Refresh just the placements once on an idle tty.
+    /// Refresh placements after a busy terminal has consumed an upload.
+    /// Keep the same placement IDs alive throughout the retry.
     pub fn refresh_due(&self) -> bool {
         self.refresh.is_some_and(|at| Instant::now() >= at)
     }
@@ -597,14 +598,24 @@ impl Painter {
         }
         let mut uploaded: HashSet<_> = self.last.iter().map(Draw::image_id).collect();
         let wanted: HashSet<_> = draws.iter().map(Draw::image_id).collect();
-        if self.refresh_due() || wanted.is_empty() {
+        let retry = self.refresh_due();
+        if retry || wanted.is_empty() {
             self.refresh = None;
         }
         let transmitting = !wanted.is_subset(&uploaded);
         write!(out, "\x1b7")?;
-        for id in &uploaded {
-            let code = if wanted.contains(id) { 'i' } else { 'I' };
-            write!(out, "\x1b_Ga=d,d={code},i={id},q=2\x1b\\")?;
+        // A place with an existing (image, placement) pair is an update.
+        // Deleting all placements first introduced a blank frame and could
+        // leave Kitty without any visible placements after an idle retry.
+        for id in uploaded.difference(&wanted) {
+            write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
+        }
+        let active: HashSet<_> = draws.iter().map(|d| (d.image_id(), d.placement)).collect();
+        for previous in &self.last {
+            let (id, p) = (previous.image_id(), previous.placement);
+            if wanted.contains(&id) && !active.contains(&(id, p)) {
+                write!(out, "\x1b_Ga=d,d=i,i={id},p={p},q=2\x1b\\")?;
+            }
         }
         for draw in &draws {
             let img = &draw.image;
@@ -654,8 +665,16 @@ impl Painter {
         out.flush()?;
         // Writing a large upload to a busy tty can take longer than the
         // whole refresh interval. Count from delivery of the last chunk.
+        // A new tab can arrive on the previous frame's retry tick. New
+        // uploads still need their own retry in that case.
         if transmitting {
             self.refresh = Some(Instant::now() + Duration::from_millis(60));
+            self.retry_once_more = true;
+        } else if retry && !wanted.is_empty() && self.retry_once_more {
+            // Under load the first retry may be parsed in the same render
+            // cycle as the upload. One final placement-only update suffices.
+            self.refresh = Some(Instant::now() + Duration::from_millis(280));
+            self.retry_once_more = false;
         }
         Ok(())
     }

@@ -58,7 +58,7 @@ struct Cli {
     log: bool,
 }
 #[derive(Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
     prefix: String,
     sidebar_width: u16,
@@ -187,38 +187,43 @@ fn probe(palette: &mut Palette) -> Result<(bool, bool, bool, Vec<u8>)> {
         // Test explicit grapheme widths with a double-cell space and CPR.
         write!(out, "\x1b[H\x1b]66;w=2; \x07\x1b[6n\x1b[H")?;
     }
-    for index in 0..=255 {
-        write!(out, "\x1b]4;{index};?\x1b\\")?;
-    }
     for code in 10..=12 {
         write!(out, "\x1b]{code};?\x1b\\")?;
     }
-    write!(out, "\x1b[?u\x1b[c")?;
-    out.flush()?;
+    write!(out, "\x1b[?u")?;
     let stdin = io::stdin();
     let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-    // A cold Kitty launch (especially software rendering) can take hundreds
-    // of milliseconds. DA is the response barrier, not a short timing guess.
+    // Keep each batch of replies below the tty's input buffer. A burst of
+    // 256 colour replies can otherwise lose an OSC introducer under load
+    // and expose the remaining RGB digits to the shell as keystrokes.
     let until = Instant::now() + Duration::from_secs(2);
     let mut data = vec![];
-    while Instant::now() < until && data.len() < 32768 {
-        let left = until.saturating_duration_since(Instant::now()).as_millis() as u16;
-        if poll(&mut fds, left)? == 0 {
-            break;
+    for first in (0..256).step_by(64) {
+        let start = data.len();
+        for index in first..first + 64 {
+            write!(out, "\x1b]4;{index};?\x1b\\")?;
         }
-        let mut buf = [0; 4096];
-        // Do not read ahead into stdio's private buffer. Once negotiation
-        // completes, the raw parser reads directly from the tty.
-        let n = nix::unistd::read(stdin.as_fd(), &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&buf[..n]);
-        if data.windows(3).enumerate().any(|(i, s)| {
-            s == b"\x1b[?"
-                && data[i + 3..].iter().find(|&&b| (0x40..=0x7e).contains(&b)) == Some(&b'c')
-        }) {
-            break;
+        write!(out, "\x1b[c")?;
+        out.flush()?;
+        while Instant::now() < until && data.len() < 32768 {
+            let left = until.saturating_duration_since(Instant::now()).as_millis() as u16;
+            if poll(&mut fds, left)? == 0 {
+                break;
+            }
+            // Never let stdio read ahead into a private buffer.
+            let mut buf = [0; 4096];
+            let n = nix::unistd::read(stdin.as_fd(), &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            let batch = &data[start..];
+            if batch.windows(3).enumerate().any(|(i, s)| {
+                s == b"\x1b[?"
+                    && batch[i + 3..].iter().find(|&&b| (0x40..=0x7e).contains(&b)) == Some(&b'c')
+            }) {
+                break;
+            }
         }
     }
     let mut kitty = false;
@@ -373,6 +378,40 @@ fn install_panic_hook() {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    match run().await {
+        Err(e)
+            if !io::stdout().is_terminal()
+                && e.downcast_ref::<io::Error>().is_some_and(hung_up) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+fn hung_up(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(nix::libc::EIO | nix::libc::ENXIO | nix::libc::ENOTTY | nix::libc::EPIPE)
+    )
+}
+// Ratatui's destructor tries to show the cursor and logs a write failure
+// to stderr, which is commonly the very same lost tty.
+struct TtyOutput;
+impl Write for TtyOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match io::stdout().write(data) {
+            Err(e) if hung_up(&e) => Ok(data.len()),
+            other => other,
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match io::stdout().flush() {
+            Err(e) if hung_up(&e) => Ok(()),
+            other => other,
+        }
+    }
+}
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::read()?;
     let prefix = config.key()?;
@@ -401,8 +440,14 @@ async fn main() -> Result<()> {
         EnableFocusChange,
         EnableBracketedPaste
     )?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(TtyOutput))?;
+    // Terminal::clear queries the cursor through a second input reader.
+    // Do not let it consume early keystrokes or parts of late OSC replies.
+    execute!(
+        io::stdout(),
+        terminal::Clear(terminal::ClearType::All),
+        crossterm::cursor::MoveTo(0, 0)
+    )?;
     let mut painter = Painter::default();
 
     let mut app = App::new(
@@ -410,7 +455,9 @@ async fn main() -> Result<()> {
         prefix,
         config.sidebar_width,
     );
+    let (palette_tx, palette_rx) = tokio::sync::watch::channel(palette.clone());
     app.palette = palette;
+    app.palette_tx = Some(palette_tx);
     app.kitty = kitty;
     app.cell = pixel_size();
     app.local_demo = cli.demo;
@@ -425,7 +472,7 @@ async fn main() -> Result<()> {
         tx.send(Request::Subscribe).await?;
         let (out, mut incoming) = mpsc::channel(2);
         let relay = bus.clone();
-        let task = tokio::spawn(backend.run(rx, out));
+        let task = tokio::spawn(backend.run_with_palette(rx, out, palette_rx.clone()));
         tokio::spawn(async move {
             while let Some(event) = incoming.recv().await {
                 const CHUNK: usize = 16384;
@@ -475,6 +522,7 @@ async fn main() -> Result<()> {
     let input = unsafe { tokio::io::unix::AsyncFd::register(tty) }?;
     let mut resize = signal(SignalKind::window_change())?;
     let mut parser = corral::input::Parser::default();
+    let mut backlog = std::collections::VecDeque::<(usize, Request)>::new();
     let mut batch = Vec::with_capacity(4);
     let mut last_frame = (0, 0);
     let mut buf = [0; 16384];
@@ -484,15 +532,18 @@ async fn main() -> Result<()> {
     loop {
         // Let the tty apply backpressure during long pastes while continuing
         // to service backend output, resize, redraw and shutdown.
-        let can_read = app
-            .paste_backend()
-            .is_none_or(|i| senders[i].is_closed() || senders[i].capacity() >= 4);
+        let can_read = backlog.is_empty() && !app.waiting_for_input();
+        let blocked = backlog.front().map(|(i, _)| *i);
         tokio::select! {
             biased;
             _=sigquit.recv()=>break,
             _=sigterm.recv()=>break,
             _=sighup.recv()=>break,
             _=sigint.recv()=>break,
+            permit=async{senders[blocked.unwrap()].reserve().await}, if blocked.is_some()=>{
+                let (_,req)=backlog.pop_front().unwrap();
+                match permit {Ok(slot)=>{slot.send(req);},Err(_)=>app.notice("Backend disconnected · request not sent")}
+            }
             n=input.async_io(tokio::io::Interest::READABLE, |mut file| file.read(&mut buf)), if can_read=>{
                 let n=n?;
                 if n==0 {break}
@@ -504,7 +555,7 @@ async fn main() -> Result<()> {
             }
             _=resize.recv()=>{
                 app.cell=pixel_size();
-                painter.update(&mut io::stdout(),vec![])?;
+                painter.update(&mut io::stdout(), vec![])?;
                 let (cols,rows)=terminal::size()?;
                 app.input(Input::Resize(cols,rows));
             }
@@ -522,7 +573,7 @@ async fn main() -> Result<()> {
                         if kitty {
                             let refresh=painter.refresh_due();
                             painter.update(&mut io::stdout().lock(),std::mem::take(&mut app.draws))?;
-                            // Placement-only updates can leave Kitty's text
+                            // Image updates can leave Kitty's text
                             // layer idle. Repaint one real cell to present it.
                             if refresh && let Some(cell)=f.buffer_mut().cell_mut((0,0)){
                                 cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
@@ -560,9 +611,19 @@ async fn main() -> Result<()> {
         {
             parser.push(&std::mem::take(&mut early), |event| app.outer(event));
         }
-        for (i, req) in std::mem::take(&mut app.outbox) {
-            if senders[i].try_send(req).is_err() {
-                app.notice("Backend busy or disconnected")
+        backlog.extend(std::mem::take(&mut app.outbox));
+        // Waiting on send() inline would deadlock an actor blocked on its
+        // output channel. Retain the unsent head and select on both sides.
+        while let Some((i, req)) = backlog.pop_front() {
+            match senders[i].try_send(req) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    app.notice("Backend disconnected · request not sent")
+                }
+                Err(mpsc::error::TrySendError::Full(req)) => {
+                    backlog.push_front((i, req));
+                    break;
+                }
             }
         }
     }
@@ -573,7 +634,7 @@ async fn main() -> Result<()> {
     drop(bus);
     // Give adapters a bounded opportunity to unsubscribe before runtime shutdown.
     let _ = time::timeout(Duration::from_millis(500), async {
-        for (i, req) in app.outbox {
+        for (i, req) in backlog.into_iter().chain(app.outbox) {
             let _ = senders[i].send(req).await;
         }
         drop(senders);
@@ -587,6 +648,11 @@ async fn main() -> Result<()> {
 mod registration {
     use super::*;
 
+    #[test]
+    fn unknown_settings_are_actionable() {
+        let error = toml::from_str::<Config>("sidebr_width=32").err().unwrap();
+        assert!(error.to_string().contains("unknown field `sidebr_width`"));
+    }
     #[tokio::test]
     async fn focused_input_passes_only_independent_live_bytes() {
         let (tx, mut rx) = mpsc::channel(4);

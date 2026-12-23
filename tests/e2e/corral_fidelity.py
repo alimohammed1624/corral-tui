@@ -161,6 +161,15 @@ def text(t, tmux=False):
     t.key("ctrl+u")
 
 
+def wait_image(t, path):
+    # Text can be ready before Kitty has presented the decoded texture.
+    deadline = time.monotonic() + 3
+    while not contains_color(path, RED, tolerance=3):
+        assert time.monotonic() < deadline, path
+        time.sleep(0.08)
+        t.screenshot(path)
+
+
 def image(t, tag):
     invoke(t, "size")
     t.wait_for("QUERIES")
@@ -187,17 +196,17 @@ def image(t, tag):
         )
         t.wait_for("│STREAM-0")
         path = shot(t, tag + "-stream")
-    assert contains_color(path, RED, tolerance=3), path
+    wait_image(t, path)
     prefix(t, "n")
     t.wait_for("ALTERNATE" if tag != "demo" else "@demo")
     time.sleep(0.15)
     assert not contains_color(shot(t, tag + "-away"), RED, tolerance=3)
     prefix(t, "p")
     t.wait_for("│STREAM-0" if "stream" in path.stem else "│ICAT-0")
-    assert contains_color(shot(t, tag + "-cached"), RED, tolerance=3)
+    wait_image(t, shot(t, tag + "-cached"))
     paste(t, "seq 1 5; echo SCROLLED")
     t.wait_for("│SCROLLED")
-    assert contains_color(shot(t, tag + "-scroll"), RED, tolerance=3)
+    wait_image(t, shot(t, tag + "-scroll"))
 
 
 def demo():

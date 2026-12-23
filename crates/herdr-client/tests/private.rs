@@ -1070,3 +1070,50 @@ async fn last_pane_race_and_reuse_during_removal() {
     removal.finish().await.unwrap();
     assert_eq!(a.list(false).await.unwrap().terminals.len(), 2);
 }
+
+#[tokio::test]
+async fn reviewed_child_guards_edits_and_delayed_shutdown() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let doc = json!({"spaces":[{"id":"s","tabs":[{"id":"tab","root":{"id":"leaf","type":"block","content":{"terminal":"t1"}}}]}]});
+    a.doc_set(LAYOUT, &doc, 0).await.unwrap();
+    let mut stale = a.edit().await.unwrap();
+    stale.expect_terminal("t1", None);
+    let child = b.run(&program("exec cat")).await.unwrap();
+    assert_eq!(child.address, "t1");
+    assert!(stale.remove_group(Target::Tab("tab")).await.is_err());
+    let mut old = child.incarnation().unwrap();
+    old.0 += 1;
+    for action in ["rename", "split", "remove"] {
+        let mut edit = a.edit().await.unwrap();
+        edit.expect_terminal(&child.address, Some(old));
+        match action {
+            "rename" => assert!(edit.rename(Target::Pane("leaf"), "leak").await.is_err()),
+            "split" => assert!(
+                edit.split("leaf", Axis::Row, program("exec cat"))
+                    .await
+                    .is_err()
+            ),
+            _ => assert!(edit.remove_group(Target::Space("s")).await.is_err()),
+        }
+    }
+    assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, doc);
+    assert_eq!(a.list(false).await.unwrap().terminals.len(), 1);
+
+    // An absent reference is removed safely. Another client then creates
+    // the matching address before the deferred stop worker gets CPU time.
+    let mut doc = a.doc_get(LAYOUT).await.unwrap();
+    doc.value["spaces"][0]["tabs"][0]["root"]["content"]["terminal"] = "t2".into();
+    a.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+    let mut edit = a.edit().await.unwrap();
+    edit.expect_terminal("t2", None);
+    let removal = edit.remove_group(Target::Tab("tab")).await.unwrap();
+    let new_child = b.run(&program("exec cat")).await.unwrap();
+    assert_eq!(new_child.address, "t2");
+    assert!(removal.finish().await.is_err());
+    assert_eq!(
+        a.get("t2").await.unwrap().incarnation(),
+        new_child.incarnation()
+    );
+}

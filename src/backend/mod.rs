@@ -1,5 +1,5 @@
 //! One actor per connection. IDs are opaque and stable within their backend.
-//! The UI queues List then Subscribe, then Attach for each visible pane. Subscribe
+//! The UI calls run_with_palette with a watch receiver, then queues List then Subscribe, then Attach for each visible pane. Subscribe
 //! publishes an authoritative Tree (including changes since List) and subsequent
 //! replacements. On Attach send Reset, zero or more Replay chunks, then Live,
 //! or a full Grid then patches. Never interleave replay with live output.
@@ -14,21 +14,35 @@ pub mod rex;
 mod server;
 pub use server::Address;
 
+pub use crate::terminal::Palette;
 use async_trait::async_trait;
 use bitflags::bitflags;
 use ratatui::style::Style;
 use tokio::sync::mpsc::{Receiver, Sender};
+/// Outer OSC 4/10/11/12 replies. Use borrow_and_update() on connect (and
+/// reconnect), then changed() for late replies. Never hold a watch borrow
+/// across an await. Palette::rgb(index) returns Option<[u8;3]> for indices
+/// 0..=255, foreground 256, background 257 and cursor 258. None is unprobed.
+/// An adapter supplying server colours must leave pane overrides intact.
+pub type OuterPalette = tokio::sync::watch::Receiver<Palette>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Id {
     pub backend: String,
     pub local: String,
+    /// Creation time and child PID when the backend can reuse a pane address.
+    /// Part of equality, including for queued input and confirmation targets.
+    pub incarnation: Option<(u64, Option<u32>)>,
+    /// A desktop reference with no live terminal. Never queue input for it.
+    pub exited: bool,
 }
 impl Id {
     pub fn new(backend: &str, local: impl ToString) -> Self {
         Self {
             backend: backend.into(),
             local: local.to_string(),
+            incarnation: None,
+            exited: false,
         }
     }
 }
@@ -225,9 +239,15 @@ pub enum Event {
     /// Persistent backend-specific tree diagnostic. None signals recovery.
     TreeProblem(Option<String>),
     Terminal(Id, Output),
+    /// Exactly one outcome per Attach or Visibility(_, Some(_)), in order per
+    /// pane, including cached reveals. Only Ok means input may be sent.
+    /// Reset/Grid alone describe screen state and may also occur midstream.
+    Attached(Id, Result<(), String>),
     /// In-order PTY size change. Keep the emulator independent of the viewport.
     Size(Id, Size),
     /// Per-pane action overrides, e.g. terminals outside the desktop layout.
+    /// CLOSE_TAB and CLOSE_SESSION are absent on every affected pane (or
+    /// empty session ID) if unknown desktop content prevents that close.
     Limits(std::collections::HashMap<Id, Capabilities>),
     Error(String),
 }
@@ -305,6 +325,15 @@ pub enum Mouse {
 #[async_trait]
 pub trait Backend: Send + 'static {
     fn host(&self) -> Host;
+    /// Optional palette-aware entry point. Existing actors can ignore colours.
+    async fn run_with_palette(
+        self: Box<Self>,
+        requests: Receiver<Request>,
+        events: Sender<Event>,
+        _palette: OuterPalette,
+    ) -> anyhow::Result<()> {
+        self.run(requests, events).await
+    }
     async fn run(
         self: Box<Self>,
         requests: Receiver<Request>,

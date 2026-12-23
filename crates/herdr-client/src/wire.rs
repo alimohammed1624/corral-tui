@@ -556,6 +556,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initial_paint_without_end_marker_returns_on_idle_and_credits_wire_bytes() {
+        let (c, mut peer) = mock(json!([])).await;
+        let opts = Attach::new("t1", 80, 3);
+        let bytes=b"\x18\x1b[!p\x1b[?2026l\x1b[?9l\x1b[?1000l\x1b[?9001lfoo\x1b[0m\r\n\n\n\n\x1b[H\x1b[2J\x1b[3g\x1b[?2004h";
+        let (attachment, ()) = tokio::join!(c.attach(&opts), async {
+            Frame::read(&mut peer).await.unwrap();
+            reply(
+                &mut peer,
+                1,
+                json!({"channel":9,"terminal":{"address":"t1","state":"live","cols":80,"rows":3}}),
+            )
+            .await;
+            send(&mut peer, 9, DATA, bytes).await;
+        });
+        let mut a = attachment.unwrap();
+        assert!(
+            matches!(a.recv_paint().await.unwrap(),Some(Output::Data(v)) if v.len()==bytes.len()-1 && v.ends_with(b"\x1b[?2004h"))
+        );
+        assert!(
+            timeout(Duration::from_secs(1), a.recv_paint())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        let credit = Frame::read(&mut peer).await.unwrap();
+        assert_eq!(credit.kind, CREDIT);
+        assert_eq!(credit.data, (bytes.len() as u32).to_le_bytes());
+        send(&mut peer, 9, DATA, bytes).await;
+        assert!(matches!(a.recv().await.unwrap(),Output::Data(v) if v==bytes));
+    }
+
+    #[tokio::test]
     async fn cancelled_open_closes_late_channel() {
         let (c, mut peer) = mock(json!([])).await;
         tokio::select! {

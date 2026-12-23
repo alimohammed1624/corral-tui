@@ -285,6 +285,7 @@ fn app_capabilities_namespace_and_tiny_sizes() {
             .count(),
         2
     );
+    app.event(0, Event::Attached(Id::new("demo", 1), Ok(())));
     app.outbox.clear();
     for (c, m) in [('b', Mod::CONTROL), ('%', Mod::NONE), ('a', Mod::NONE)] {
         app.input(Input::Key(KeyEvent::new(KeyCode::Char(c), m)))
@@ -531,6 +532,17 @@ fn tree_app(n: u8) -> App {
 fn render(app: &mut App) -> String {
     let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
+    let opened = app
+        .outbox
+        .iter()
+        .filter_map(|(i, r)| match r {
+            Request::Attach(id, _) | Request::Visibility(id, Some(_)) => Some((*i, id.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for (i, id) in opened {
+        app.event(i, Event::Attached(id, Ok(())));
+    }
     term.backend()
         .buffer()
         .content
@@ -1010,9 +1022,8 @@ fn prompt_counts_and_legacy_repeat_guard() {
     tty_bytes(&mut app, b"\x02?\r\r\r\r");
     assert!(app.outbox.is_empty());
     tty_bytes(&mut app, b"\x02zzzzz");
-    assert!(app.outbox.is_empty());
     tty_bytes(&mut app, b"a");
-    assert!(matches!(&app.outbox[..],[(0,Request::Input(_,data))] if data==b"a"));
+    assert!(matches!(&app.outbox[..],[(0,Request::Input(_,data))] if data==b"zzzza"));
 }
 
 #[test]
@@ -1409,4 +1420,270 @@ fn switcher_preserves_query_and_target_when_active_server_drops() {
     app.event(1, Event::Connection(Connection::Connected));
     app.event(1, Event::Tree(sessions(2)));
     assert!(render(&mut app).contains(" / shell2"));
+}
+
+#[test]
+fn clear_does_not_scroll_and_grow_follows_bottom_cursor() {
+    let mut screen = Screen::new(Size::new(24, 3));
+    live(
+        &mut screen,
+        "history\r\nold\r\nold\r\nold\x1b[H\x1b[2Jprompt",
+    );
+    screen.resize(Size::new(24, 8));
+    assert_eq!(screen.cursor().unwrap().y, 0);
+    assert_eq!(screen.line(0), "prompt");
+    screen.scroll(50);
+    assert_eq!(screen.offset(), 1);
+    assert_eq!(screen.line(0), "history");
+    screen.bottom();
+    live(&mut screen, "\x1b[2;1Hnext\x1b[1J");
+    assert_eq!(screen.line(0), "");
+    live(&mut screen, "\x1b[Hnew\x1b[?1049h\x1b[Halt");
+    screen.resize(Size::new(24, 10));
+    assert_eq!(screen.line(0), "alt");
+    live(&mut screen, "\x1b[?1049l");
+    assert_eq!(screen.line(0), "new");
+    live(&mut screen, "\x1b[10;1Hbottom");
+    screen.resize(Size::new(24, 11));
+    assert_eq!(screen.line(0), "history");
+    assert_eq!(screen.line(10), "bottom");
+    live(&mut screen, "\x1b[H\x1b[2J\x1b[3J");
+    screen.scroll(100);
+    assert_eq!(screen.offset(), 0);
+}
+
+fn input_bytes(app: &App, id: u8) -> Vec<u8> {
+    app.outbox
+        .iter()
+        .filter_map(|(_, req)| match req {
+            Request::Input(dest, data) if *dest == Id::new("demo", id) => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+fn draw_without_ack(app: &mut App) {
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+}
+#[test]
+fn one_read_switches_wait_for_each_destinations_replayed_modes() {
+    let mut app = tree_app(2);
+    app.outbox.clear();
+    tty_bytes(
+        &mut app,
+        b"\x02n\x1b[A\x1b[200~test\x1b[201~\x02pfirst\x02nsecond",
+    );
+    assert!(app.waiting_for_input());
+    for id in [2, 1, 2] {
+        draw_without_ack(&mut app);
+        assert_eq!(app.focused_id(), Some(&Id::new("demo", id)));
+        let dest = Id::new("demo", id);
+        if id == 2 && input_bytes(&app, 2).is_empty() {
+            app.event(0, Event::Terminal(dest.clone(), Output::Reset(size())));
+            app.event(
+                0,
+                Event::Terminal(
+                    dest.clone(),
+                    Output::Replay(b"\x1b[?1h\x1b[?2004h".to_vec()),
+                ),
+            );
+            assert!(input_bytes(&app, 2).is_empty());
+        }
+        assert!(app.waiting_for_input());
+        app.event(0, Event::Attached(dest, Ok(())));
+    }
+    assert!(!app.waiting_for_input());
+    assert_eq!(input_bytes(&app, 1), b"first");
+    assert_eq!(input_bytes(&app, 2), b"\x1bOA\x1b[200~test\x1b[201~second");
+}
+
+#[test]
+fn failed_or_replaced_attachment_never_retargets_input() {
+    for replaced in [false, true] {
+        let mut app = tree_app(2);
+        app.outbox.clear();
+        tty_bytes(&mut app, b"\x02nsecret");
+        draw_without_ack(&mut app);
+        assert!(app.waiting_for_input());
+        let dest = Id::new("demo", 2);
+        if replaced {
+            let mut tree = sessions(2);
+            let Layout::Leaf(p) = &mut tree[0].tabs[1].root else {
+                unreachable!()
+            };
+            p.id.incarnation = Some((3, Some(34)));
+            app.event(0, Event::Tree(tree));
+            app.event(0, Event::Attached(dest, Ok(())));
+        } else {
+            app.event(0, Event::Attached(dest, Err("denied".into())));
+        }
+        assert!(!app.waiting_for_input());
+        assert!(render(&mut app).contains("not sent"));
+        assert!(
+            !app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r, Request::Input(..)))
+        );
+    }
+}
+
+#[test]
+fn legacy_guards_preserve_fresh_keys_and_held_pane_press_gets_only_release() {
+    let mut app = tree_app(1);
+    app.outbox.clear();
+    tty_bytes(&mut app, b"\x02lls -d /tmp\r\x02oopen\r\x02?qqquit\r");
+    // Two immediate copies of the closing q constitute one held run.
+    assert_eq!(input_bytes(&app, 1), b"ls -d /tmp\ropen\ruit\r");
+    app.outbox.clear();
+    tty_bytes(&mut app, b"\x02?qquit\r\x02xnn");
+    std::thread::sleep(std::time::Duration::from_millis(90));
+    app.tick();
+    assert_eq!(input_bytes(&app, 1), b"quit\rn");
+    app.enhanced_keyboard = true;
+    app.outbox.clear();
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(b"\x1b[=31u".to_vec())),
+    );
+    tty_bytes(
+        &mut app,
+        b"\x1b[97;;97u\x02,\x1b[97;1:2;97u\x1b[97;1:2;97u\x1b[97;1:3u",
+    );
+    assert!(render(&mut app).contains("Rename"));
+    assert_eq!(input_bytes(&app, 1), b"\x1b[97;;97u\x1b[97;1:3u");
+}
+
+#[test]
+fn late_palette_replies_update_adapter_and_existing_emulator() {
+    let mut app = tree_app(1);
+    let (tx, rx) = tokio::sync::watch::channel(Palette::default());
+    app.palette_tx = Some(tx);
+    app.outbox.clear();
+    let mut parser = input::Parser::default();
+    for b in b"\x1b]4;7;rgb:1111/2222/3333\x1b\\\x1b]10;rgb:ab/cd/ef\x07" {
+        parser.push(&[*b], |e| app.outer(e));
+    }
+    assert_eq!(rx.borrow().rgb(7), Some([17, 34, 51]));
+    assert_eq!(rx.borrow().rgb(256), Some([171, 205, 239]));
+    app.event(
+        0,
+        Event::Terminal(Id::new("demo", 1), Output::Live(b"\x1b]10;?\x07".to_vec())),
+    );
+    assert!(
+        matches!(&app.outbox[..],[(0,Request::AutomaticInput(_,data))] if String::from_utf8_lossy(data).contains("abab/cdcd/efef"))
+    );
+}
+
+fn incarnation(exited: bool, stamp: u64) -> Vec<Session> {
+    let mut tree = sessions(2);
+    let Layout::Leaf(p) = &mut tree[0].tabs[1].root else {
+        unreachable!()
+    };
+    p.id.exited = exited;
+    p.id.incarnation = (!exited).then_some((stamp, None));
+    tree
+}
+#[test]
+fn frozen_exit_preserves_zoom_copy_and_cancels_prompts_for_all_targets() {
+    for modal in *b"[x&Xr,$" {
+        let mut app = tree_app(2);
+        app.event(0, Event::Tree(incarnation(false, 1)));
+        tty_bytes(&mut app, b"\x02n\x02z");
+        render(&mut app);
+        let live = app.focused_id().unwrap().clone();
+        app.event(
+            0,
+            Event::Terminal(live.clone(), Output::Live(b"last output".to_vec())),
+        );
+        tty_bytes(&mut app, &[2, modal]);
+        render(&mut app);
+        app.outbox.clear();
+        app.event(0, Event::Tree(incarnation(true, 1)));
+        assert!(app.focused_id().unwrap().exited);
+        assert_eq!(app.focused_id().unwrap().local, "2");
+        if modal == b'[' {
+            assert!(render(&mut app).contains("COPY"));
+            tty_bytes(&mut app, b"q");
+        } else {
+            assert!(render(&mut app).contains("Esc or Enter to dismiss"));
+            tty_bytes(&mut app, b"\r");
+        }
+        let view = render(&mut app);
+        assert!(view.contains("last output") && view.contains("ZOOM"));
+        assert!(app.cursor.is_none());
+        tty_bytes(&mut app, b"a\x1b[200~paste\x1b[201~");
+        assert!(render(&mut app).contains("Program has ended"));
+        assert!(!app.waiting_for_input());
+        tty_bytes(&mut app, &[2, modal]);
+        render(&mut app);
+        app.event(0, Event::Tree(incarnation(false, 2)));
+        let view = render(&mut app);
+        assert!(view.contains("Esc or Enter to dismiss"), "{modal}");
+        assert!(!view.contains("last output"));
+        assert!(!app.outbox.iter().any(|(_, r)| matches!(
+            r,
+            Request::Input(..) | Request::Close { .. } | Request::Rename(..)
+        )));
+    }
+}
+#[test]
+fn empty_protected_session_and_exited_tab_respect_target_limits() {
+    for n in [0, 1] {
+        let mut app = tree_app(n);
+        app.event(
+            0,
+            Event::Limits(
+                [(
+                    Id::new("demo", "session"),
+                    Capabilities::all() - Capabilities::CLOSE_SESSION,
+                )]
+                .into(),
+            ),
+        );
+        tty_bytes(&mut app, b"\x02X");
+        let view = render(&mut app);
+        assert!(view.contains("Cannot close") && !view.contains("Close session?"));
+    }
+    let mut app = tree_app(2);
+    app.event(0, Event::Tree(incarnation(true, 1)));
+    tty_bytes(&mut app, b"\x02n\x02&");
+    assert!(render(&mut app).contains("Close tab?"));
+    app.event(
+        0,
+        Event::Limits(
+            [(
+                app.focused_id().unwrap().clone(),
+                Capabilities::all() - Capabilities::CLOSE_TAB,
+            )]
+            .into(),
+        ),
+    );
+    assert!(render(&mut app).contains("Close no longer available"));
+    tty_bytes(&mut app, b"y");
+    assert!(
+        !app.outbox
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Close { .. }))
+    );
+}
+
+#[test]
+fn placement_refresh_never_deletes_live_images() {
+    let mut screen = Screen::new(size());
+    live(
+        &mut screen,
+        "\x1b_Ga=T,i=5,p=1,c=2,r=1,s=1,v=1,f=24,C=1;/wAA\x1b\\",
+    );
+    let mut painter = Painter::default();
+    let mut out = vec![];
+    for y in [1, 3] {
+        let draws = screen.graphics.visible(Rect::new(0, y, 24, 6), 0, false);
+        out.clear();
+        painter.update(&mut out, draws).unwrap();
+        let commands = String::from_utf8_lossy(&out);
+        assert!(commands.contains("a=p,") && !commands.contains("a=d,"));
+        assert_eq!(commands.contains("a=t,"), y == 1);
+    }
 }

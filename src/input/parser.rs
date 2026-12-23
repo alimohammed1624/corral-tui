@@ -11,6 +11,7 @@ pub enum Outer {
     PasteStart,
     Paste(String),
     PasteEnd,
+    Palette(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ const PASTE_CHUNK: usize = 32768;
 pub struct Parser {
     state: State,
     buf: Vec<u8>,
+    osc: Option<Vec<u8>>,
 }
 
 impl Parser {
@@ -65,10 +67,29 @@ impl Parser {
                     self.state = State::Ground;
                 }
                 State::StringStart(..) | State::String(_) => {
+                    if matches!(self.state, State::StringStart(b']', _)) {
+                        self.osc = Some(Vec::new());
+                    }
                     let esc = matches!(self.state, State::String(true));
                     self.state = if b == 7 || (esc && b == b'\\') {
+                        if let Some(data) = self.osc.take()
+                            && matches!(
+                                data.split(|&c| c == b';').next(),
+                                Some(b"4" | b"10" | b"11" | b"12")
+                            )
+                            && data.windows(4).any(|s| s == b"rgb:")
+                        {
+                            emit(Outer::Palette(data));
+                        }
                         State::Ground
                     } else {
+                        if let Some(data) = &mut self.osc {
+                            if data.len() >= 64 || esc {
+                                self.osc = None
+                            } else if b != 27 {
+                                data.push(b)
+                            }
+                        }
                         State::String(b == 27)
                     }
                 }

@@ -46,6 +46,12 @@ impl Server {
                 .map(|t| (s, t))
         })
     }
+    fn allows(&self, id: &Id, c: Cap) -> bool {
+        id.backend == self.host.id
+            && self.supports(c)
+            && !(id.exited && c.intersects(Cap::INPUT | Cap::RESIZE | Cap::FOCUS))
+            && self.limits.get(id).is_none_or(|caps| caps.contains(c))
+    }
     fn supports(&self, c: Cap) -> bool {
         self.host.capabilities.contains(c)
             && (c == Cap::RECONNECT || matches!(self.connection, Connection::Connected))
@@ -53,6 +59,19 @@ impl Server {
 }
 // The displayed name is a label, never an identity. Automatic shell title
 // changes and reorderings must not invalidate a pending action.
+fn same_address(a: &Id, b: &Id) -> bool {
+    a.backend == b.backend && a.local == b.local
+}
+fn replaced(target: &Target, old: &[Session], new: &[Session]) -> bool {
+    let Some(now) = target.terminals(new) else {
+        return true;
+    };
+    target.terminals(old).is_some_and(|prior| {
+        prior
+            .iter()
+            .any(|p| now.iter().any(|q| same_address(p, q) && p != q))
+    })
+}
 struct Confirmation {
     target: Target,
     label: String,
@@ -126,7 +145,19 @@ impl Capture {
         )
     }
 }
+struct LegacyClose {
+    key: input::Key,
+    at: Instant,
+    repeats: usize,
+    target: Option<Id>,
+}
+const REPEAT_GAP: Duration = Duration::from_millis(70);
 pub struct App {
+    pub palette_tx: Option<tokio::sync::watch::Sender<Palette>>,
+    opening: HashMap<Id, usize>,
+    ready: HashSet<Id>,
+    failed: HashMap<Id, String>,
+    deferred: Option<(Id, Vec<input::Outer>)>,
     servers: Vec<Server>,
     active: usize,
     focus: Option<Id>,
@@ -152,7 +183,7 @@ pub struct App {
     pending: bool,
     forwarded: HashSet<u32>,
     pub enhanced_keyboard: bool,
-    legacy_guard: Option<(u32, u8, Instant)>,
+    legacy_guard: Option<LegacyClose>,
     paste: Option<(usize, Id, bool)>,
     sidebar: u16,
     hide_sidebar: bool,
@@ -216,6 +247,11 @@ impl App {
             forwarded: HashSet::new(),
             enhanced_keyboard: false,
             legacy_guard: None,
+            opening: HashMap::new(),
+            ready: HashSet::new(),
+            failed: HashMap::new(),
+            deferred: None,
+            palette_tx: None,
             paste: None,
             sidebar,
             hide_sidebar: false,
@@ -236,20 +272,20 @@ impl App {
         }
     }
     fn supports(&self, c: Cap) -> bool {
-        self.servers.get(self.active).is_some_and(|s| {
-            s.supports(c)
-                && (self.current().is_some()
-                    || (Cap::RECONNECT
-                        | Cap::CREATE_SESSION
-                        | Cap::CREATE_TAB
-                        | Cap::CLOSE_SESSION
-                        | Cap::RENAME_SESSION)
-                        .contains(c))
-                && self
-                    .focus
-                    .as_ref()
-                    .and_then(|id| s.limits.get(id))
-                    .is_none_or(|caps| caps.contains(c))
+        let Some(s) = self.servers.get(self.active) else {
+            return false;
+        };
+        if c.intersects(Cap::RECONNECT | Cap::CREATE_SESSION) {
+            return s.supports(c);
+        }
+        if c.intersects(Cap::CREATE_TAB | Cap::CLOSE_SESSION | Cap::RENAME_SESSION) {
+            return self.selected_session().is_some_and(|session| {
+                s.allows(&session.id, c) && self.focus.as_ref().is_none_or(|id| s.allows(id, c))
+            });
+        }
+        self.current().is_some_and(|(_, tab)| {
+            self.focus.as_ref().is_some_and(|id| s.allows(id, c))
+                && (!c.intersects(Cap::CLOSE_TAB | Cap::RENAME_TAB) || s.allows(&tab.id, c))
         })
     }
     pub fn notice(&mut self, text: &str) {
@@ -257,7 +293,15 @@ impl App {
         self.dirty = true
     }
     fn request(&mut self, cap: Cap, req: Request) {
-        if self.supports(cap) {
+        let allowed = match &req {
+            Request::Input(id, _)
+            | Request::Pointer(id, _)
+            | Request::Focus(id)
+            | Request::FocusReport(id, _)
+            | Request::Split(id, _) => self.servers[self.active].allows(id, cap),
+            _ => self.supports(cap),
+        };
+        if allowed {
             let follow = match &req {
                 Request::CreateSession => Some(Follow::Session),
                 Request::CreateTab(session) => Some(Follow::Tab(session.clone())),
@@ -374,6 +418,52 @@ impl App {
         }
         self.focus_event(true);
     }
+    // A tty read can include navigation and a whole following command.
+    // Stop reading at the next read boundary, and retain this read's tail
+    // unencoded until the destination's actual terminal modes are known.
+    pub fn waiting_for_input(&self) -> bool {
+        self.deferred.is_some()
+    }
+    fn defer(&mut self, event: input::Outer) -> bool {
+        let Some(id) = self.focus.clone() else {
+            self.notice("No active pane");
+            return true;
+        };
+        if id.exited {
+            self.notice("Program has ended");
+            return true;
+        }
+        if let Some(reason) = self.failed.get(&id).cloned() {
+            self.notice(&reason);
+            return true;
+        }
+        if !self.supports(Cap::INPUT) {
+            self.unavailable("Input unavailable");
+            return true;
+        }
+        if self.ready.contains(&id) && !self.hidden.contains(&id) {
+            return false;
+        }
+        self.deferred = Some((id, vec![event]));
+        true
+    }
+    fn resolve_input(&mut self) {
+        let Some((id, _)) = &self.deferred else {
+            return;
+        };
+        if Some(id) != self.focus.as_ref() || !self.servers[self.active].loaded {
+            self.deferred = None;
+            self.notice("Destination disappeared · queued input not sent");
+        } else if let Some(reason) = self.failed.get(id).cloned() {
+            self.deferred = None;
+            self.notice(&format!("Input not sent · {reason}"));
+        } else if self.ready.contains(id) && !self.hidden.contains(id) {
+            let (_, events) = self.deferred.take().unwrap();
+            for event in events {
+                self.outer(event)
+            }
+        }
+    }
     pub fn event(&mut self, i: usize, event: Event) {
         // A switcher belongs to the user, not to either connection. Keep
         // the selected ID and query stable across other servers' updates.
@@ -398,6 +488,7 @@ impl App {
         } else {
             self.apply_event(i, event);
         }
+        self.resolve_input();
     }
     fn apply_event(&mut self, i: usize, event: Event) {
         self.dirty = true;
@@ -405,9 +496,13 @@ impl App {
             Event::Connection(state) => {
                 if !matches!(state, Connection::Connected) {
                     let name = &self.servers[i].host.id;
+                    self.opening.retain(|id, _| &id.backend != name);
+                    self.ready.retain(|id| &id.backend != name);
+                    self.failed.retain(|id, _| &id.backend != name);
                     self.attached.retain(|id, _| &id.backend != name);
                     self.hidden.retain(|id| &id.backend != name);
-                    self.screens.retain(|id, _| &id.backend != name);
+                    self.screens
+                        .retain(|id, _| id.exited || &id.backend != name);
                     if self.active == i {
                         self.capture = None;
                         self.pending_focus = None;
@@ -421,6 +516,7 @@ impl App {
                         self.paste = None
                     }
                     self.servers[i].problem = None;
+                    self.servers[i].limits.clear();
                     self.servers[i].loaded = false;
                     self.servers[i].version = None;
                     self.servers[i].next_version = None;
@@ -441,9 +537,51 @@ impl App {
                 }
                 self.notice(&text)
             }
-            Event::Limits(limits) => self.servers[i].limits = limits,
+            Event::Limits(limits) => {
+                self.servers[i].limits = limits;
+                if i == self.active
+                    && let Overlay::Confirm(prompt) = &self.overlay
+                {
+                    let cap = match prompt.target {
+                        Target::Session(_) => Cap::CLOSE_SESSION,
+                        Target::Tab(_) => Cap::CLOSE_TAB,
+                        Target::Pane(_) => Cap::CLOSE_PANE,
+                    };
+                    if !self.supports(cap) {
+                        self.cancel_overlay("Close no longer available");
+                    }
+                }
+            }
+            Event::Attached(id, status) => {
+                if id.backend != self.servers[i].host.id {
+                    return;
+                }
+                let Some(count) = self.opening.get_mut(&id) else {
+                    return;
+                };
+                *count -= 1;
+                if *count != 0 {
+                    return;
+                }
+                self.opening.remove(&id);
+                if !self.attached.contains_key(&id) || self.hidden.contains(&id) {
+                    return;
+                }
+                match status {
+                    Ok(()) => {
+                        self.ready.insert(id);
+                    }
+                    Err(reason) => {
+                        let reason = format!("Attach failed · {}", clean(&reason));
+                        self.failed.insert(id, reason.clone());
+                        self.notice(&reason);
+                    }
+                }
+            }
             Event::Size(id, size) => {
-                if self.attached.contains_key(&id)
+                if id.backend == self.servers[i].host.id
+                    && !id.exited
+                    && self.attached.contains_key(&id)
                     && let Some(screen) = self.screens.get_mut(&id)
                 {
                     if self.focus.as_ref() == Some(&id)
@@ -462,7 +600,9 @@ impl App {
                 if id.backend != self.servers[i].host.id {
                     return;
                 }
-                if let Some(screen) = self.screens.get_mut(&id) {
+                if self.attached.contains_key(&id)
+                    && let Some(screen) = self.screens.get_mut(&id)
+                {
                     let reply = if self.focus.as_ref() == Some(&id)
                         && let Overlay::Copy(view) = &mut self.overlay
                     {
@@ -474,7 +614,7 @@ impl App {
                     } else {
                         screen.apply(out)
                     };
-                    if !reply.is_empty() && self.servers[i].supports(Cap::INPUT) {
+                    if !reply.is_empty() && self.servers[i].allows(&id, Cap::INPUT) {
                         self.outbox.push((i, Request::AutomaticInput(id, reply)))
                     }
                 }
@@ -483,11 +623,31 @@ impl App {
             Event::TreeVersion(v) => self.servers[i].next_version = Some(v),
             Event::Tree(sessions) => {
                 if self.active == i {
+                    if let Some(old) = &self.focus
+                        && let Some(new) = sessions
+                            .iter()
+                            .flat_map(|s| &s.tabs)
+                            .flat_map(|t| t.root.panes())
+                            .map(|p| &p.id)
+                            .find(|id| same_address(id, old))
+                        && new != old
+                    {
+                        self.focus = Some(new.clone());
+                        self.pending_focus = None;
+                        self.forwarded.clear();
+                        self.capture = None;
+                        self.drag = None;
+                        if !new.exited && matches!(self.overlay, Overlay::Copy(..)) {
+                            self.cancel_overlay("Selected program was replaced");
+                        }
+                    }
                     match &self.overlay {
                         Overlay::Confirm(p) if !p.valid(&sessions) => {
                             self.cancel_overlay("Close target changed or disappeared")
                         }
-                        Overlay::Rename(target, _) if target_name(target, &sessions).is_none() => {
+                        Overlay::Rename(target, _)
+                            if replaced(target, &self.servers[i].sessions, &sessions) =>
+                        {
                             self.cancel_overlay("Rename target disappeared")
                         }
                         Overlay::Help(_) | Overlay::Copy(..)
@@ -558,7 +718,14 @@ impl App {
                     return;
                 }
                 for id in prev.iter().filter(|id| !panes.contains(id)) {
-                    self.screens.remove(id);
+                    self.ready.remove(id);
+                    self.failed.remove(id);
+                    if let Some(screen) = self.screens.remove(id)
+                        && let Some(ended) =
+                            panes.iter().find(|new| new.exited && same_address(id, new))
+                    {
+                        self.screens.insert(ended.clone(), screen);
+                    }
                     if self
                         .paste
                         .as_ref()
@@ -630,7 +797,28 @@ impl App {
             }
         }
     }
+    fn flush_legacy(&mut self) {
+        if let Some(guard) = self.legacy_guard.take()
+            && guard.repeats == 1
+        {
+            if self.focus == guard.target {
+                self.outer(input::Outer::Key(guard.key));
+            } else {
+                self.notice("Destination changed · pending key not sent");
+            }
+        }
+    }
     pub fn tick(&mut self) {
+        if self.legacy_guard.as_ref().is_some_and(|g| {
+            g.at.elapsed()
+                >= if g.repeats == 0 {
+                    Duration::from_secs(1)
+                } else {
+                    REPEAT_GAP
+                }
+        }) {
+            self.flush_legacy();
+        }
         if self
             .message
             .as_ref()
@@ -653,10 +841,7 @@ impl App {
             if let Some(bytes) = timeout {
                 self.dirty = true;
                 if !bytes.is_empty()
-                    && let Some(i) = self
-                        .servers
-                        .iter()
-                        .position(|s| s.host.id == id.backend && s.supports(Cap::INPUT))
+                    && let Some(i) = self.servers.iter().position(|s| s.allows(id, Cap::INPUT))
                 {
                     self.outbox
                         .push((i, Request::AutomaticInput(id.clone(), bytes)))
@@ -813,6 +998,16 @@ impl App {
                 if let Some(s) = self.selected_session() {
                     self.confirm(Target::Session(s.id.clone()))
                 }
+            }
+            K::Char('&' | 'X')
+                if self.selected_session().is_some()
+                    && self.servers[self.active].supports(if key.code == K::Char('&') {
+                        Cap::CLOSE_TAB
+                    } else {
+                        Cap::CLOSE_SESSION
+                    }) =>
+            {
+                self.notice("Cannot close · unsupported desktop content");
             }
             K::Char('[') | K::PageUp => {
                 if let Some(screen) = self.focused_mut() {
@@ -1074,8 +1269,7 @@ impl App {
                 ..capture.last
             });
             if !data.is_empty() {
-                self.outbox
-                    .push((self.active, Request::Pointer(capture.id, data)));
+                self.request(Cap::INPUT, Request::Pointer(capture.id, data));
             }
         }
     }
@@ -1092,7 +1286,9 @@ impl App {
                         self.release_pointer();
                     } else {
                         let data = capture.report(event);
-                        if !data.is_empty() {
+                        if !data.is_empty()
+                            && self.servers[self.active].allows(&capture.id, Cap::INPUT)
+                        {
                             self.outbox
                                 .push((self.active, Request::Pointer(capture.id.clone(), data)))
                         }
@@ -1174,7 +1370,11 @@ impl App {
             return;
         };
         let mode = s.modes();
-        if mode.mouse != Mouse::Off
+        let can_report = self.ready.contains(&id)
+            && !self.hidden.contains(&id)
+            && self.servers[self.active].allows(&id, Cap::INPUT);
+        if can_report
+            && mode.mouse != Mouse::Off
             && !event.modifiers.contains(Mod::SHIFT)
             && matches!(self.overlay, Overlay::None)
         {
@@ -1210,7 +1410,8 @@ impl App {
                 self.request(Cap::INPUT, Request::Pointer(id, data))
             }
         } else if matches!(event.kind, M::ScrollUp | M::ScrollDown) {
-            if mode.alternate
+            if can_report
+                && mode.alternate
                 && mode.alternate_scroll
                 && mode.mouse == Mouse::Off
                 && !event.modifiers.contains(Mod::SHIFT)
@@ -1236,14 +1437,52 @@ impl App {
     }
     pub fn outer(&mut self, event: input::Outer) {
         use input::Outer;
+        if let Outer::Palette(data) = event {
+            if self.palette.record(&data).is_some() {
+                for screen in self.screens.values_mut() {
+                    screen.set_palette(self.palette.clone());
+                }
+                if let Some(tx) = &self.palette_tx {
+                    tx.send_replace(self.palette.clone());
+                }
+            }
+            return;
+        }
+        if let Some((_, tail)) = &mut self.deferred {
+            tail.push(event);
+            return;
+        }
+        if let Some(g) = &mut self.legacy_guard {
+            if let Outer::Key(k) = &event
+                && k == &g.key
+                && g.target == self.focus
+                && (g.repeats == 0 || g.at.elapsed() < REPEAT_GAP)
+            {
+                g.repeats = g.repeats.saturating_add(1);
+                g.at = Instant::now();
+                return;
+            }
+            self.flush_legacy();
+            if let Some((_, tail)) = &mut self.deferred {
+                tail.push(event);
+                return;
+            }
+        }
         self.dirty = true;
         match event {
+            Outer::Palette(_) => unreachable!(),
             Outer::Key(k) => self.handle_key(k),
             Outer::Event(e) => self.input(e),
             Outer::PasteStart => {
                 self.waiting = None;
                 self.initial_selection = false;
                 self.paste = None;
+                if matches!(self.overlay, Overlay::None)
+                    && !self.pending
+                    && self.defer(Outer::PasteStart)
+                {
+                    return;
+                }
                 if matches!(self.overlay, Overlay::None)
                     && !self.pending
                     && self.supports(Cap::INPUT)
@@ -1315,7 +1554,10 @@ impl App {
             } else {
                 self.forwarded.contains(&key.number)
             };
-            if owned && let Some(s) = self.screen() {
+            if owned
+                && (key.kind == KeyEventKind::Release || matches!(self.overlay, Overlay::None))
+                && let Some(s) = self.screen()
+            {
                 self.send(key.encode(s.modes()))
             }
             return;
@@ -1323,15 +1565,7 @@ impl App {
         self.overlay_keys.remove(&key.number);
         self.forwarded.remove(&key.number);
         let legacy = !self.enhanced_keyboard && !key.enhanced;
-        if let Some((number, mods, at)) = self.legacy_guard.take()
-            && legacy
-            && key.number == number
-            && key.modifiers == mods
-            && at.elapsed() < Duration::from_millis(650)
-        {
-            self.legacy_guard = Some((number, mods, Instant::now()));
-            return;
-        }
+        let in_overlay = !matches!(self.overlay, Overlay::None);
         let shortcut = key.ui(true);
         if key.modifier_only() && (self.pending || !matches!(self.overlay, Overlay::None)) {
             return;
@@ -1395,6 +1629,15 @@ impl App {
         {
             self.quit = true
         } else {
+            if !self.focus.as_ref().is_some_and(|id| {
+                self.ready.contains(id)
+                    && !id.exited
+                    && !self.hidden.contains(id)
+                    && self.servers[self.active].allows(id, Cap::INPUT)
+            }) && self.defer(input::Outer::Key(key.clone()))
+            {
+                return;
+            }
             self.pending = false;
             if let Some(s) = self.focused_mut() {
                 s.bottom();
@@ -1408,14 +1651,19 @@ impl App {
             }
             return;
         }
-        if legacy && matches!(self.overlay, Overlay::None) {
-            self.legacy_guard = Some((key.number, key.modifiers, Instant::now()));
+        if legacy && in_overlay && matches!(self.overlay, Overlay::None) {
+            self.legacy_guard = Some(LegacyClose {
+                key,
+                at: Instant::now(),
+                repeats: 0,
+                target: self.focus.clone(),
+            });
         }
     }
     pub fn input(&mut self, event: Input) {
         self.dirty = true;
         match event {
-            Input::Key(key) => self.handle_key(key.into()),
+            Input::Key(key) => self.outer(input::Outer::Key(key.into())),
             Input::Mouse(event) => self.mouse(event),
             Input::Paste(text) => {
                 self.outer(input::Outer::PasteStart);

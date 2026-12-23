@@ -6,6 +6,7 @@
 mod api;
 mod layout;
 mod model;
+mod paint;
 mod transport;
 mod wire;
 

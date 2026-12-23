@@ -82,10 +82,17 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
   blocks stay untouched. Edits elsewhere work, but Corral refuses to remove
   or move an unknown block. An unreadable layout leaves the last good view
   with a warning.
+- After attaching to a herdr-core pane whose history ends in blank lines,
+  enlarging it can shift the screen until you press `Ctrl-b R`.
+- Corral sends outer terminal colours to herdr-core as display facts and to
+  Rex through `set_theme`. The servers answer OSC 10, 11 and 12 using the
+  active viewer's defaults and the program's overrides. Programs inside
+  panes cannot write to the system clipboard.
 - Close checks the selection again. herdr-core uses a versioned document
-  write, then stops unshared terminals in the background. A failed stop can
-  leave an unplaced shell. Rex has no conditional close or divider edit, so
-  another client can still change a window after the final check.
+  write and rechecks the child before stopping it in the background. There
+  is no atomic check-and-kill. A failed stop can leave an unplaced shell.
+  Rex has no conditional close or divider edit, so another client can still
+  change a window after the final check.
 - Kitty displays live inline PNG, RGB(A) and Unicode placeholder graphics.
   Images survive tab switches while cached. **herdr-core never replays
   images** after eviction or reconnect. Rex restores visible pinned RGB(A)

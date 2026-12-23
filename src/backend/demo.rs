@@ -215,7 +215,7 @@ impl Demo {
             }
             Attach(id, size) => {
                 if !self.tabs().any(|t| find(&mut t.root, &id).is_some()) {
-                    return Ok(vec![]);
+                    anyhow::bail!("Pane disappeared");
                 }
                 if !self.shells.contains_key(&id) {
                     self.shells
@@ -235,19 +235,8 @@ impl Demo {
                 }
                 return Ok(vec![]);
             }
-            FocusReport(id, gained) => {
-                return self.request(
-                    Input(id, if gained { b"\x1b[I" } else { b"\x1b[O" }.to_vec()),
-                    output,
-                );
-            }
-            Input(id, bytes) | Pointer(id, bytes) | AutomaticInput(id, bytes) => {
-                if let Some(s) = self.shells.get_mut(&id) {
-                    s.input
-                        .try_send(bytes)
-                        .map_err(|_| anyhow::anyhow!("Shell input queue full or closed"))?
-                }
-                return Ok(vec![]);
+            FocusReport(..) | Input(..) | Pointer(..) | AutomaticInput(..) => {
+                unreachable!("handled asynchronously")
             }
             Visibility(_, None) => return Ok(vec![]),
             Visibility(id, Some(size)) | Resize(id, size) => {
@@ -255,7 +244,7 @@ impl Demo {
                     s.master.resize(dimensions(size))?;
                     return Ok(vec![Event::Size(id, size)]);
                 }
-                return Ok(vec![]);
+                anyhow::bail!("Pane disappeared");
             }
             Focus(id) => {
                 if let Some(t) = self
@@ -342,13 +331,44 @@ impl Backend for Demo {
             .send(Event::Connection(Connection::Connected))
             .await?;
         let (tx, mut rx) = mpsc::channel::<PtyOutput>(2);
+        let mut pending = None::<(Sender<Vec<u8>>, Vec<u8>)>;
         loop {
             tokio::select! {
                 biased;
-                req=requests.recv()=>{
+                // Keep draining the PTY while a large paste is backpressured.
+                // The foreground program may need to finish writing first.
+                permit=async {pending.as_ref().unwrap().0.clone().reserve_owned().await},if pending.is_some()=>{
+                    let (_,bytes)=pending.take().unwrap();
+                    match permit {
+                        Ok(permit)=>{permit.send(bytes);},
+                        Err(_)=>events.send(Event::Error("Shell input closed".into())).await?,
+                    }
+                }
+                req=requests.recv(),if pending.is_none()=>{
                     let Some(req)=req else{break};
-                    let updates=self.request(req,&tx).unwrap_or_else(|e|vec![Event::Error(e.to_string())]);
-                    for event in updates {events.send(event).await?}
+                    use Request::*;
+                    let req=match req {
+                        FocusReport(id,on)=>Input(id,if on {b"\x1b[I"}else{b"\x1b[O"}.to_vec()),
+                        other=>other,
+                    };
+                    if let Input(id,bytes)|Pointer(id,bytes)|AutomaticInput(id,bytes)=req {
+                        let Some(shell)=self.shells.get(&id) else {
+                            events.send(Event::Error("Program has ended".into())).await?;
+                            continue;
+                        };
+                        pending=Some((shell.input.clone(),bytes));
+                        continue;
+                    }
+                    let opening=match &req {
+                        Attach(id,_)|Visibility(id,Some(_))=>Some(id.clone()),
+                        _=>None,
+                    };
+                    let result=self.request(req,&tx);
+                    let status=result.as_ref().map(|_|()).map_err(|e|e.to_string());
+                    for event in result.unwrap_or_default() {events.send(event).await?}
+                    if let Some(id)=opening {
+                        events.send(Event::Attached(id,status)).await?;
+                    } else if let Err(reason)=status {events.send(Event::Error(reason)).await?}
                 }
                 Some((id,bytes))=rx.recv()=>{
                     let Some(shell)=self.shells.get_mut(&id) else{continue};

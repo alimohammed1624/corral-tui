@@ -1,4 +1,4 @@
-//! Re-encode saved RGB/RGBA images as inline Kitty transfers. Only visible
+//! Re-encode saved RGB/RGBA images as inline Kitty transfers. Saved
 //! pinned placements are positioned. No file paths or emulator replies needed.
 use super::{BAD, MAX, Read};
 use crate::{Error, Result};
@@ -33,7 +33,7 @@ impl<'a> Images<'a> {
         &self,
         out: &mut String,
         page_starts: &[u64],
-        history: u64,
+        pins: &mut HashMap<u64, String>,
         columns: u16,
         rows: u16,
     ) -> Result<()> {
@@ -91,6 +91,7 @@ impl<'a> Images<'a> {
                 out.push_str("\x1b\\");
             }
         }
+        let mut budget = MAX.saturating_sub(out.len());
         for _ in 0..placements {
             let id = r.u32()?;
             let external = r.byte()? == 1;
@@ -101,9 +102,7 @@ impl<'a> Images<'a> {
                     let y = r.u16()?;
                     let x = r.u16()?;
                     let start = *page_starts.get(usize::from(page)).ok_or(BAD)?;
-                    (start + u64::from(y))
-                        .checked_sub(history)
-                        .map(|row| (row, x))
+                    Some((start + u64::from(y), x))
                 }
                 1 => None,
                 2 => {
@@ -114,13 +113,19 @@ impl<'a> Images<'a> {
             };
             let attrs = Read(r.take(36)?);
             let Some((row, x)) = pin else { continue };
-            if row >= u64::from(rows) || x >= columns || !self.pixels.contains_key(&id) {
+            if x >= columns || !self.pixels.contains_key(&id) {
                 continue;
             }
-            if out.len() + 512 > MAX {
-                return Err(Error::TooLarge);
-            }
-            let _ = write!(out, "\x1b[{};{}H\x1b_Ga=p,i={id},C=1,q=2", row + 1, x + 1);
+            // Schedule on the original row, before it scrolls into history.
+            // The viewer has the cell metrics and clips the image as usual.
+            budget = budget.checked_sub(256).ok_or(Error::TooLarge)?;
+            let out = pins.entry(row).or_default();
+            let _ = write!(
+                out,
+                "\x1b7\x1b[{};{}H\x1b_Ga=p,i={id},C=1,q=2",
+                (row + 1).min(u64::from(rows)),
+                x + 1
+            );
             if external {
                 let _ = write!(out, ",p={p}");
             }
@@ -131,7 +136,7 @@ impl<'a> Images<'a> {
                     let _ = write!(out, ",{key}={value}");
                 }
             }
-            let _ = write!(out, ",z={};\x1b\\", attrs.u32()? as i32);
+            let _ = write!(out, ",z={};\x1b\\\x1b8", attrs.u32()? as i32);
         }
         Ok(())
     }

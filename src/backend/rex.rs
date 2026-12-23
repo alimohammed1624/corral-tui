@@ -26,12 +26,20 @@ impl Backend for Rex {
         }
     }
     async fn run(self: Box<Self>, rx: Receiver<Request>, tx: Sender<Event>) -> Result<()> {
-        server::run(&*self, rx, tx).await
+        server::run(&*self, rx, tx, None).await
+    }
+    async fn run_with_palette(
+        self: Box<Self>,
+        rx: Receiver<Request>,
+        tx: Sender<Event>,
+        palette: OuterPalette,
+    ) -> Result<()> {
+        server::run(&*self, rx, tx, Some(palette)).await
     }
 }
 #[async_trait]
 impl Driver for Rex {
-    async fn connect(&self) -> Result<Box<dyn Live>> {
+    async fn connect(&self, colors: server::Colors) -> Result<Box<dyn Live>> {
         let transport = match &self.address {
             Address::Local => api::Transport::discover()?,
             Address::Socket(path) => api::Transport::unix(path),
@@ -39,6 +47,7 @@ impl Driver for Rex {
         };
         let client = api::Client::connect_once(transport).await?;
         Ok(Box::new(Control {
+            colors,
             name: self.name.clone(),
             model: client.model(),
             state: client.connection(),
@@ -50,6 +59,7 @@ impl Driver for Rex {
 }
 
 struct Control {
+    colors: server::Colors,
     name: String,
     client: api::Client,
     model: watch::Receiver<Arc<api::Model>>,
@@ -334,6 +344,56 @@ impl Control {
         s.claimed = true;
         Ok(())
     }
+    async fn theme(&self, sid: &str, id: &Id, tx: &Sender<Event>) -> Result<()> {
+        let theme = api::Theme {
+            foreground: self.colors.hex(256),
+            background: self.colors.hex(257),
+            cursor: self.colors.hex(258),
+            palette: (0..256)
+                .filter_map(|i| self.colors.hex(i).map(|c| format!("{i}={c}")))
+                .collect(),
+            scheme: None,
+        };
+        if (theme.foreground.is_some()
+            || theme.background.is_some()
+            || theme.cursor.is_some()
+            || !theme.palette.is_empty())
+            && let Err(e) = self.client.set_theme(sid, &id.local, &theme).await
+        {
+            tx.send(Event::Error(format!("Cannot update Rex colors: {e}")))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn snapshot(
+        data: &mut api::Terminal,
+        tx: &Sender<Event>,
+        id: &Id,
+        desired: Size,
+    ) -> Result<()> {
+        loop {
+            match data
+                .recv()
+                .await
+                .context("Terminal closed before snapshot")??
+            {
+                api::TerminalEvent::Snapshot(snapshot) => {
+                    let actual = Size {
+                        cols: snapshot.columns,
+                        rows: snapshot.rows,
+                        ..desired
+                    };
+                    tx.send(Event::Terminal(id.clone(), Output::Reset(actual)))
+                        .await?;
+                    return server::bytes(tx, id, snapshot.vt, true).await;
+                }
+                api::TerminalEvent::Reconnecting | api::TerminalEvent::Resumed { .. } => continue,
+                _ => anyhow::bail!("No initial Rex snapshot"),
+            }
+        }
+    }
+
     async fn request(&mut self, req: Request, tx: &Sender<Event>) -> Result<()> {
         use Request::*;
         let c = &self.client;
@@ -344,7 +404,14 @@ impl Control {
             Reconnect | AutomaticInput(..) => {}
             Attach(id, desired) => {
                 let sid = self.session(&id)?;
-                let data = c.terminal(&sid, &id.local).await?;
+                let mut data = c.terminal(&sid, &id.local).await?;
+                self.theme(&sid, &id, tx).await?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    Self::snapshot(&mut data, tx, &id, desired),
+                )
+                .await
+                .context("Rex snapshot timed out")??;
                 self.streams.insert(
                     id,
                     Stream {
@@ -369,29 +436,36 @@ impl Control {
                     let sid = s.sid;
                     drop(s.data);
                     if s.claimed {
-                        let _ = c.disown_block(&sid, &id.local).await;
+                        c.disown_block(&sid, &id.local).await?;
                     }
                     if !self.streams.values().any(|s| s.sid == sid) {
-                        let _ = c.detach(&sid).await;
+                        c.detach(&sid).await?;
                     }
                 }
             }
             Visibility(id, Some(size)) | Resize(id, size) => {
-                if let Some(s) = self.streams.get_mut(&id).filter(|s| reveal || s.visible) {
-                    s.visible = true;
-                    // An unowned Rex stream stays at the server's size.
-                    // claim() submits this new grid before taking control.
-                    s.desired = size;
-                    if s.claimed && server::usable(size) {
-                        c.resize(
-                            &s.sid,
-                            &id.local,
-                            size.cols,
-                            size.rows,
-                            Some((size.cell_width, size.cell_height)),
-                        )
-                        .await?;
-                    }
+                let s = self
+                    .streams
+                    .get_mut(&id)
+                    .filter(|s| reveal || s.visible)
+                    .context(if reveal {
+                        "Rex block disconnected"
+                    } else {
+                        "Pane unavailable, resize not sent"
+                    })?;
+                s.visible = true;
+                // An unowned Rex stream stays at the server's size.
+                // claim() submits this new grid before taking control.
+                s.desired = size;
+                if s.claimed && server::usable(size) {
+                    c.resize(
+                        &s.sid,
+                        &id.local,
+                        size.cols,
+                        size.rows,
+                        Some((size.cell_width, size.cell_height)),
+                    )
+                    .await?;
                 }
             }
             Focus(id) => {
@@ -418,8 +492,7 @@ impl Control {
                     self.claim(&id).await?;
                 }
                 let Some(stream) = self.streams.get(&id).filter(|s| s.visible) else {
-                    ensure!(!typed, "Pane unavailable, input not sent");
-                    return Ok(());
+                    anyhow::bail!("Pane unavailable, input not sent");
                 };
                 let sid = &stream.sid;
                 if !typed && let Some(mouse) = legacy_mouse(&data) {
@@ -531,15 +604,21 @@ impl Live for Control {
         mut self: Box<Self>,
         rx: &mut Receiver<Request>,
         tx: &Sender<Event>,
+        requests: &mut server::Requests,
     ) -> Result<()> {
         self.publish(tx).await?;
-        let mut requests = server::Requests::default();
         loop {
             tokio::select! {
                 r=requests.recv(rx)=>{
                     let Some(req)=r else{return Ok(())};
                     if matches!(req,Request::Reconnect){return Ok(())}
-                    if let Err(err)=self.request(req,tx).await {tx.send(Event::Error(err.to_string())).await?;}
+                    requests.start(&req);
+                    requests.finish(tx,self.request(req,tx).await).await?;
+                }
+                _=self.colors.changed()=>{
+                    for (id, stream) in &self.streams {
+                        self.theme(&stream.sid,id,tx).await?;
+                    }
                 }
                 _=self.state.changed()=>anyhow::bail!("Rex connection lost"),
                 result=self.model.changed()=>{

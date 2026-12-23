@@ -80,6 +80,15 @@ pub struct Terminal {
     pub created_ms: u64,
 }
 
+/// A kept terminal keeps created_ms across loss. Its child PID changes on
+/// restart. During the grace period the record is live but has no child.
+pub type Incarnation = (u64, Option<u32>);
+impl Terminal {
+    pub fn incarnation(&self) -> Option<Incarnation> {
+        (self.state == "live" && self.pid.is_some()).then_some((self.created_ms, self.pid))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
     Working,
@@ -197,6 +206,9 @@ impl Client {
             reply.stream.ok_or(Error::Protocol("missing channel"))?,
         ))
     }
+    pub async fn get(&self, terminal: &str) -> Result<Terminal> {
+        self.rpc("terminal.get", json!({"terminal":terminal})).await
+    }
     pub async fn list(&self, all: bool) -> Result<List> {
         self.rpc("terminal.list", json!({"all":all})).await
     }
@@ -281,6 +293,7 @@ impl Client {
         }
         let (info, stream) = self.open::<Attached>("terminal.attach", args).await?;
         Ok(Attachment {
+            paint: Default::default(),
             stream,
             client: self.clone(),
             observer: params.observe,
@@ -391,6 +404,7 @@ pub enum Output {
 }
 
 pub struct Attachment {
+    paint: crate::paint::Paint,
     stream: Stream,
     client: Client,
     observer: bool,
@@ -400,6 +414,22 @@ pub struct Attachment {
     resize_notifications: bool,
 }
 impl Attachment {
+    /// Read through core's initial mode restoration. Current versions finish
+    /// with mode 9001. It is not a protocol delimiter, so return promptly on
+    /// idle too. recv() still owns flow control for the original frame sizes.
+    pub async fn recv_paint(&mut self) -> Result<Option<Output>> {
+        if self.paint.done {
+            return Ok(None);
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(180), self.recv()).await {
+            Ok(result) => result.map(Some),
+            Err(_) => {
+                let tail = self.paint.finish(self.terminal.rows);
+                Ok((!tail.is_empty()).then_some(Output::Data(tail)))
+            }
+        }
+    }
+
     pub fn automatic_supported(&self) -> bool {
         self.automatic_input
     }
@@ -415,7 +445,12 @@ impl Attachment {
         loop {
             let (kind, data) = self.stream.recv(&self.client).await?;
             match (kind, data.as_slice()) {
-                (wire::DATA, _) => return Ok(Output::Data(data)),
+                (wire::DATA, _) => {
+                    let data = self.paint.filter(data, self.terminal.rows);
+                    if !data.is_empty() {
+                        return Ok(Output::Data(data));
+                    }
+                }
                 (wire::CLOSE, []) => return Ok(Output::Closed(None)),
                 (wire::CLOSE, _) => {
                     return Ok(Output::Closed(Some(serde_json::from_slice(&data)?)));

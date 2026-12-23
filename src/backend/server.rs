@@ -16,40 +16,48 @@ pub enum Address {
 
 #[async_trait]
 pub(super) trait Driver: Backend + Sync {
-    async fn connect(&self) -> Result<Box<dyn Live>>;
+    async fn connect(&self, colors: Colors) -> Result<Box<dyn Live>>;
 }
 
 #[async_trait]
 pub(super) trait Live: Send {
     /// Return normally on manual reconnect or shutdown. A failure discards the
     /// entire generation, including stream handles and any pending input.
-    async fn serve(self: Box<Self>, rx: &mut Receiver<Request>, tx: &Sender<Event>) -> Result<()>;
+    async fn serve(
+        self: Box<Self>,
+        rx: &mut Receiver<Request>,
+        tx: &Sender<Event>,
+        requests: &mut Requests,
+    ) -> Result<()>;
 }
 
 pub(super) async fn run(
     driver: &dyn Driver,
     mut rx: Receiver<Request>,
     tx: Sender<Event>,
+    palette: Option<OuterPalette>,
 ) -> Result<()> {
     // Both clients subscribe before reading the initial model. The resulting
     // Tree satisfies both List and Subscribe, with no intervening gap.
-    while !matches!(
-        rx.recv().await,
-        Some(Request::Subscribe | Request::Reconnect)
-    ) {
-        if rx.is_closed() {
-            return Ok(());
+    loop {
+        match rx.recv().await {
+            Some(Request::Subscribe | Request::Reconnect) => break,
+            Some(req) => reject(req, &tx).await?,
+            None => return Ok(()),
         }
     }
     let mut offline = false;
     let mut delay = 1;
     loop {
-        let connect = timeout(Duration::from_secs(60), driver.connect());
+        let connect = timeout(
+            Duration::from_secs(60),
+            driver.connect(Colors::new(palette.clone())),
+        );
         tokio::pin!(connect);
         let attempt = loop {
             tokio::select! {
                 result = &mut connect => break result.unwrap_or_else(|e|Err(e.into())),
-                req = rx.recv() => if req.is_none() { return Ok(()) },
+                req = rx.recv() => match req { Some(req) => reject(req, &tx).await?, None => return Ok(()) },
             }
         };
         let mut interrupted = false;
@@ -58,13 +66,20 @@ pub(super) async fn run(
                 // Commands still queued before Connected belong to the
                 // previous generation, even if this server reuses its IDs.
                 for _ in 0..rx.len() {
-                    let _ = rx.try_recv();
+                    if let Ok(req) = rx.try_recv() {
+                        reject(req, &tx).await?;
+                    }
                 }
                 offline = false;
                 delay = 1;
                 tx.send(Event::Connection(Connection::Connected)).await?;
-                let result = live.serve(&mut rx, &tx).await;
+                let mut requests = Requests::default();
+                let result = live.serve(&mut rx, &tx, &mut requests).await;
+                requests.interrupted(&tx).await?;
                 if rx.is_closed() {
+                    while let Some(req) = rx.recv().await {
+                        reject(req, &tx).await?;
+                    }
                     return Ok(());
                 }
                 match result {
@@ -118,10 +133,71 @@ pub(super) async fn run(
                 req=rx.recv()=>match req {
                     None=>return Ok(()),
                     Some(Request::Reconnect)=>{delay=1;break},
-                    _=>{},
+                    Some(req)=>reject(req,&tx).await?,
                 }
             }
         }
+    }
+}
+
+fn attachment(req: &Request) -> Option<Id> {
+    match req {
+        Request::Attach(id, _) | Request::Visibility(id, Some(_)) => Some(id.clone()),
+        _ => None,
+    }
+}
+
+async fn reject(req: Request, tx: &Sender<Event>) -> Result<()> {
+    if let Some(id) = attachment(&req) {
+        tx.send(Event::Attached(id, Err("Connection interrupted".into())))
+            .await?;
+    } else if !matches!(
+        req,
+        Request::List
+            | Request::Subscribe
+            | Request::Reconnect
+            | Request::Visibility(_, None)
+            | Request::Detach(_)
+            | Request::FocusReport(..)
+            | Request::AutomaticInput(..)
+    ) {
+        tx.send(Event::Error(
+            "Connection interrupted, request not sent".into(),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) struct Colors {
+    updates: Option<OuterPalette>,
+    palette: Palette,
+}
+
+impl Colors {
+    fn new(mut updates: Option<OuterPalette>) -> Self {
+        let palette = updates
+            .as_mut()
+            .map(|p| p.borrow_and_update().clone())
+            .unwrap_or_default();
+        Self { updates, palette }
+    }
+
+    pub fn hex(&self, index: usize) -> Option<String> {
+        self.palette
+            .rgb(index)
+            .map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}"))
+    }
+
+    pub async fn changed(&mut self) {
+        if let Some(rx) = &mut self.updates {
+            if rx.changed().await.is_ok() {
+                self.palette = rx.borrow_and_update().clone();
+                return;
+            }
+            self.updates = None;
+        }
+        std::future::pending().await
     }
 }
 
@@ -156,10 +232,43 @@ pub(super) fn usable(size: Size) -> bool {
 /// the future so incoming PTY output can cancel recv without losing the edit.
 #[derive(Default)]
 pub(super) struct Requests {
+    attaching: Option<Id>,
     pending: Option<(Request, tokio::time::Instant)>,
     deferred: Option<Request>,
 }
 impl Requests {
+    pub fn start(&mut self, req: &Request) {
+        self.attaching = attachment(req);
+    }
+
+    pub async fn finish(&mut self, tx: &Sender<Event>, result: Result<()>) -> Result<()> {
+        if let Some(id) = &self.attaching {
+            tx.send(Event::Attached(
+                id.clone(),
+                result.map_err(|e| e.to_string()),
+            ))
+            .await?;
+            self.attaching = None;
+        } else if let Err(e) = result {
+            tx.send(Event::Error(e.to_string())).await?;
+        }
+        Ok(())
+    }
+
+    async fn interrupted(&mut self, tx: &Sender<Event>) -> Result<()> {
+        if self.attaching.is_some() {
+            self.finish(tx, Err(anyhow::anyhow!("Connection interrupted")))
+                .await?;
+        }
+        for req in [self.pending.take().map(|p| p.0), self.deferred.take()]
+            .into_iter()
+            .flatten()
+        {
+            reject(req, tx).await?;
+        }
+        Ok(())
+    }
+
     pub async fn recv(&mut self, rx: &mut Receiver<Request>) -> Option<Request> {
         loop {
             let request = if let Some(req) = self.deferred.take() {
@@ -191,6 +300,49 @@ impl Requests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn palette_includes_late_replies_on_the_next_connection() {
+        let (tx, rx) = tokio::sync::watch::channel(Palette::default());
+        let mut colors = Colors::new(Some(rx.clone()));
+        assert_eq!(colors.hex(257), None);
+        tx.send_modify(|palette| {
+            palette.record(b"11;rgb:1111/2222/3333").unwrap();
+        });
+        colors.changed().await;
+        assert_eq!(colors.hex(257).as_deref(), Some("#112233"));
+        let mut next = Colors::new(Some(rx));
+        assert_eq!(next.hex(257), colors.hex(257));
+        drop(tx);
+        assert!(
+            timeout(Duration::from_millis(10), next.changed())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_attachment_completes_once_even_across_a_disconnect() {
+        let id = Id::new("test", "id");
+        let size = Size::new(80, 24);
+        let (tx, mut events) = tokio::sync::mpsc::channel(12);
+        let mut requests = Requests::default();
+        requests.start(&Request::Attach(id.clone(), size));
+        requests.finish(&tx, Ok(())).await.unwrap();
+        requests.start(&Request::Visibility(id.clone(), Some(size)));
+        requests.deferred = Some(Request::Attach(id.clone(), size));
+        requests.interrupted(&tx).await.unwrap();
+        requests.interrupted(&tx).await.unwrap();
+        reject(Request::Input(id.clone(), b"old".to_vec()), &tx)
+            .await
+            .unwrap();
+        assert!(matches!(events.recv().await,Some(Event::Attached(i,Ok(()))) if i==id));
+        for _ in 0..2 {
+            assert!(matches!(events.recv().await,Some(Event::Attached(i,Err(_))) if i==id));
+        }
+        assert!(matches!(events.recv().await, Some(Event::Error(_))));
+        assert!(events.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn drag_flushes_latest_on_idle_before_action_and_on_shutdown() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);

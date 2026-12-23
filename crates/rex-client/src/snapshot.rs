@@ -219,17 +219,23 @@ impl Snapshot {
                 render_page(&mut vt, page, columns, &mut line_count, &mut wrap)?;
             }
             let mut starts = Vec::new();
+            let mut start = line_count;
             for page in &screen.pages {
-                starts.push(line_count);
+                starts.push(start);
+                let mut header = Read(page);
+                header.u16()?;
+                start += u64::from(header.u16()?);
+            }
+            screen
+                .images
+                .render(&mut vt, &starts, &mut wrap.pins, columns, rows)?;
+            for page in &screen.pages {
                 render_page(&mut vt, page, columns, &mut line_count, &mut wrap)?;
             }
             if history.checked_add(u64::from(rows)) != Some(line_count) || x >= columns || y >= rows
             {
                 return Err(BAD);
             }
-            screen
-                .images
-                .render(&mut vt, &starts, history, columns, rows)?;
             restore_screen(&mut vt, s, columns, rows)?;
             if i == active {
                 if top != 0 || bottom != rows - 1 {
@@ -244,10 +250,14 @@ impl Snapshot {
             };
             // CUP clears pending wrap. Repaint the final glyph at the right
             // margin so a following printable byte advances to the next row.
-            if let Some((col, style, text)) = wrap.margin {
+            if let Some((col, style, text, uri)) = wrap.margin {
                 let _ = write!(vt, "\x1b[{};{}H", row + 1, col + 1);
                 sgr(&mut vt, style);
+                link(&mut vt, uri.as_deref());
                 vt.push_str(&text);
+                if uri.is_some() {
+                    link(&mut vt, None);
+                }
             } else {
                 let _ = write!(vt, "\x1b[{};{}H", row + 1, x + 1);
             }
@@ -424,9 +434,39 @@ fn scalar(cp: u32) -> char {
 
 #[derive(Default)]
 struct Wrap {
+    pins: HashMap<u64, String>,
     soft: bool,
     pending_line: Option<u64>,
-    margin: Option<(u16, Style, String)>,
+    margin: Option<(u16, Style, String, Option<String>)>,
+}
+
+// Page strings are untrusted. Only reconstruct links the viewer can show,
+// never interpolate the peer's OSC parameters or explicit IDs.
+fn safe_uri(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() > 2048 {
+        return None;
+    }
+    let uri = std::str::from_utf8(bytes).ok()?;
+    if uri.chars().any(|c|c.is_control() || c.is_whitespace() ||
+        matches!(c,'\\'|'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{10eeee}')) {
+        return None;
+    }
+    let authority = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))?
+        .split(['/', '?', '#'])
+        .next()?;
+    (!authority.is_empty()
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)))
+    .then_some(uri)
+}
+
+fn link(out: &mut String, uri: Option<&str>) {
+    out.push_str("\x1b]8;;");
+    out.push_str(uri.unwrap_or_default());
+    out.push_str("\x1b\\");
 }
 
 fn render_page(
@@ -448,8 +488,9 @@ fn render_page(
     for _ in 0..styles {
         table.insert(r.u16()?, r.array::<16>()?);
     }
+    let mut uris = HashMap::new();
     for _ in 0..links {
-        r.u16()?;
+        let id = r.u16()?;
         match r.byte()? {
             1 => {
                 r.u32()?;
@@ -459,7 +500,9 @@ fn render_page(
             }
             _ => return Err(BAD),
         }
-        r.string()?;
+        if let Some(uri) = safe_uri(r.string()?) {
+            uris.insert(id, uri);
+        }
     }
     // Grapheme suffixes follow the grid in row/column order. Walk the
     // packed rows twice so no allocation depends on the declared grid area.
@@ -494,6 +537,7 @@ fn render_page(
         wrap.soft = flags & 1 != 0;
         let width = (flags >> 4) & 3;
         let count = grid.u16()?;
+        let mut active = None;
         for x in 0..count {
             let word = match width {
                 0 => u64::from(grid.byte()?) << 2,
@@ -503,6 +547,18 @@ fn render_page(
             };
             if (word >> 42) & 3 >= 2 {
                 continue;
+            }
+            let uri = if word & (1 << 45) != 0 {
+                uris.get(&((word >> 48) as u16)).copied()
+            } else {
+                None
+            };
+            if uri != active {
+                if out.len() + 2100 > MAX {
+                    return Err(Error::TooLarge);
+                }
+                link(out, uri);
+                active = uri;
             }
             let id = (word >> 26) as u16;
             let mut style = if id == 0 {
@@ -536,8 +592,17 @@ fn render_page(
             }
             let cell_width = if (word >> 42) & 3 == 1 { 2 } else { 1 };
             if wrap.pending_line == Some(*lines - 1) && columns - x == cell_width {
-                wrap.margin = Some((x, style, out[start..].into()));
+                wrap.margin = Some((x, style, out[start..].into(), uri.map(str::to_owned)));
             }
+        }
+        if active.is_some() {
+            link(out, None);
+        }
+        if continued && count == 0 && !wrap.soft {
+            // The first printable cell triggers the pending wrap. A hard
+            // newline alone would consume the continuation's blank row.
+            out.push_str("\x1b[0m \r\x1b[K");
+            last = [0; 16];
         }
         if continued && !wrap.soft && count > 0 && count < columns {
             // A soft wrap can also have scrolled in a colored blank row.
@@ -550,6 +615,9 @@ fn render_page(
                 last = [0; 16];
             }
             out.extend(std::iter::repeat_n(' ', usize::from(columns - count)));
+        }
+        if let Some(commands) = wrap.pins.remove(&(*lines - 1)) {
+            out.push_str(&commands);
         }
     }
     if extras != 0 || !r.0.is_empty() {
@@ -594,6 +662,25 @@ mod tests {
         }
         data
     }
+    #[test]
+    fn only_safe_web_links_can_enter_replay() {
+        assert_eq!(
+            safe_uri(b"https://example.org/a"),
+            Some("https://example.org/a")
+        );
+        for bad in [
+            "file:///etc/passwd",
+            "https://bad@ok",
+            "https://bad/\x1b]52;;",
+            "https://bad/\u{202e}",
+            "http:///",
+            "http://x/\\danger",
+        ] {
+            assert_eq!(safe_uri(bad.as_bytes()), None);
+        }
+        assert!(safe_uri(format!("https://x/{}", "x".repeat(2048)).as_bytes()).is_none());
+    }
+
     #[test]
     fn exact_boundary_and_continuation() {
         let mut data = fixture();
