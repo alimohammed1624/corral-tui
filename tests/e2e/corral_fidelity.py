@@ -9,6 +9,7 @@ import fcntl
 import os
 import random
 import re
+import resource
 import select
 import shlex
 import signal
@@ -428,6 +429,69 @@ def exits():
             shot(t, "exit-" + (sig.name if sig else "detach"))
 
 
+def exit_bytes():
+    # The shell's very next reader records *bytes*, including any report
+    # queued before wait(2) returned. Never flush at a termios transition.
+    reader = r"""
+import os, sys, termios, tty
+from pathlib import Path
+tty.setraw(0, termios.TCSANOW)
+os.write(1, ("RETURN-" + sys.argv[1] + "-").encode())
+data = b""
+while not data.endswith(b"END"):
+    data += os.read(0, 4096)
+Path(sys.argv[2]).write_bytes(data)
+"""
+    command = f"""before=$(stty -g)
+for i in $(seq 0 9); do
+  {shlex.quote(str(BINARY))} --demo --log < /dev/tty &
+  pid=$!
+  echo "$pid" > "$HOME/pid-$i"
+  wait "$pid"
+  echo "$?" > "$HOME/status-$i"
+  test "$(stty -g)" = "$before" || exit 1
+  python3 -c {shlex.quote(reader)} "$i" "$HOME/received-$i"
+  stty "$before"
+done
+sleep 10"""
+
+    def batch(worker):
+        with Terminal(["sh", "-c", command]) as t:
+            home = Path(t.env["HOME"])
+            # Vary release timing before and after the mode reset. Disable
+            # autorepeat so a long hold cannot generate actual shell input.
+            t._run("xset", "r", "off")
+            for i in range(10):
+                t.wait_for("@demo")
+                pid = int((home / f"pid-{i}").read_text())
+                assert Path(f"/proc/{pid}/exe").resolve() == BINARY
+                action = ("d", "q", "term", "usr", "error")[(i + worker) % 5]
+                if action == "error":
+                    # Trigger a real write(2) error on the reconnect log.
+                    resource.prlimit(pid, resource.RLIMIT_FSIZE, (1, 1))
+                if action in ("d", "q", "error"):
+                    t.key("ctrl+b")
+                key = {"error": "shift+r", "term": "a", "usr": "a"}.get(action, action)
+                t._x("keydown", key)
+                try:
+                    if action in ("term", "usr"):
+                        os.kill(pid, signal.SIGTERM if action == "term" else signal.SIGUSR1)
+                    time.sleep((0, 0.01, 0.055, 0.17, 0.33)[worker])
+                finally:
+                    t._x("keyup", key)
+                t.wait_for(f"RETURN-{i}-")
+                t._remote("send-text", "--bracketed-paste=disable", "--", "END")
+                result = home / f"received-{i}"
+                until(lambda result=result: result.exists() and result.stat().st_size, "shell bytes")
+                data = result.read_bytes()
+                assert data == b"END", (worker, i, action, data)
+                assert int((home / f"status-{i}").read_text()) == int(action == "error"), action
+
+    with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        list(pool.map(batch, range(5)))
+    print("50 exits, exact shell bytes and terminal settings", flush=True)
+
+
 def tmux():
     base = ["tmux", "-L", f"corral-core-{os.getpid()}", "-f", "/dev/null"]
     with Terminal([*base, "new-session", str(BINARY), "--demo"], cols=110, rows=32) as t:
@@ -595,13 +659,22 @@ def copy_mode():
 
 
 def copy_reference():
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        counts = list(pool.map(copy_window, range(4)))
+    print("Random copy reference, exact selections", sum(counts), flush=True)
+
+
+def copy_window(window):
     # Physical row slices of immutable logical strings. Wide glyphs move
     # to the next row as a unit and padding has no text offset.
-    rng = random.Random(583)
+    rng = random.Random(583 + window)
     width = 39
     lines = [["A"] * (width - 1) + ["界"] + ["B"] * (width - 2) + ["🍡"] + ["C"] * 8]
     lines += [
-        [rng.choice(("a", "界", "e\u0301", "Z", "🍡", "9", "q")) for _ in range(rng.randint(20, 120))]
+        [
+            rng.choice(("a", "界", "e\u0301", "Z", "🍡", "9", "q", "👩‍💻"))
+            for _ in range(rng.randint(20, 120))
+        ]
         for _ in range(14)
     ]
     rows = []
@@ -609,7 +682,7 @@ def copy_reference():
         current = ""
         used = 0
         for cluster in line:
-            w = 2 if cluster in ("界", "🍡") else 1
+            w = 2 if cluster in ("界", "🍡", "👩‍💻") else 1
             if used + w > width:
                 rows.append((n, current))
                 current = ""
@@ -653,8 +726,8 @@ for j in range(60):
 """)
         paste(t, "exec python3 ~/rows.py")
         t.wait_for("MODEL-READY")
-        pairs = [(0, 0), (1, 1), (2, 0), (0, 1), (1, 0)]
-        pairs += [tuple(rng.sample(range(len(rows)), 2)) for _ in range(10)]
+        pairs = [(0, 0), (1, 1), (2, 0), (0, 1), (1, 0)] if window == 0 else []
+        pairs += [tuple(rng.sample(range(len(rows)), 2)) for _ in range(15 - len(pairs))]
         w, h = t.cell
         for i, (a, b) in enumerate(pairs):
             if i in (4, 8):
@@ -675,14 +748,14 @@ for j in range(60):
                 t.resize(rng.choice((82, 135, 148)), rng.choice((19, 26, 30)))
                 t.settle()
             if i in (0, 1, 8):
-                shot(t, f"copy-reference-{i}")
+                shot(t, f"copy-reference-{window}-{i}")
             raw("y")
             t.wait_for("Copied via OSC")
             got = t._run("xclip", "-selection", "clipboard", "-o", timeout=2).decode()
-            assert got == expected(a, b), (i, a, b, got, expected(a, b))
+            assert got == expected(a, b), (window, i, a, b, got, expected(a, b))
             t.resize(106, 26)
             t.settle()
-        print("Random copy reference, exact selections", len(pairs), flush=True)
+        return len(pairs)
 
 
 def flood():
@@ -708,7 +781,18 @@ def flood():
         shot(t, "flood")
 
 
-CHECKS = (demo, tmux, servers, exits, terminal_modes, delays, copy_mode, copy_reference, flood)
+CHECKS = (
+    demo,
+    tmux,
+    servers,
+    exits,
+    terminal_modes,
+    delays,
+    copy_mode,
+    copy_reference,
+    flood,
+    exit_bytes,
+)
 
 
 if __name__ == "__main__":

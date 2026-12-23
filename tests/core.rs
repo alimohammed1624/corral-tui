@@ -1717,6 +1717,15 @@ fn placement_refresh_never_deletes_live_images() {
 }
 
 #[test]
+fn a_space_after_autowrap_preserves_the_following_line() {
+    for width in [6, 13] {
+        let mut s = Screen::new(Size::new(10, 7));
+        live(&mut s, "0123456789 \r\nadj\x1b[H");
+        s.resize(Size::new(width, 7));
+        assert_eq!(s.line(if width == 6 { 2 } else { 1 }), "adj");
+    }
+}
+#[test]
 fn erased_continuations_reflow_as_zero_cells_in_both_directions() {
     for erase in ["\x1b[0J", "\x1b[2K"] {
         for width in [6, 13] {

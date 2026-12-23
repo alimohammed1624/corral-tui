@@ -80,12 +80,14 @@ enum Effect {
     Color,
     CellPixels,
     Intensity(Flags),
+    Tab,
     Index,
     ReverseIndex,
     Scroll(i32),
     Lines(i32),
     Margins(i32, i32),
     ClearAbove,
+    Erase,
     Clear,
     ClearHistory,
     Reset,
@@ -100,7 +102,9 @@ impl vte::Perform for Observe {
         self.1 = Some(c);
     }
     fn execute(&mut self, b: u8) {
-        if matches!(b, 10..=12) {
+        if b == 9 {
+            self.0 = Some(Effect::Tab);
+        } else if matches!(b, 10..=12) {
             self.0 = Some(Effect::Index)
         }
     }
@@ -166,6 +170,8 @@ impl vte::Perform for Observe {
         let n = fields.next().unwrap_or(0);
         self.0 = match c {
             't' if n == 16 => Some(Effect::CellPixels),
+            'K' => Some(Effect::Erase),
+            'J' if n == 0 => Some(Effect::Erase),
             'J' if n == 1 => Some(Effect::ClearAbove),
             'J' if n == 2 => Some(Effect::Clear),
             'J' if n == 3 => Some(Effect::ClearHistory),
@@ -256,6 +262,11 @@ impl Palette {
     }
 }
 const HISTORY: usize = 5000;
+// Alacritty 0.26 leaves the high bit free. Track blanks created by a tab
+// or erasure separately from literal spaces. Moving a cell preserves its
+// provenance while overwriting one replaces the flags.
+const VIRTUAL_BLANK: Flags = Flags::from_bits_retain(1 << 15);
+const _: () = assert!(!Flags::all().intersects(VIRTUAL_BLANK));
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CopyView {
     pub row: u16,
@@ -501,9 +512,10 @@ impl Screen {
             if y == view {
                 viewed = row + i32::from(col == width);
             }
-            // Erasing a wrapped continuation leaves the preceding wrap
-            // intact. An empty continuation then contributes zero cells.
-            if continuation && len == 0 {
+            // On both servers a continuation erased by ED/EL contributes
+            // zero cells. A continuation containing typed spaces still
+            // ends the logical line, keeping the next row separate.
+            if continuation && len == 0 && line[Column(0)].flags.contains(VIRTUAL_BLANK) {
                 continuation = false;
                 continue;
             }
@@ -582,7 +594,7 @@ impl Screen {
             row,
             anchor,
             offscreen,
-            columns,
+            columns: _,
         } = view;
         let cursor = i32::from(*row) + *offscreen - self.offset() as i32;
         let mark = anchor.unwrap_or(cursor);
@@ -590,16 +602,10 @@ impl Screen {
         let end = cursor.max(mark);
         let mut span = Selection::new(
             SelectionType::Simple,
-            Point::new(Line(start), Column(columns.map_or(0, |c| c.0.into()))),
+            Point::new(Line(start), Column(0)),
             Side::Left,
         );
-        span.update(
-            Point::new(
-                Line(end),
-                Column(columns.map_or(self.term.columns() - 1, |c| c.1.into())),
-            ),
-            Side::Right,
-        );
+        span.update(Point::new(Line(end), self.term.last_column()), Side::Right);
         self.term.selection = Some(span);
         let result = update(self);
         let Some(range) = self
@@ -701,13 +707,23 @@ impl Screen {
             if after[index].0 != line {
                 return None;
             }
-            let col = (offset - after[index].1).min(self.term.columns() - 1) as u16;
+            // A start in right-hand blank cells may fall just beyond a
+            // now-full row. Clamping it onto the final glyph adds text.
+            let col = (offset - after[index].1).min(self.term.columns()) as u16;
             Some((index as i32 + self.term.topmost_line().0, col))
         };
         let (Some((a, left)), Some((b, right))) = (project(from), project(to)) else {
             return false;
         };
-        *columns = anchor.map(|_| (left, right));
+        if from > to {
+            // Just the padding before a wide glyph. The two boundaries
+            // can project onto different rows, but contain no source cell.
+            *columns = Some((1, 0));
+            *anchor = Some(a);
+            self.track_endpoint(a, row, offscreen);
+            return true;
+        }
+        *columns = anchor.map(|_| (left, right.min(self.size.cols - 1)));
         let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
         *anchor = anchor.map(|_| other);
         self.track_endpoint(target, row, offscreen);
@@ -891,7 +907,7 @@ impl Screen {
         true
     }
     fn process(&mut self, bytes: &[u8]) {
-        for line in bytes.split_inclusive(|b| matches!(b, 10..=12)) {
+        for line in bytes.split_inclusive(|b| matches!(b, 9..=12)) {
             let mut rest = line;
             while !rest.is_empty() {
                 let mut observe = Observe::default();
@@ -914,8 +930,43 @@ impl Screen {
                 }
                 if let Some(effect) = observe.0 {
                     self.text(&chunk[..n - 1]);
-                    let before = self.term.grid().cursor.point.line.0;
+                    let point = self.term.grid().cursor.point;
+                    let before = point.line.0;
                     let alt = self.modes().alternate;
+                    if self.term.selection.is_some() {
+                        // Alacritty clamps endpoints to the region. This can
+                        // leave their distance unchanged even as selected
+                        // rows are replaced, particularly for a downward scroll.
+                        let top = self.margins.start;
+                        let end = self.margins.end;
+                        let scroll = match effect {
+                            Effect::Scroll(delta) => Some((top, delta)),
+                            Effect::Lines(delta) if self.margins.contains(&before) => {
+                                Some((before, delta))
+                            }
+                            Effect::Index if before + 1 == end => Some((top, 1)),
+                            Effect::ReverseIndex if before == top => Some((top, -1)),
+                            _ => None,
+                        };
+                        if let Some((first, delta)) = scroll {
+                            let lost = if delta < 0 {
+                                Line((end + delta).max(first))..Line(end)
+                            } else if first > 0 || alt {
+                                Line(first)..Line((first + delta).min(end))
+                            } else {
+                                Line(0)..Line(0)
+                            };
+                            if !lost.is_empty()
+                                && self
+                                    .term
+                                    .selection
+                                    .as_ref()
+                                    .is_some_and(|s| s.intersects_range(lost))
+                            {
+                                self.term.selection = None;
+                            }
+                        }
+                    }
                     if matches!(effect, Effect::Clear) {
                         // ED 2 erases the page in both servers. Alacritty's
                         // default also pushes at least one row to history.
@@ -928,6 +979,46 @@ impl Screen {
                             .filter(|s| !s.intersects_range(Line(0)..));
                     } else {
                         self.parser.advance(&mut self.term, &chunk[n - 1..]);
+                    }
+                    if matches!(
+                        effect,
+                        Effect::Scroll(..) | Effect::Lines(..) | Effect::ReverseIndex
+                    ) {
+                        // A downward scroll drops the continuation of
+                        // the last surviving row at the bottom margin.
+                        let down = match effect {
+                            Effect::Scroll(n) => n < 0,
+                            Effect::Lines(n) => n < 0 && self.margins.contains(&before),
+                            _ => before == self.margins.start,
+                        };
+                        if down {
+                            let last = self.term.last_column();
+                            self.term.grid_mut()[Line(self.margins.end - 1)][last]
+                                .flags
+                                .remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+                        }
+                    }
+                    if matches!(effect, Effect::Erase)
+                        && self.term.grid()[point.line].line_length().0 == 0
+                    {
+                        self.term.grid_mut()[point.line][Column(0)]
+                            .flags
+                            .insert(VIRTUAL_BLANK);
+                    }
+                    if matches!(effect, Effect::Tab) {
+                        // Remember the actual tab expansion, even if a later
+                        // resize moves the tab across a soft wrap or tab stop.
+                        let grid = self.term.grid_mut();
+                        let end = grid.cursor.point;
+                        if end.line == point.line && grid[point].c == '\t' {
+                            for x in point.column.0 + 1..end.column.0 {
+                                let cell = &mut grid[point.line][Column(x)];
+                                if cell.c != ' ' {
+                                    break;
+                                }
+                                cell.flags.insert(VIRTUAL_BLANK);
+                            }
+                        }
                     }
                     self.placement_effect(effect, before, alt);
                 } else {
@@ -1400,10 +1491,62 @@ impl Screen {
                 .join("\n");
         }
         let (left, right) = columns.unwrap_or((0, self.size.cols - 1));
-        self.term.bounds_to_string(
-            Point::new(Line(start), Column(left.into())),
-            Point::new(Line(end), Column(self.copy_end(end, right))),
-        )
+        if start == end && left > right {
+            return String::new();
+        }
+        let mut text = String::new();
+        let mut tab = false;
+        let last = self.term.last_column();
+        for y in start..=end {
+            let row = &self.term.grid()[Line(y)];
+            let mut x = if y == start { usize::from(left) } else { 0 };
+            if x <= last.0 && row[Column(x)].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                x = x.saturating_sub(1);
+            }
+            let limit = if y == end {
+                usize::from(right) + 1
+            } else {
+                last.0 + 1
+            };
+            for cell in &row[..][x..limit.min(row.line_length().0).max(x)] {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                if tab && cell.flags.contains(VIRTUAL_BLANK) {
+                    continue;
+                }
+                tab = cell.c == '\t';
+                text.push(cell.c);
+                text.extend(cell.zerowidth().unwrap_or_default());
+            }
+            if y < end && !row[last].flags.contains(Flags::WRAPLINE) {
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push('\n');
+                tab = false;
+            }
+        }
+        // A run of spaces at a soft wrap can still be internal text.
+        // Only trim it if the rest of the logical line is also blank.
+        if text.ends_with(' ') {
+            for y in end..=max {
+                let row = &self.term.grid()[Line(y)];
+                let start = if y == end { usize::from(right) + 1 } else { 0 };
+                if row[..][start..]
+                    .iter()
+                    .any(|c| c.c != ' ' || c.zerowidth().is_some_and(|v| !v.is_empty()))
+                {
+                    return text;
+                }
+                if !row[last].flags.contains(Flags::WRAPLINE) {
+                    break;
+                }
+            }
+            text.truncate(text.trim_end_matches(' ').len());
+        }
+        text
     }
     pub fn line(&self, y: u16) -> String {
         let mut text = String::new();
@@ -1462,3 +1605,6 @@ fn default_color(index: usize) -> Rgb {
     };
     Rgb { r, g, b }
 }
+
+#[cfg(test)]
+mod copy_properties;

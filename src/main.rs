@@ -129,6 +129,33 @@ fn log_file() -> Result<File> {
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY_LAYER: AtomicBool = AtomicBool::new(false);
 static KEYBOARD: AtomicBool = AtomicBool::new(false);
+fn drain_until(timeout: Duration, mut done: impl FnMut(&[u8]) -> bool) -> bool {
+    let stdin = io::stdin();
+    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u16;
+        match poll(&mut fds, left.max(1)) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            Ok(1)
+                if fds[0]
+                    .revents()
+                    .is_some_and(|e| e.contains(PollFlags::POLLIN)) => {}
+            _ => break,
+        }
+        match nix::unistd::read(stdin.as_fd(), &mut buf) {
+            Err(nix::errno::Errno::EINTR) => continue,
+            Ok(0) | Err(_) => break,
+            Ok(n) if done(&buf[..n]) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
 struct Guard;
 impl Guard {
     fn enter() -> Result<Self> {
@@ -149,9 +176,6 @@ impl Guard {
         }
         let mut out = io::stdout();
         let _ = execute!(out, terminal::EndSynchronizedUpdate);
-        if KITTY_LAYER.swap(false, Ordering::SeqCst) {
-            let _ = corral::graphics::disable_layer(&mut out);
-        }
         if KEYBOARD.swap(false, Ordering::SeqCst) {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
@@ -159,26 +183,44 @@ impl Guard {
             out,
             DisableMouseCapture,
             DisableFocusChange,
-            DisableBracketedPaste,
+            DisableBracketedPaste
+        );
+        if KITTY_LAYER.swap(false, Ordering::SeqCst) {
+            let _ = corral::graphics::disable_layer(&mut out);
+        }
+        let _ = execute!(
+            out,
             ResetColor,
             ShapeCmd::DefaultUserShape,
             Show,
             LeaveAlternateScreen
         );
-        // The shell must not consume a Kitty key release already in flight.
-        // Keep raw mode until the tty has been quiet for one frame. Bound the
-        // drain even if a device keeps sending motion or key-repeat events.
-        let stdin = io::stdin();
-        let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-        let deadline = Instant::now() + Duration::from_millis(80);
-        while Instant::now() < deadline
-            && matches!(poll(&mut fds, 20u16), Ok(1))
-            && fds[0]
-                .revents()
-                .is_some_and(|f| f.contains(PollFlags::POLLIN))
-        {
-            if !matches!(stdin.lock().read(&mut [0;4096]),Ok(n) if n > 0) {
-                break;
+        // DSR is ordered after the mode resets. Keep reading in raw
+        // mode through the exact reply, including across split reads.
+        // A quiet interval cannot establish this ordering on a busy tty.
+        let mut matched = 0;
+        let status = b"\x1b[0n";
+        let acknowledged = out.write_all(b"\x1b[5n").and_then(|_| out.flush()).is_ok()
+            && drain_until(Duration::from_secs(2), |data| {
+                for &b in data {
+                    if b == status[matched] {
+                        matched += 1;
+                        if matched == status.len() {
+                            return true;
+                        }
+                    } else {
+                        matched = usize::from(b == status[0]);
+                    }
+                }
+                false
+            });
+        if !acknowledged {
+            // Unsupported query, hangup or unresponsive outer terminal.
+            // Flush pending reports and hand control back even if the
+            // terminal never replies. A still-later reply is possible.
+            // SAFETY: this only discards queued input on our controlling tty.
+            unsafe {
+                nix::libc::tcflush(nix::libc::STDIN_FILENO, nix::libc::TCIFLUSH);
             }
         }
         let _ = terminal::disable_raw_mode();
@@ -546,9 +588,9 @@ impl Backlog {
 fn enable_input(keyboard: bool) -> Result<()> {
     if keyboard {
         // Crossterm's bitflags omit REPORT_ASSOCIATED_TEXT (16).
+        KEYBOARD.store(true, Ordering::SeqCst);
         io::stdout().write_all(b"\x1b[>31u")?;
         io::stdout().flush()?;
-        KEYBOARD.store(true, Ordering::SeqCst);
     }
     execute!(
         io::stdout(),
@@ -691,6 +733,9 @@ async fn run() -> Result<()> {
     let mut last_frame = terminal::size()?;
     let mut buf = [0; 16384];
     app.enhanced_keyboard = keyboard;
+    use corral::input::Outer;
+    use crossterm::event::KeyEventKind;
+    let mut exit_key = None;
     let mut interval = time::interval(Duration::from_millis(16));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
@@ -723,7 +768,18 @@ async fn run() -> Result<()> {
                 let (cols,rows)=terminal::size()?;
                 if (cols, rows) != last_frame {app.input(Input::Resize(cols, rows));}
                 if !early.is_empty(){parser.push(&std::mem::take(&mut early),|event|app.outer(event))}
-                parser.push(&buf[..n],|event|app.outer(event));
+                parser.push(&buf[..n],|event|{
+                    if app.quit {
+                        if let Outer::Key(k)=event && k.kind==KeyEventKind::Release && exit_key==Some(k.number) {exit_key=None;}
+                        return;
+                    }
+                    let pressed=match &event {
+                        Outer::Key(k) if k.enhanced && k.kind==KeyEventKind::Press=>Some(k.number),
+                        _=>None,
+                    };
+                    app.outer(event);
+                    if app.quit {exit_key=pressed;}
+                });
             }
             _=resize.recv()=>{
                 app.cell=pixel_size();
@@ -809,6 +865,18 @@ async fn run() -> Result<()> {
     }
     painter.update(&mut io::stdout(), vec![])?;
     drop(input);
+    if let Some(number) = exit_key {
+        // Allow a normal key-up to arrive before leaving enhanced mode.
+        // Never make a held key (or synthetic input) block detaching.
+        drain_until(Duration::from_millis(250), |bytes| {
+            let mut released = false;
+            parser.push(bytes, |event| {
+                released |= matches!(event, Outer::Key(k)
+                    if k.kind == KeyEventKind::Release && k.number == number);
+            });
+            released
+        });
+    }
     Guard::restore();
     app.detach_all();
     drop(bus);

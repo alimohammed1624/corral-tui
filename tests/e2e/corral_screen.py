@@ -200,6 +200,7 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
                     hard_history, hard_screen = hard[:-h], hard[-h:]
             if continuations is None:
                 continuations = set()
+            first_continuation = None
             if dump[-h:] != screen:
                 # A wrap into a now-empty next row is represented by one
                 # full-width logical line. Find the exact screen suffix,
@@ -226,6 +227,7 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
                     # With ED1 the empty first row is the continuation of
                     # the last history row, so it has no text in the dump.
                     history = dump[: 1 - h]
+                    first_continuation = history[-1]
                     result = "core-wrap"
                 elif op == "region":
                     result = "screen-only"
@@ -236,6 +238,11 @@ def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_al
                     item for row in history for item in ([row, ""] if row in continuations else [row])
                 ]
                 result = "core-wrap"
+            if first_continuation is not None:
+                # This blank still belongs to the screen. Remember it
+                # for a subsequent shrink moving it into history. Seed
+                # 7103 verified it via observer paint and growing back.
+                continuations.add(first_continuation)
         screen += [""] * (h - len(screen))
     if tag == "H" and op == "blank-grow":
         # Upstream trims the two trailing blanks on attach. They reappear
