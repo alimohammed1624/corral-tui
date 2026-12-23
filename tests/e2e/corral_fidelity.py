@@ -482,6 +482,9 @@ sleep 10"""
                 t._x("keydown", key)
                 try:
                     if action in ("term", "usr"):
+                        # A press that kitty delivers after Corral has gone is
+                        # ordinary shell input, so signal only once it echoed.
+                        until(lambda: "$ a" in t.screen(), "held key echo")
                         os.kill(pid, signal.SIGTERM if action == "term" else signal.SIGUSR1)
                     time.sleep((0, 0.01, 0.055, 0.17, 0.33)[worker])
                 finally:
