@@ -345,6 +345,22 @@ mod tests {
     }
 
     #[test]
+    fn alternate_shrink_discards_the_cursor_row_but_resolves_pending_wrap() {
+        for (length, x) in [(23, 0), (24, 1), (25, 0)] {
+            let mut s = page(&format!(
+                "\x1b[?1049h{}\x1b7\x1b[6;1H#\x1b8",
+                "a".repeat(length)
+            ));
+            s.resize(Size::new(12, 3));
+            let cursor = s.cursor().unwrap();
+            assert_eq!((cursor.x, cursor.y), (x, 0), "{length}");
+            send(&mut s, "Z");
+            assert_eq!(s.line(0), if x == 1 { " Z" } else { "Z" });
+            assert_eq!(s.line(2), "#");
+        }
+    }
+
+    #[test]
     fn saved_cursor_in_padding_tracks_the_start_of_its_reflowed_row() {
         for (n, move_back, expected) in [
             (23, "", (13, 0)),      // padding after a wrapped row

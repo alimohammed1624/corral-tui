@@ -475,6 +475,7 @@ impl Screen {
             self.primary = Some(std::mem::replace(&mut self.graphics, images));
             self.term.swap_alt();
             let point = alternate.cursor.point;
+            let pending_wrap = alternate.cursor.input_needs_wrap;
             let last = (point.line.0 + 1..alternate.screen_lines() as i32)
                 .rev()
                 .find(|&n| alternate[Line(n)].line_length().0 > 0)
@@ -485,7 +486,10 @@ impl Screen {
             }
             alternate.resize(false, size.screen_lines(), size.columns());
             if point.line.0 < shift {
-                alternate.cursor.point = Point::default();
+                // Both servers home a cursor whose row was discarded,
+                // then advance past the last glyph if a wrap was pending.
+                alternate.cursor.point = Point::new(Line(0), Column(usize::from(pending_wrap)));
+                alternate.cursor.input_needs_wrap = false;
             } else {
                 alternate.cursor.point.line = Line(point.line.0 - shift);
             }

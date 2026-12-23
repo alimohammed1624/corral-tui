@@ -1804,7 +1804,10 @@ def nvim_case(s):
         return
     print("Neovim insert mode", flush=True)
     home = s.root / "HOME"
-    shutil.copyfile(HERE.parents[1] / "README.md", home / "notes")
+    # Short, wrapped and blank lines, enough to fill every window size below.
+    (home / "notes").write_text("Resize notes\n\n" + "".join(
+        f"{i} short\n\n{i} " + "a longer line that wraps in the narrower windows, " * 3 + "\n"
+        for i in range(40)))
     (home / "resize.vim").write_text("""set noswapfile
 autocmd VimResized * call writefile([printf('%dx%d', &columns, &lines)], expand('~/dimensions'))
 doautocmd VimResized
@@ -1813,7 +1816,7 @@ doautocmd VimResized
         with Terminal(s.corral("--backend", backend(tag)), cols=130, rows=38) as t:
             t.wait_for("HISTORYEND")
             paste(t, 'TERM=xterm-256color nvim -u NONE -i NONE -n -S "$HOME/resize.vim" "$HOME/notes"')
-            t.wait_for("Get started")
+            t.wait_for("Resize notes")
             t.key("shift+g", "o")
             t.type("NVIM-EDITED")
             t.wait_for("-- INSERT --")
