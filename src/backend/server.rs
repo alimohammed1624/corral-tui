@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::Result;
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 use tokio::time::{sleep, timeout};
 
 #[derive(Clone, Debug, Default)]
@@ -46,6 +46,7 @@ pub(super) async fn run(
             None => return Ok(()),
         }
     }
+    let mut requests = Requests::default();
     let mut offline = false;
     let mut delay = 1;
     loop {
@@ -61,6 +62,7 @@ pub(super) async fn run(
             }
         };
         let mut interrupted = false;
+        let mut uncertain = false;
         let error = match attempt {
             Ok(live) => {
                 // Commands still queued before Connected belong to the
@@ -73,9 +75,8 @@ pub(super) async fn run(
                 offline = false;
                 delay = 1;
                 tx.send(Event::Connection(Connection::Connected)).await?;
-                let mut requests = Requests::default();
                 let result = live.serve(&mut rx, &tx, &mut requests).await;
-                requests.interrupted(&tx).await?;
+                uncertain = requests.interrupted(&tx).await?;
                 if rx.is_closed() {
                     while let Some(req) = rx.recv().await {
                         reject(req, &tx).await?;
@@ -104,7 +105,9 @@ pub(super) async fn run(
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
                 )
             };
-            let reason = if matches!(error.downcast_ref::<corral_rex::Error>(),Some(corral_rex::Error::Io(e)) if missing(e))
+            let reason = if uncertain {
+                "Paste marker delivery is uncertain · retrying connection".into()
+            } else if matches!(error.downcast_ref::<corral_rex::Error>(),Some(corral_rex::Error::Io(e)) if missing(e))
                 || matches!(error.downcast_ref::<corral_herdr::Error>(),Some(corral_herdr::Error::Io(e)) if missing(e))
             {
                 "Server not running · retrying".into()
@@ -116,8 +119,13 @@ pub(super) async fn run(
             if interrupted {
                 // A completed write is not an acknowledgement that the
                 // program received it. Never replay ambiguous input or edits.
+                let warning = if uncertain {
+                    "paste marker delivery is uncertain · check pending input"
+                } else {
+                    "check pending input or edits before retrying"
+                };
                 tx.send(Event::Error(format!(
-                    "{} disconnected · check pending input or edits before retrying",
+                    "{} disconnected · {warning}",
                     driver.host().title
                 )))
                 .await?;
@@ -151,6 +159,9 @@ async fn reject(req: Request, tx: &Sender<Event>) -> Result<()> {
     if let Some(id) = attachment(&req) {
         tx.send(Event::Attached(id, Err("Connection interrupted".into())))
             .await?;
+    } else if let Request::Create(token, _) = req {
+        tx.send(Event::Created(token, Err("Connection interrupted".into())))
+            .await?;
     } else if !matches!(
         req,
         Request::List
@@ -159,6 +170,7 @@ async fn reject(req: Request, tx: &Sender<Event>) -> Result<()> {
             | Request::Visibility(_, None)
             | Request::Detach(_)
             | Request::FocusReport(..)
+            | Request::Seen(..)
             | Request::AutomaticInput(..)
     ) {
         tx.send(Event::Error(
@@ -228,26 +240,114 @@ pub(super) fn usable(size: Size) -> bool {
     size.cols >= 12 && size.rows >= 3
 }
 
-/// Debounce a continuous drag. Keep the pending request and deadline outside
-/// the future so incoming PTY output can cancel recv without losing the edit.
+struct Marker {
+    pane: Id,
+    open: bool,
+    written: bool,
+}
+
+/// Keep outcomes outside the cancellable actor future. A watchdog or a
+/// connection failure must not lose a token, attachment or confirmed write.
 #[derive(Default)]
 pub(super) struct Requests {
     attaching: Option<Id>,
+    replay: bool,
+    attached: HashSet<Id>,
+    stale: HashSet<Id>,
+    creating: Option<u64>,
+    marker: Option<Marker>,
     pending: Option<(Request, tokio::time::Instant)>,
     deferred: Option<Request>,
 }
 impl Requests {
     pub fn start(&mut self, req: &Request) {
         self.attaching = attachment(req);
+        self.replay = matches!(req, Request::Attach(..));
+        match req {
+            Request::Create(token, _) => self.creating = Some(*token),
+            Request::Detach(id) => {
+                // Evicting a hidden stream does not clear the UI's stale flag.
+                // Only a new paint can do that.
+                self.attached.remove(id);
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn created(&mut self, tx: &Sender<Event>, result: Result<Id>) -> Result<()> {
+        let token = self.creating.expect("creation started");
+        tx.send(Event::Created(token, result.map_err(|e| e.to_string())))
+            .await?;
+        self.creating = None;
+        Ok(())
+    }
+
+    pub async fn freeze(&mut self, tx: &Sender<Event>, id: &Id, reason: String) -> Result<()> {
+        tx.send(Event::Stale(id.clone(), Some(reason))).await?;
+        self.stale.insert(id.clone());
+        Ok(())
+    }
+
+    pub async fn resume(&mut self, tx: &Sender<Event>, id: &Id) -> Result<()> {
+        if self.stale.contains(id) {
+            tx.send(Event::Stale(id.clone(), None)).await?;
+            self.stale.remove(id);
+        }
+        Ok(())
+    }
+
+    // Arm only immediately before an actual typed write, after all preflight
+    // checks and size claims. Keep the outcome across watchdog cancellation.
+    pub fn writing(&mut self, id: &Id, bytes: &[u8]) {
+        let open = match bytes {
+            b"\x1b[200~" => true,
+            b"\x1b[201~" => false,
+            _ => return,
+        };
+        self.marker = Some(Marker {
+            pane: id.clone(),
+            open,
+            written: false,
+        });
+    }
+
+    async fn acknowledge(&mut self, tx: &Sender<Event>) -> Result<()> {
+        if let Some(marker) = &mut self.marker {
+            marker.written = true;
+            tx.send(Event::PasteBoundary(marker.pane.clone(), marker.open))
+                .await?;
+            self.marker = None;
+        }
+        Ok(())
     }
 
     pub async fn finish(&mut self, tx: &Sender<Event>, result: Result<()>) -> Result<()> {
-        if let Some(id) = &self.attaching {
-            tx.send(Event::Attached(
-                id.clone(),
-                result.map_err(|e| e.to_string()),
-            ))
-            .await?;
+        if self.marker.is_some() {
+            match &result {
+                Ok(()) => self.acknowledge(tx).await?,
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<corral_rex::Error>(),
+                        Some(corral_rex::Error::Timeout | corral_rex::Error::Disconnected)
+                    ) || matches!(
+                        e.downcast_ref::<corral_herdr::Error>(),
+                        Some(corral_herdr::Error::Timeout | corral_herdr::Error::Disconnected)
+                    ) =>
+                {
+                    return result;
+                }
+                Err(_) => self.marker = None,
+            }
+        }
+        if let Some(id) = self.attaching.clone() {
+            if result.is_ok() && !id.exited {
+                self.attached.insert(id.clone());
+                if self.replay {
+                    self.resume(tx, &id).await?;
+                }
+            }
+            tx.send(Event::Attached(id, result.map_err(|e| e.to_string())))
+                .await?;
             self.attaching = None;
         } else if let Err(e) = result {
             tx.send(Event::Error(e.to_string())).await?;
@@ -255,7 +355,15 @@ impl Requests {
         Ok(())
     }
 
-    async fn interrupted(&mut self, tx: &Sender<Event>) -> Result<()> {
+    async fn interrupted(&mut self, tx: &Sender<Event>) -> Result<bool> {
+        if self.marker.as_ref().is_some_and(|m| m.written) {
+            self.acknowledge(tx).await?;
+        }
+        let uncertain = self.marker.take().is_some();
+        if self.creating.is_some() {
+            self.created(tx, Err(anyhow::anyhow!("Connection interrupted")))
+                .await?;
+        }
         if self.attaching.is_some() {
             self.finish(tx, Err(anyhow::anyhow!("Connection interrupted")))
                 .await?;
@@ -266,9 +374,19 @@ impl Requests {
         {
             reject(req, tx).await?;
         }
-        Ok(())
+        // Keep only the previous generation's streams until their replacement
+        // paint arrives. The UI may discard cached streams on disconnect.
+        self.stale.retain(|id| self.attached.contains(id));
+        for id in std::mem::take(&mut self.attached) {
+            if !self.stale.contains(&id) {
+                self.freeze(tx, &id, "Connection interrupted".into())
+                    .await?;
+            }
+        }
+        Ok(uncertain)
     }
 
+    /// Debounce drags without losing a pending edit to incoming PTY output.
     pub async fn recv(&mut self, rx: &mut Receiver<Request>) -> Option<Request> {
         loop {
             let request = if let Some(req) = self.deferred.take() {
@@ -339,8 +457,101 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(events.recv().await,Some(Event::Attached(i,Err(_))) if i==id));
         }
+        assert!(matches!(events.recv().await, Some(Event::Stale(i, Some(_))) if i==id));
         assert!(matches!(events.recv().await, Some(Event::Error(_))));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn creation_outcomes_cover_in_flight_deferred_and_offline_requests() {
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let mut requests = Requests::default();
+        let create = |token| Request::Create(token, Creation::Session);
+        let pane = Id::new("server", "returned");
+        requests.start(&create(1));
+        requests.created(&tx, Ok(pane.clone())).await.unwrap();
+        requests.start(&create(2));
+        requests
+            .created(&tx, Err(anyhow::anyhow!("rejected")))
+            .await
+            .unwrap();
+        requests.start(&create(3));
+        requests.deferred = Some(create(4));
+        requests.interrupted(&tx).await.unwrap();
+        requests.interrupted(&tx).await.unwrap();
+        reject(create(5), &tx).await.unwrap();
+        assert!(matches!(events.try_recv(),Ok(Event::Created(1, Ok(id))) if id == pane));
+        for token in 2..=5 {
+            assert!(matches!(events.try_recv(),Ok(Event::Created(n, Err(_))) if n == token));
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_isolated_markers_are_acknowledged_before_disconnect() {
+        let (tx, mut events) = tokio::sync::mpsc::channel(1);
+        let mut requests = Requests::default();
+        let id = Id::new("server", "pane");
+        let open = b"\x1b[200~";
+        let close = b"\x1b[201~";
+        requests.writing(&id, b"\x1b[200~x");
+        requests.finish(&tx, Ok(())).await.unwrap();
+        assert!(events.try_recv().is_err());
+        requests.writing(&id, open);
+        requests
+            .finish(&tx, Err(corral_rex::Error::Busy.into()))
+            .await
+            .unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Error(_))));
+        assert!(!requests.interrupted(&tx).await.unwrap());
+        requests.writing(&id, open);
+        requests.finish(&tx, Ok(())).await.unwrap();
+        requests.writing(&id, close);
+        // Simulate the watchdog firing while the UI's event queue is full.
+        assert!(
+            timeout(Duration::from_millis(10), requests.finish(&tx, Ok(())))
+                .await
+                .is_err()
+        );
+        assert!(matches!(events.try_recv(),Ok(Event::PasteBoundary(i,true)) if i==id));
+        assert!(!requests.interrupted(&tx).await.unwrap());
+        assert!(matches!(events.try_recv(),Ok(Event::PasteBoundary(i,false)) if i==id));
+        requests.writing(&id, open);
+        assert!(
+            requests
+                .finish(&tx, Err(corral_rex::Error::Timeout.into()))
+                .await
+                .is_err()
+        );
+        assert!(requests.interrupted(&tx).await.unwrap());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_visibility_cannot_thaw_an_interrupted_stream() {
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        let mut requests = Requests::default();
+        let id = Id::new("server", "pane");
+        let size = Size::new(80, 24);
+        requests
+            .freeze(&tx, &id, "data socket".into())
+            .await
+            .unwrap();
+        requests.start(&Request::Visibility(id.clone(), Some(size)));
+        requests.finish(&tx, Ok(())).await.unwrap();
+        assert!(matches!(events.try_recv(), Ok(Event::Stale(_, Some(_)))));
+        assert!(matches!(events.try_recv(), Ok(Event::Attached(_, Ok(())))));
+        assert!(events.try_recv().is_err());
+        requests.start(&Request::Detach(id.clone()));
+        requests.start(&Request::Attach(id.clone(), size));
+        bytes(&tx, &id, b"snapshot".to_vec(), true).await.unwrap();
+        requests.finish(&tx, Ok(())).await.unwrap();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Terminal(_, Output::Replay(_)))
+        ));
+        assert!(matches!(events.try_recv(), Ok(Event::Stale(_, None))));
+        assert!(matches!(events.try_recv(), Ok(Event::Attached(_, Ok(())))));
     }
 
     #[tokio::test]
@@ -355,7 +566,12 @@ mod tests {
             requests.recv(&mut rx).await,
             Some(Request::Divider(_, 49))
         ));
-        for req in [drag(55), drag(60), Request::CreateSession, drag(70)] {
+        for req in [
+            drag(55),
+            drag(60),
+            Request::Create(1, Creation::Session),
+            drag(70),
+        ] {
             tx.send(req).await.unwrap();
         }
         drop(tx);
@@ -365,7 +581,7 @@ mod tests {
         ));
         assert!(matches!(
             requests.recv(&mut rx).await,
-            Some(Request::CreateSession)
+            Some(Request::Create(1, Creation::Session))
         ));
         assert!(matches!(
             requests.recv(&mut rx).await,

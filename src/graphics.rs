@@ -21,15 +21,22 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 const LIMIT: usize = 16 * 1024 * 1024;
 // icat emits 128 KiB of payload per chunk in addition to its control header.
 const MAX_APC: usize = 128 * 1024 + 4096;
+const LAYER_ID: u32 = 0x42ffff;
 static NEXT: AtomicU32 = AtomicU32::new(0x430000);
 fn next() -> u32 {
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Keep both the layer reservation and Kitty's auto-id unavailable
+        // to pane images and placements, even after counter wrap.
+        if !matches!(id, 0 | LAYER_ID) {
+            return id;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -340,16 +347,46 @@ impl Graphics {
                 if id == 0 {
                     id = next()
                 }
-                let used: usize = self
+                let mut used: usize = self
                     .images
                     .iter()
                     .filter(|(k, _)| **k != id)
                     .map(|(_, i)| i.bytes.len())
                     .sum();
-                if used + image.bytes.len() > LIMIT
+                // Preserve explicit IDs for later a=p as long as possible.
+                // Evict unplaced images before scrollback, then the oldest
+                // visible image. Never reject the newest valid transmission.
+                while used + image.bytes.len() > LIMIT
                     || self.images.len() >= 128 && !self.images.contains_key(&id)
                 {
-                    return Err("ENOSPC:image budget exhausted");
+                    let victim = self
+                        .images
+                        .iter()
+                        .filter(|(k, _)| **k != id)
+                        .min_by_key(|(k, img)| {
+                            let priority = self
+                                .placements
+                                .iter()
+                                .filter(|p| p.image == **k)
+                                .map(|p| {
+                                    if p.virtual_image
+                                        || (p.alt == alt
+                                            && p.y + p.visible.end > 0
+                                            && p.y + p.visible.start < i32::from(size.rows))
+                                    {
+                                        2
+                                    } else {
+                                        1
+                                    }
+                                })
+                                .max()
+                                .unwrap_or(0);
+                            (priority, img.outer)
+                        })
+                        .map(|(k, _)| *k)
+                        .ok_or("ENOSPC:image budget exhausted")?;
+                    used -= self.images.remove(&victim).unwrap().bytes.len();
+                    self.placements.retain(|p| p.image != victim);
                 }
                 self.placements.retain(|q| q.image != id);
                 self.images.insert(id, Arc::new(image));
@@ -440,13 +477,37 @@ impl Graphics {
         response
     }
 
+    pub(crate) fn has_placements(&self) -> bool {
+        !self.placements.is_empty()
+    }
+    fn release_unplaced(&mut self, removed: HashSet<u32>) {
+        // A transmit-only image may still be placed by a subsequent command.
+        // A page clear releases images whose last placement it removed.
+        self.images.retain(|id, _| {
+            !removed.contains(id) || self.placements.iter().any(|p| p.image == *id)
+        });
+    }
     pub fn clear_screen(&mut self, alt: bool) {
-        self.placements
-            .retain(|p| p.alt != alt || (!alt && !p.virtual_image && p.y + p.visible.end <= 0));
+        let mut removed = HashSet::new();
+        self.placements.retain(|p| {
+            let keep = p.alt != alt || (!alt && !p.virtual_image && p.y + p.visible.end <= 0);
+            if !keep {
+                removed.insert(p.image);
+            }
+            keep
+        });
+        self.release_unplaced(removed);
     }
     pub fn clear_history(&mut self) {
-        self.placements
-            .retain(|p| p.virtual_image || p.y + p.visible.end > 0);
+        let mut removed = HashSet::new();
+        self.placements.retain(|p| {
+            let keep = p.virtual_image || p.y + p.visible.end > 0;
+            if !keep {
+                removed.insert(p.image);
+            }
+            keep
+        });
+        self.release_unplaced(removed);
     }
     /// Scroll images completely inside the page margins. Crossing images stay
     /// fixed, and clipped rows may not reappear on a later reverse index.
@@ -570,22 +631,32 @@ impl Graphics {
     }
 }
 
+// Kitty 0.48.2 selects its layered shader using the *previous* frame's
+// visible reference counts (prepare_to_render_os_window checks before
+// grman_update_layers). Going from zero to one can leave acknowledged
+// images invisible until another redraw. Reserve one transparent pixel in
+// Corral's alternate screen, independently of every pane's image lifetime.
+// Remove this workaround when Kitty checks the updated counts.
+pub fn enable_layer(out: &mut impl Write) -> std::io::Result<()> {
+    // DECSC/DECRC keep even the pending-wrap state of the real cursor.
+    write!(
+        out,
+        "\x1b7\x1b[H\x1b_Ga=T,i={LAYER_ID},p=1,s=1,v=1,f=32,C=1,q=2;AAAAAA==\x1b\\\x1b8"
+    )?;
+    out.flush()
+}
+pub fn disable_layer(out: &mut impl Write) -> std::io::Result<()> {
+    write!(out, "\x1b_Ga=d,d=I,i={LAYER_ID},q=2\x1b\\")?;
+    out.flush()
+}
+
 #[derive(Default)]
 pub struct Painter {
     last: Vec<Draw>,
-    refresh: Option<Instant>,
-    retry_once_more: bool,
 }
 impl Painter {
-    /// Refresh placements after a busy terminal has consumed an upload.
-    /// Keep the same placement IDs alive throughout the retry.
-    pub fn refresh_due(&self) -> bool {
-        self.refresh.is_some_and(|at| Instant::now() >= at)
-    }
-
     pub fn update(&mut self, out: &mut impl Write, draws: Vec<Draw>) -> std::io::Result<()> {
-        if !self.refresh_due()
-            && self.last.len() == draws.len()
+        if self.last.len() == draws.len()
             && self.last.iter().zip(&draws).all(|(a, b)| {
                 a.placement == b.placement
                     && a.area == b.area
@@ -598,11 +669,6 @@ impl Painter {
         }
         let mut uploaded: HashSet<_> = self.last.iter().map(Draw::image_id).collect();
         let wanted: HashSet<_> = draws.iter().map(Draw::image_id).collect();
-        let retry = self.refresh_due();
-        if retry || wanted.is_empty() {
-            self.refresh = None;
-        }
-        let transmitting = !wanted.is_subset(&uploaded);
         write!(out, "\x1b7")?;
         // A place with an existing (image, placement) pair is an update.
         // Deleting all placements first introduced a blank frame and could
@@ -663,19 +729,6 @@ impl Painter {
         write!(out, "\x1b8")?;
         self.last = draws;
         out.flush()?;
-        // Writing a large upload to a busy tty can take longer than the
-        // whole refresh interval. Count from delivery of the last chunk.
-        // A new tab can arrive on the previous frame's retry tick. New
-        // uploads still need their own retry in that case.
-        if transmitting {
-            self.refresh = Some(Instant::now() + Duration::from_millis(60));
-            self.retry_once_more = true;
-        } else if retry && !wanted.is_empty() && self.retry_once_more {
-            // Under load the first retry may be parsed in the same render
-            // cycle as the upload. One final placement-only update suffices.
-            self.refresh = Some(Instant::now() + Duration::from_millis(280));
-            self.retry_once_more = false;
-        }
         Ok(())
     }
 }

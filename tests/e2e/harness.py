@@ -161,6 +161,63 @@ class Terminal:
         self._wait(stable, "waiting for stable pixels", timeout)
 
 
+def wait_for_pixels(terminal, path, expected, timeout=2):
+    """Wait for solid RGB rectangles and no stray copies. Empty lists require absence.
+
+    Observe the private X display without sending input or querying Kitty. On a
+    cold software-rendered display the first image took up to 0.76 s under
+    load. The two-second budget includes screenshot capture and conversion.
+    """
+    if not expected:
+        raise ValueError("specify at least one colour")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    deadline = start + timeout
+    matched = None
+    problems = "no complete capture"
+    while True:
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            png = terminal._png(timeout=remaining)
+            width, height = struct.unpack(">II", png[16:24])
+            pixels = subprocess.check_output(["convert", "png:-", "-depth", "8", "rgb:-"],
+                                             input=png, timeout=max(.001, deadline - time.monotonic()))
+        except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            raise AssertionError(f"{path} exceeded {timeout}s, last sample: {problems}") from exc
+        path.write_bytes(png)
+        problems = []
+        for label, boxes in expected.items():
+            color = bytes.fromhex(label.removeprefix("#"))
+            if len(color) != 3:
+                raise ValueError("expected an RGB colour")
+            # An RGB sequence spanning two adjacent pixels does not count.
+            count = 0
+            at = pixels.find(color)
+            while at != -1:
+                count += at % 3 == 0
+                at = pixels.find(color, at + 1)
+            area = sum((r-l)*(b-a) for l, a, r, b in boxes)
+            if count != area or any(
+                    not (0 <= l < r <= width and 0 <= a < b <= height)
+                    or pixels[3*(y*width+l):3*(y*width+r)] != color*(r-l)
+                    for l, a, r, b in boxes for y in range(a, b)):
+                problems.append((label, count, area, boxes))
+        now = time.monotonic()
+        if now > deadline or matched is not None and problems:
+            raise AssertionError(f"{path} after {now-start:.3f}s: {problems}")
+        if not problems:
+            if matched is None:
+                matched = now
+                print(f"{path.stem} pixels after {matched-start:.3f}s", flush=True)
+            # When checking deletion, observe subsequent frames too. An
+            # image that reappears is a failure even if it vanishes again.
+            if all(expected.values()) or now - matched >= .22:
+                return path
+
+
 def _pixels(path, color, tolerance, region):
     png = Path(path).read_bytes()
     width, height = struct.unpack(">II", png[16:24])

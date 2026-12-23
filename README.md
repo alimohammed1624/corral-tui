@@ -75,14 +75,21 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
   follows the cursor. Rex keeps its grid until you focus a pane or type in it.
   Older herdr-core versions lack an ownership flag. When the grid already
   matches on attach, Corral waits for focus or typing before resizing it.
+- Like herdr-app, Corral marks every visible agent in the focused window as
+  seen, including sibling panes. It leaves hidden and covered panes unread.
+  Without focus reports, Corral assumes the window is focused.
 - herdr-core shares the desktop layout. Focus stays local. Closing the last
   block removes its tab and keeps the space. Exited tabs remain closable.
-  Unplaced terminals are listed separately. Stacks appear side by side.
+  Unplaced terminals are listed separately. Corral shows stacked panes and
+  Rex layers side by side. Only real split dividers can be dragged.
   Close prompts count hidden desktop items in a tab or space. Unknown
   blocks stay untouched. Edits elsewhere work, but Corral refuses to remove
   or move an unknown block. An unreadable layout leaves the last good view
   with a warning.
-- After attaching to a herdr-core pane whose history ends in blank lines,
+- If a pane loses its output stream, Corral marks it stale and blocks input.
+  Rex tries to resume the stream. Use `Ctrl-b R` to reconnect manually.
+- Older herdr-core scrollback can keep its original line breaks after a resize.
+  After attaching to a herdr-core pane whose history ends in blank lines,
   enlarging it can shift the screen until you press `Ctrl-b R`.
 - Corral sends outer terminal colours to herdr-core as display facts and to
   Rex through `set_theme`. The servers answer OSC 10, 11 and 12 using the
@@ -95,7 +102,7 @@ messages to `$XDG_STATE_HOME/corral/corral.log`.
   change a window after the final check.
 - Kitty displays live inline PNG, RGB(A) and Unicode placeholder graphics.
   Images survive tab switches while cached. **herdr-core never replays
-  images** after eviction or reconnect. Rex restores visible pinned RGB(A)
+  images** after eviction or reconnect. Rex restores pinned RGB(A)
   images, omitting virtual placements and animation. Scrollback is limited
   to 5,000 lines.
 - `kitten icat FILE` works as usual on Rex. herdr-core reports no pixel size
@@ -109,5 +116,8 @@ Run `cargo test --workspace` for Rust tests. After a debug build,
 real kitty. See [harness requirements](tests/e2e/README.md).
 Add `--ssh` to include a throwaway loopback SSH server as an ordinary user.
 Run the same script with `--regressions` for close conflicts, sizing,
-input ordering, focus and frozen connections. `corral_graphics.py` and
-`corral_fidelity.py` in the same folder cover images, input and exit.
+input ordering, agent status, focus, interrupted streams and frozen
+connections. In the same folder, `corral_graphics.py` covers images,
+`corral_fidelity.py` input and exit, `corral_keys.py` keyboard encoding,
+`corral_routing.py` where new input goes, and `corral_screen.py` compares
+Corral's screen with each server's own copy.

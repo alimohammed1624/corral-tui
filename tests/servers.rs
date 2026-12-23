@@ -75,3 +75,83 @@ fn only_visible_panes_attach_and_queries_are_never_keystrokes() {
         [(0,Request::Visibility(old,None)),(0,Request::Attach(new,_)),(0,Request::Focus(id))]
         if old==&first && new==&second && id==&second));
 }
+
+#[test]
+fn only_presented_live_turns_are_seen_once() {
+    let mut app = App::new(
+        vec![Host {
+            id: "h".into(),
+            title: "core".into(),
+            capabilities: Capabilities::all(),
+        }],
+        'b',
+        0,
+    );
+    let mut terminal = Terminal::new(TestBackend::new(60, 15)).unwrap();
+    let mut draw = |app: &mut App| {
+        terminal.draw(|f| app.draw(f)).unwrap();
+        std::mem::take(&mut app.outbox)
+            .into_iter()
+            .filter_map(|(_, request)| match request {
+                Request::Seen(id, turn) => Some((id, turn)),
+                Request::Attach(..) | Request::Detach(..) => None,
+                other => panic!("unexpected action {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut id = Id::new("h", 0);
+    id.incarnation = Some((1, Some(2)));
+    let tree_with = |id: &Id| {
+        let Event::Tree(mut sessions) = tree("h") else {
+            unreachable!()
+        };
+        let Layout::Leaf(ref mut pane) = sessions[0].tabs[0].root else {
+            unreachable!()
+        };
+        pane.id = id.clone();
+        pane.status = Agent::Done;
+        Event::Tree(sessions)
+    };
+    let turns = |n| Event::AgentTurns([(id.clone(), n), (Id::new("h", 1), n)].into());
+    app.event(0, Event::Connection(Connection::Connected));
+    app.event(0, tree_with(&id));
+    app.event(0, turns(1));
+    assert!(draw(&mut app).is_empty());
+    app.event(
+        0,
+        Event::Terminal(id.clone(), Output::Live(b"\x1b[?2026hfirst".to_vec())),
+    );
+    app.event(0, Event::Attached(id.clone(), Ok(())));
+    assert!(draw(&mut app).is_empty());
+    app.event(
+        0,
+        Event::Terminal(id.clone(), Output::Live(b"last\x1b[?2026l".to_vec())),
+    );
+    assert_eq!(draw(&mut app), [(id.clone(), 1)]);
+    app.event(0, tree_with(&id));
+    app.event(0, turns(1));
+    assert!(draw(&mut app).is_empty());
+    app.event(0, Event::Stale(id.clone(), Some("interrupted".into())));
+    app.event(0, turns(2));
+    assert!(draw(&mut app).is_empty());
+    app.input(Input::FocusLost);
+    app.event(0, Event::Stale(id.clone(), None));
+    assert!(draw(&mut app).is_empty());
+    app.input(Input::FocusGained);
+    assert_eq!(draw(&mut app), [(id.clone(), 2)]);
+    let mut replacement = id.clone();
+    replacement.incarnation = Some((1, Some(3)));
+    app.event(0, tree_with(&replacement));
+    app.event(0, turns(3));
+    assert!(draw(&mut app).is_empty());
+    app.event(0, Event::Attached(replacement.clone(), Ok(())));
+    assert!(draw(&mut app).is_empty());
+    replacement.exited = true;
+    replacement.incarnation = None;
+    app.event(0, tree_with(&replacement));
+    app.event(0, Event::AgentTurns([(replacement, 4)].into()));
+    assert!(draw(&mut app).is_empty());
+    app.event(0, Event::Connection(Connection::Reconnecting));
+    app.event(0, turns(5));
+    assert!(draw(&mut app).is_empty());
+}

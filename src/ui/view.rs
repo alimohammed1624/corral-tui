@@ -9,10 +9,55 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-fn line(f: &mut Frame, r: Rect, text: &str, style: Style) {
-    if !r.is_empty() {
-        f.buffer_mut()
-            .set_stringn(r.x, r.y, clean(text), r.width as usize, style);
+// Evaluate only Corral's own labels and borders. The same contrast
+// ratio holds when the terminal reverses a selection's two colours.
+fn luminance(rgb: [u8; 3]) -> f64 {
+    let [r, g, b] = rgb.map(|v| {
+        let v = f64::from(v) / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+impl App {
+    fn label_style(&self, style: Style) -> Style {
+        let Some(bg) = self.palette.rgb(257).map(luminance) else {
+            return style;
+        };
+        let index = match style.fg {
+            Some(Color::Cyan) => 6,
+            Some(Color::Yellow) => 3,
+            Some(Color::Green) => 2,
+            Some(Color::DarkGray) => 8,
+            _ => 256,
+        };
+        let readable = |rgb: &[u8; 3]| {
+            let fg = luminance(*rgb);
+            (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5
+        };
+        // Prefer the role's own colour, then its bright/dark counterpart,
+        // then the configured text colour. An explicit RGB also avoids
+        // terminals that silently map bold indexed colours to a brighter slot.
+        let [r, g, b] = [index, index ^ 8, 256, 0, 15]
+            .into_iter()
+            .filter_map(|i| self.palette.rgb(i))
+            .find(readable)
+            .unwrap_or_else(|| if readable(&[0; 3]) { [0; 3] } else { [255; 3] });
+        style.fg(Color::Rgb(r, g, b))
+    }
+    fn line(&self, f: &mut Frame, r: Rect, text: &str, style: Style) {
+        if !r.is_empty() {
+            f.buffer_mut().set_stringn(
+                r.x,
+                r.y,
+                clean(text),
+                r.width as usize,
+                self.label_style(style),
+            );
+        }
     }
 }
 fn tail(text: &str, width: usize) -> &str {
@@ -31,12 +76,14 @@ fn accent() -> Style {
 fn muted() -> Style {
     Style::default().dark_gray()
 }
-fn border(f: &mut Frame, area: Rect, title: &str, focused: bool) {
-    let style = if focused { accent() } else { muted() };
-    let block = Block::bordered()
-        .border_style(style)
-        .title(format!(" {} ", clean(title)).set_style(style));
-    f.render_widget(block, area);
+impl App {
+    fn border(&self, f: &mut Frame, area: Rect, title: &str, focused: bool) {
+        let style = self.label_style(if focused { accent() } else { muted() });
+        let block = Block::bordered()
+            .border_style(style)
+            .title(format!(" {} ", clean(title)).set_style(style));
+        f.render_widget(block, area);
+    }
 }
 fn inner(area: Rect) -> Rect {
     area.inner(Margin::new(1, 1))
@@ -67,10 +114,41 @@ fn viewport_size(rect: Rect, cell: (u16, u16)) -> Size {
 }
 impl App {
     fn sync_panes(&mut self) {
+        // A key can be followed by navigation in the same tty read. Pin
+        // its stream until the initial paint, even if never drawn. These
+        // short-lived attachments never send a focus request.
+        for id in self.route.outstanding() {
+            if self.tiles.panes.iter().any(|(key, _)| key == id) {
+                continue;
+            }
+            let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend) else {
+                continue;
+            };
+            if self.hidden.contains(id) {
+                self.hidden.retain(|other| other != id);
+                self.outbox
+                    .push((i, Request::Visibility(id.clone(), Some(self.attached[id]))));
+            } else if !self.attached.contains_key(id) {
+                let size = self
+                    .focus
+                    .as_ref()
+                    .and_then(|focus| self.attached.get(focus))
+                    .copied()
+                    .unwrap_or_else(|| Size::new(80, 24));
+                self.attached.insert(id.clone(), size);
+                self.screens
+                    .insert(id.clone(), Screen::with_palette(size, self.palette.clone()));
+                self.outbox.push((i, Request::Attach(id.clone(), size)));
+            } else {
+                continue;
+            }
+            *self.opening.entry(id.clone()).or_default() += 1;
+        }
         // Keep only recently seen streams warm. Some servers cannot replay
         // graphics. Hidden streams relinquish size ownership immediately.
         for id in self.attached.keys() {
             if !self.hidden.contains(id)
+                && !self.route.pinned(id)
                 && !self.tiles.panes.iter().any(|(key, _)| key == id)
                 && let Some(i) = self.servers.iter().position(|s| s.host.id == id.backend)
             {
@@ -127,7 +205,10 @@ impl App {
                 self.attached.insert(id.clone(), size);
                 self.outbox.push((i, Request::Attach(id.clone(), size)));
             }
-            if self.pending_focus.as_ref() == Some(id) && s.allows(id, Cap::FOCUS) {
+            if self.pending_focus.as_ref() == Some(id)
+                && s.allows(id, Cap::FOCUS)
+                && !self.input_blocked(id)
+            {
                 self.pending_focus = None;
                 self.outbox.push((i, Request::Focus(id.clone())));
                 if self.screens[id].modes().focus {
@@ -151,7 +232,8 @@ impl App {
         self.tiles = Tiles::default();
         if area.width < 12 || area.height < 5 {
             self.sync_panes();
-            line(f, area, "Too small · enlarge terminal", accent());
+            self.looked.clear();
+            self.line(f, area, "Too small · enlarge terminal", accent());
             return;
         }
         let width = if self.hide_sidebar || area.width < 56 {
@@ -188,11 +270,11 @@ impl App {
                     _ => "No sessions".into(),
                 },
             };
-            border(f, body, "corral", true);
-            line(f, inner(body), &info, Style::default());
+            self.border(f, body, "corral", true);
+            self.line(f, inner(body), &info, Style::default());
             if body.height > 3 {
                 self.quit_hint = self.can_quit_empty() && body.width >= 11;
-                line(
+                self.line(
                     f,
                     Rect::new(body.x + 1, body.y + 2, body.width - 2, 1),
                     if self.quit_hint {
@@ -219,7 +301,49 @@ impl App {
         if let Some(c) = self.cursor {
             f.set_cursor_position((c.x, c.y))
         }
+        self.mark_seen();
     }
+
+    // Match herdr-app: all visible siblings count. The main loop flushes
+    // these requests only after the frame has been successfully presented.
+    fn mark_seen(&mut self) {
+        if !self.foreground || !matches!(self.overlay, Overlay::None) {
+            self.looked.clear();
+            return;
+        }
+        self.looked
+            .retain(|id, _| self.tiles.panes.iter().any(|(key, _)| key == id));
+        let Some(server) = self.servers.get(self.active) else {
+            return;
+        };
+        if !server.loaded || !matches!(server.connection, Connection::Connected) {
+            return;
+        }
+        for (id, rect) in &self.tiles.panes {
+            let Some(&turn) = server.turns.get(id) else {
+                continue;
+            };
+            if id.exited
+                || inner(*rect).is_empty()
+                || !self.ready.contains(id)
+                || self.opening.contains_key(id)
+                || self.failed.contains_key(id)
+                || self.route.stale.contains_key(id)
+                || self.hidden.contains(id)
+                || !self
+                    .screens
+                    .get(id)
+                    .is_some_and(|s| s.offset() == 0 && !s.paint_pending())
+                || self.looked.get(id) == Some(&turn)
+            {
+                continue;
+            }
+            self.looked.insert(id.clone(), turn);
+            self.outbox
+                .push((self.active, Request::Seen(id.clone(), turn)));
+        }
+    }
+
     fn tree(&mut self, f: &mut Frame, width: u16) {
         let mut lines = vec![];
         let mut selected = 0;
@@ -264,8 +388,11 @@ impl App {
                                     "bash" | "zsh" | "fish" | "sh" | "shell"
                                 ))
                     };
-                    let alert =
-                        |p: &Pane| p.attention || self.screens.get(&p.id).is_some_and(|s| s.bell);
+                    let alert = |p: &Pane| {
+                        self.route.stale.contains_key(&p.id)
+                            || p.attention
+                            || self.screens.get(&p.id).is_some_and(|s| s.bell)
+                    };
                     let compact = panes.len() == 1
                         && plain(panes[0])
                         && !alert(panes[0])
@@ -296,7 +423,9 @@ impl App {
                         if focused {
                             selected = lines.len()
                         }
-                        let (state, color) = if plain(p) {
+                        let (state, color) = if self.route.stale.contains_key(&p.id) {
+                            ("stale", Color::Yellow)
+                        } else if plain(p) {
                             ("", Color::Reset)
                         } else {
                             agent(p.status)
@@ -345,7 +474,7 @@ impl App {
         }
         self.tree_start = self.tree_start.min(last);
         let start = self.tree_start;
-        line(f, Rect::new(0, 0, width, 1), "  corral", accent());
+        self.line(f, Rect::new(0, 0, width, 1), "  corral", accent());
         // Scrolling is independent of focus. Pin an offscreen selection
         // at the nearer edge so even the first and last item can stay active.
         for n in 0..height.min(lines.len()) {
@@ -357,7 +486,7 @@ impl App {
                 };
             let (name, style, i, id) = &lines[index];
             let r = Rect::new(0, 1 + n as u16, width.saturating_sub(1), 1);
-            line(f, r, name, *style);
+            self.line(f, r, name, *style);
             self.links.push((r, *i, id.clone()));
         }
     }
@@ -388,7 +517,7 @@ impl App {
                 break;
             }
             let r = Rect::new(x, 0, width(&title).min(bar.right() - x), 1);
-            line(
+            self.line(
                 f,
                 r,
                 &title,
@@ -427,7 +556,12 @@ impl App {
             if s.offset() != 0 {
                 name = format!("↑{} {name}", s.offset())
             }
-            border(f, *rect, &name, focused);
+            if self.route.stale.contains_key(id) {
+                name = format!("! STALE · {name}");
+            } else if self.failed.contains_key(id) {
+                name = format!("! ATTACH FAILED · {name}");
+            }
+            self.border(f, *rect, &name, focused);
             let r = inner(*rect);
             let (ox, mut oy) = origin(s, r.width, r.height);
             if focused && let Overlay::Copy(CopyView { row, .. }) = self.overlay {
@@ -465,7 +599,7 @@ impl App {
                 if self.kitty {
                     self.draws.push(d)
                 } else if r.contains(d.area.as_position()) {
-                    line(
+                    self.line(
                         f,
                         Rect {
                             width: r.right().saturating_sub(d.area.x),
@@ -480,10 +614,11 @@ impl App {
                 if let Overlay::Copy(CopyView {
                     row,
                     anchor,
+                    offscreen,
                     columns,
                 }) = self.overlay
                 {
-                    let end = i32::from(row) - i32::from(oy);
+                    let end = i32::from(row) + offscreen - i32::from(oy);
                     let start = anchor.map_or(end, |a| a + s.offset() as i32 - i32::from(oy));
                     let (first, last) = (start.min(end), start.max(end));
                     let (left, right) = columns.unwrap_or((0, s.size.cols - 1));
@@ -504,6 +639,7 @@ impl App {
                         );
                     }
                 } else if !id.exited
+                    && !self.input_blocked(id)
                     && let Some(mut cursor) = s.cursor()
                     && cursor.x - ox < r.width
                     && cursor.y - oy < r.height
@@ -611,6 +747,10 @@ impl App {
             )
         } else if let Some((msg, _)) = &self.message {
             format!(" {msg}")
+        } else if self.route.follow.is_some() {
+            " Creating pane · input queued".to_owned()
+        } else if let Some(reason) = self.focus.as_ref().and_then(|id| self.route.stale.get(id)) {
+            format!(" STALE · input paused · {reason}")
         } else if let Some(problem) = self
             .servers
             .get(self.active)
@@ -638,8 +778,9 @@ impl App {
                 text.push_str(&suffix)
             }
         }
-        f.buffer_mut().set_style(r, Style::default().reversed());
-        line(f, r, &text, Style::default().reversed());
+        f.buffer_mut()
+            .set_style(r, self.label_style(Style::default().reversed()));
+        self.line(f, r, &text, Style::default().reversed());
     }
     fn popup(&mut self, f: &mut Frame) {
         let area = f.area();
@@ -700,7 +841,11 @@ impl App {
                 ("Switch · Enter to focus".into(), lines, index + 1)
             }
             Overlay::Rename(_, name) => (
-                "Rename · Enter to save".into(),
+                if name.chars().count() >= EDIT_LIMIT {
+                    format!("Rename · {EDIT_LIMIT} character limit")
+                } else {
+                    "Rename · Enter to save".into()
+                },
                 vec![(format!("› {}▏", tail(name, available - 3)), accent())],
                 0,
             ),
@@ -787,7 +932,13 @@ impl App {
                     title = "Switch ↵".into();
                 }
             }
-            Overlay::Rename(..) if title.width() > available => title = "Rename ↵".into(),
+            Overlay::Rename(_, name) if title.width() > available => {
+                title = if name.chars().count() >= EDIT_LIMIT {
+                    "Limit".into()
+                } else {
+                    "Rename ↵".into()
+                }
+            }
             _ => {}
         }
         self.presented = title.width() <= available
@@ -818,7 +969,7 @@ impl App {
             }
         }
         f.render_widget(Clear, r);
-        border(f, r, &title, true);
+        self.border(f, r, &title, true);
         let skip = (selected + 1)
             .min(lines.len())
             .saturating_sub((height - 2) as usize);
@@ -826,7 +977,7 @@ impl App {
             lines.drain(1..=skip);
         }
         for (y, (text, style)) in lines.into_iter().take((height - 2) as usize).enumerate() {
-            line(
+            self.line(
                 f,
                 Rect::new(r.x + 2, r.y + 1 + y as u16, r.width - 4, 1),
                 &text,

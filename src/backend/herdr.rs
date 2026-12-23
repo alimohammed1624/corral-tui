@@ -73,7 +73,8 @@ impl Driver for Herdr {
             desired: HashMap::new(),
             focus: HashMap::new(),
             hidden: HashSet::new(),
-            documents: VecDeque::new(),
+            document: None,
+            history: hc::CloseHistory::default(),
             closing: HashSet::new(),
             cleanup: FuturesUnordered::new(),
             projection: Projection::default(),
@@ -95,7 +96,8 @@ struct Core {
     desired: HashMap<Id, Size>,
     focus: HashMap<String, Id>,
     hidden: HashSet<Id>,
-    documents: VecDeque<Arc<hc::Document>>,
+    document: Option<Arc<hc::Document>>,
+    history: hc::CloseHistory,
     closing: HashSet<String>,
     cleanup: FuturesUnordered<Cleanup>,
     projection: Projection,
@@ -112,6 +114,7 @@ fn display(colors: &server::Colors) -> hc::Display {
 struct Stream {
     io: hc::Attachment,
     legacy: Option<LegacyGrid>,
+    pending_turn: bool,
 }
 
 // Older cores answer DECRQM for 2048 but delegate the corresponding
@@ -252,7 +255,14 @@ fn pane(id: Id, label: &str, t: &hc::Terminal) -> Pane {
         Some(Working) => Agent::Working,
         Some(NeedsAttention) => Agent::Blocked,
         Some(Done) => Agent::Done,
-        Some(UnknownSeen) if t.status.as_ref().is_some_and(|s| s.state == "done") => Agent::Done,
+        Some(UnknownSeen)
+            if t.status
+                .iter()
+                .chain(t.records.values())
+                .any(|s| s.state == "done") =>
+        {
+            Agent::Done
+        }
         Some(Idle | UnknownSeen) => Agent::Idle,
         None => Agent::Unknown,
     };
@@ -323,7 +333,10 @@ impl Projection {
         let ratio = (1000. * sum(&children) / (sum(&children) + sum(&rest))).round() as u16;
         let id = Id::new(name, format!("split:{binding}:{}", rest[0].0));
         let ids = |v: &[Child]| v.iter().map(|(id, _, _)| id.clone()).collect();
-        if !matches!(parent.kind, hc::Kind::Stack { .. }) {
+        if matches!(parent.kind, hc::Kind::Stack { .. }) {
+            self.limits
+                .insert(id.clone(), Capabilities::all() - Capabilities::DIVIDER);
+        } else {
             self.dividers.insert(
                 id.clone(),
                 Divider {
@@ -454,10 +467,16 @@ impl Core {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        // A missing CLOSE on one ended channel must not stall the others.
+        // This deadline never applies to a quiet live terminal.
+        let deadline = Instant::now() + Duration::from_secs(1);
         for id in ended {
             let mut s = self.streams.remove(&id).expect("attached stream");
             loop {
-                match s.io.recv().await? {
+                let Ok(frame) = tokio::time::timeout_at(deadline, s.io.recv()).await else {
+                    break;
+                };
+                match frame? {
                     hc::Output::Closed(_) => break,
                     hc::Output::Data(data) => server::bytes(tx, &id, data, false).await?,
                     hc::Output::Resize(size) | hc::Output::SizeControl { size, .. } => {
@@ -470,6 +489,8 @@ impl Core {
                     }
                 }
             }
+            tx.send(Event::Stale(id, Some("Terminal exited".into())))
+                .await?;
         }
         Ok(())
     }
@@ -498,21 +519,13 @@ impl Core {
                     *desktop.entry(id(&s.id)).or_default() += count;
                 }
                 if let Some(root) = projection.node(self, &t.id, &t.root) {
-                    let mut stack = false;
-                    t.root
-                        .visit(&mut |n| stack |= matches!(n.kind, hc::Kind::Stack { .. }));
-                    if stack || opaque {
+                    if opaque {
                         for p in root.panes() {
-                            let limits = projection
+                            projection
                                 .limits
                                 .entry(p.id.clone())
-                                .or_insert(Capabilities::all());
-                            if stack {
-                                limits.remove(Capabilities::DIVIDER);
-                            }
-                            if opaque {
-                                limits.remove(Capabilities::CLOSE_TAB);
-                            }
+                                .or_insert(Capabilities::all())
+                                .remove(Capabilities::CLOSE_TAB);
                         }
                     }
                     tabs.push(Tab {
@@ -594,19 +607,66 @@ impl Core {
             .await?;
         tx.send(Event::DesktopContent(desktop)).await?;
         if let Some(doc) = &self.model.document {
-            if self
-                .documents
-                .back()
-                .is_none_or(|d| d.version != doc.version)
-            {
-                if self.documents.len() == 12 {
-                    self.documents.pop_front();
-                }
-                self.documents.push_back(doc.clone());
-            }
+            self.history.observe(doc, &self.model.layout)?;
+            self.document = Some(doc.clone());
             tx.send(Event::TreeVersion(doc.version)).await?;
         }
         tx.send(Event::Tree(sessions)).await?;
+        self.publish_turns(tx).await
+    }
+
+    // Core multiplexes metadata and PTY output. Delay the turn marker
+    // until already queued bytes for that pane have reached the UI.
+    async fn publish_turns(&mut self, tx: &Sender<Event>) -> Result<()> {
+        let mut turns = HashMap::new();
+        for (id, stream) in &mut self.streams {
+            stream.pending_turn = false;
+            if self.hidden.contains(id) {
+                continue;
+            }
+            if let Some(t) = self.model.terminals.get(&stream.io.terminal.address)
+                && t.incarnation() == id.incarnation
+                && t.agent().is_some()
+            {
+                if stream.io.caught_up() {
+                    turns.insert(id.clone(), t.turn);
+                } else {
+                    stream.pending_turn = true;
+                }
+            }
+        }
+        tx.send(Event::AgentTurns(turns)).await?;
+        Ok(())
+    }
+
+    async fn seen(&self, id: &Id, turn: u64) -> Result<()> {
+        let Some(stream) = self.streams.get(id) else {
+            return Ok(());
+        };
+        if self.hidden.contains(id) || id.exited {
+            return Ok(());
+        }
+        // Labels are last-writer-wins. Recheck the process, current turn and
+        // latest shared watermark before patching only our label.
+        let addr = &stream.io.terminal.address;
+        let t = self.client.get(addr).await?;
+        if !stream.io.is_closed()
+            && t.address == *addr
+            && t.incarnation() == id.incarnation
+            && t.turn == turn
+            && t.agent().is_some()
+            && t.labels
+                .get("herdr.seen")
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_none_or(|n| n < turn)
+        {
+            self.client
+                .labels(
+                    addr,
+                    &hc::Labels::from([("herdr.seen".into(), turn.to_string())]),
+                )
+                .await?;
+        }
         Ok(())
     }
     async fn attach(&mut self, id: Id, size: Size, tx: &Sender<Event>) -> Result<()> {
@@ -659,10 +719,19 @@ impl Core {
             .then(|| LegacyGrid::new(actual, changed && actual == size));
         let mut stream = Stream {
             io: attachment,
+            pending_turn: false,
             legacy,
         };
         tokio::time::timeout(Duration::from_secs(20), async {
-            while let Some(item) = stream.io.recv_paint().await? {
+            let mut batch = stream.io.initial_batch().await?.into_iter();
+            loop {
+                let item = match batch.next() {
+                    Some(item) => item,
+                    None => match stream.io.recv_paint().await? {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 match item {
                     hc::Output::Closed(_) => anyhow::bail!("Terminal exited during attach"),
                     hc::Output::Data(data) => {
@@ -706,7 +775,10 @@ impl Core {
                 }
             }
         }
-        edit.verify(self.documents.back().context("Layout unavailable")?, target)?;
+        edit.verify(
+            self.document.as_deref().context("Layout unavailable")?,
+            target,
+        )?;
         Ok(edit)
     }
     async fn close(
@@ -718,11 +790,13 @@ impl Core {
         const REVIEW: &str = "Selection changed, review and try again";
         let (Target::Session(id) | Target::Tab(id) | Target::Pane(id)) = &target;
         ensure!(id.backend == self.name, REVIEW);
-        let shown = self
-            .documents
-            .iter()
-            .find(|d| Some(d.version) == version)
-            .context(REVIEW)?;
+        let version = version.context(REVIEW)?;
+        let shown = self.document.as_deref().context(REVIEW)?;
+        ensure!(version <= shown.version, REVIEW);
+        let verify = |edit: &hc::Editor, target| -> Result<()> {
+            ensure!(self.history.unchanged(target, version), REVIEW);
+            edit.verify(shown, target).context(REVIEW)
+        };
         let mut edit = self.client.edit().await?;
         for pane in &expected {
             let (addr, _, _) = self.binding(pane).context(REVIEW)?;
@@ -737,7 +811,7 @@ impl Core {
                     Target::Tab(id) => hc::Target::Tab(&id.local),
                     _ => unreachable!(),
                 };
-                edit.verify(shown, group).context(REVIEW)?;
+                verify(&edit, group)?;
                 for space in &layout.spaces {
                     for tab in &space.tabs {
                         if group == hc::Target::Space(&space.id)
@@ -755,8 +829,7 @@ impl Core {
             Target::Pane(id) => {
                 let (_, block, _) = self.binding(id).context(REVIEW)?;
                 if let Some(block) = block {
-                    edit.verify(shown, hc::Target::Pane(block))
-                        .context(REVIEW)?;
+                    verify(&edit, hc::Target::Pane(block))?;
                     layout.visit(|n| {
                         if &n.id == block
                             && let Some(addr) = n.terminal()
@@ -770,11 +843,11 @@ impl Core {
             }
         }
         ensure!(actual == expected, REVIEW);
-        let removal = match target {
+        let removal = match &target {
             Target::Session(id) => edit.remove_group(hc::Target::Space(&id.local)).await?,
             Target::Tab(id) => edit.remove_group(hc::Target::Tab(&id.local)).await?,
             Target::Pane(id) => {
-                let (address, block, tab) = self.binding(&id)?;
+                let (address, block, tab) = self.binding(id)?;
 
                 if let Some(block) = block {
                     let t = layout
@@ -792,13 +865,13 @@ impl Core {
                     });
                     ensure!(found, "Pane replaced");
                     if count == 1 {
-                        edit.verify(shown, hc::Target::Tab(tab)).context(REVIEW)?;
+                        verify(&edit, hc::Target::Tab(tab))?;
                         edit.remove_group(hc::Target::Tab(tab)).await?
                     } else {
                         edit.remove(block).await?
                     }
                 } else {
-                    self.verify_live(&id).await?;
+                    self.verify_live(id).await?;
                     edit.unplaced(address)?
                 }
             }
@@ -865,8 +938,87 @@ impl Core {
         }
         Ok(true)
     }
-    async fn request(&mut self, req: Request, tx: &Sender<Event>) -> Result<()> {
+    async fn create(&mut self, kind: Creation, tx: &Sender<Event>) -> Result<Id> {
+        let created = match kind {
+            Creation::Session => {
+                let name = format!("space {}", self.model.layout.spaces.len() + 1);
+                self.client
+                    .edit()
+                    .await?
+                    .create_space_with_tab(&name, hc::Run::default())
+                    .await?
+            }
+            Creation::Tab(id) => {
+                ensure!(id.backend == self.name, "Space disappeared");
+                let space = self
+                    .model
+                    .layout
+                    .spaces
+                    .iter()
+                    .find(|s| s.id == id.local)
+                    .context("Space disappeared")?;
+                let run = hc::Run {
+                    cwd: Some(space.folder.clone()).filter(|s| !s.is_empty()),
+                    ..Default::default()
+                };
+                self.client
+                    .edit()
+                    .await?
+                    .create_tab(&space.id, "shell", run)
+                    .await?
+            }
+            Creation::Split(id, axis) => {
+                let (addr, block, tab) = self.binding(&id)?;
+                let block = block.as_deref().context("No layout block")?;
+                let cwd = self
+                    .model
+                    .terminals
+                    .get(addr)
+                    .and_then(|t| t.foreground.as_ref()?.cwd.clone());
+                let axis = match axis {
+                    Axis::Columns => hc::Axis::Row,
+                    Axis::Rows => hc::Axis::Column,
+                };
+                let mut edit = self.client.edit().await?;
+                edit.verify_split(block, tab, addr)?;
+                edit.expect_terminal(addr, id.incarnation);
+                edit.split(
+                    block,
+                    axis,
+                    hc::Run {
+                        cwd,
+                        ..Default::default()
+                    },
+                )
+                .await?
+            }
+        };
+        self.model.reload(&self.client).await?;
+        self.publish(tx).await?;
+        // A concurrent desktop edit or a fast exit must never redirect held
+        // input to another child, even if its terminal address was reused.
+        self.projection
+            .panes
+            .iter()
+            .find(|(id, (addr, block, tab))| {
+                addr == &created.terminal
+                    && block.as_ref() == Some(&created.pane)
+                    && tab == &created.tab
+                    && !id.exited
+                    && id.incarnation == created.incarnation
+            })
+            .map(|(id, _)| id.clone())
+            .context("Created terminal disappeared or was replaced")
+    }
+
+    async fn request(
+        &mut self,
+        req: Request,
+        tx: &Sender<Event>,
+        requests: &mut server::Requests,
+    ) -> Result<()> {
         use Request::*;
+        let typed = matches!(req, Input(..));
         match req {
             List | Subscribe => self.publish(tx).await?,
             Reconnect => {}
@@ -877,7 +1029,8 @@ impl Core {
                     if self.streams.contains_key(&id) {
                         self.resize(&id, size).await?;
                     } else {
-                        self.attach(id, size, tx).await?;
+                        self.attach(id.clone(), size, tx).await?;
+                        requests.resume(tx, &id).await?;
                     }
                 } else {
                     self.hidden.insert(id);
@@ -902,6 +1055,7 @@ impl Core {
                     s.claim(self.desired[&id]).await?;
                 }
             }
+            Seen(id, turn) => self.seen(&id, turn).await?,
             FocusReport(id, on) => {
                 if self.hidden.contains(&id) {
                     return Ok(());
@@ -922,6 +1076,9 @@ impl Core {
                 if s.legacy.as_ref().is_some_and(|g| !g.local) {
                     s.claim(self.desired[&id]).await?;
                 }
+                if typed {
+                    requests.writing(&id, &data);
+                }
                 for part in data.chunks(65536) {
                     s.io.input(part).await?;
                 }
@@ -934,55 +1091,7 @@ impl Core {
                 }
             }
             Resize(id, size) => self.resize(&id, size).await?,
-            CreateSession => {
-                let name = format!("space {}", self.model.layout.spaces.len() + 1);
-                self.client
-                    .edit()
-                    .await?
-                    .create_space_with_tab(&name, hc::Run::default())
-                    .await?;
-            }
-            CreateTab(id) => {
-                let space = self
-                    .model
-                    .layout
-                    .spaces
-                    .iter()
-                    .find(|s| s.id == id.local)
-                    .context("Space disappeared")?;
-                let run = hc::Run {
-                    cwd: Some(space.folder.clone()).filter(|s| !s.is_empty()),
-                    ..Default::default()
-                };
-                self.editor(hc::Target::Space(&id.local))
-                    .await?
-                    .create_tab(&space.id, "shell", run)
-                    .await?;
-            }
-            Split(id, axis) => {
-                let (addr, block, _) = self.binding(&id)?;
-                let block = block.as_deref().context("No layout block")?;
-                let cwd = self
-                    .model
-                    .terminals
-                    .get(addr)
-                    .and_then(|t| t.foreground.as_ref()?.cwd.clone());
-                let axis = match axis {
-                    Axis::Columns => hc::Axis::Row,
-                    Axis::Rows => hc::Axis::Column,
-                };
-                self.editor(hc::Target::Pane(block))
-                    .await?
-                    .split(
-                        block,
-                        axis,
-                        hc::Run {
-                            cwd,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-            }
+            Create(..) => unreachable!("handled by process"),
             Rename(target, label) => {
                 let target = match &target {
                     Target::Session(id) => hc::Target::Space(&id.local),
@@ -1079,11 +1188,13 @@ impl Core {
                     if matches!(req,Request::Attach(..)|Request::Resize(..)|Request::Visibility(_,Some(_))){
                         publish.get_or_insert(Instant::now()+Duration::from_millis(30));
                     }
-                    let edit=matches!(req, Request::CreateSession | Request::CreateTab(_)
-                        | Request::Split(..) | Request::Close{..} | Request::Rename(..)
-                        | Request::Divider(..));
                     requests.start(&req);
-                    let result=self.request(req,tx).await;
+                    if let Request::Create(_, kind) = req {
+                        requests.created(tx, self.create(kind, tx).await).await?;
+                        continue;
+                    }
+                    let edit=matches!(req, Request::Close{..} | Request::Rename(..) | Request::Divider(..));
+                    let result=self.request(req,tx,requests).await;
                     let edited=edit && result.is_ok();
                     requests.finish(tx,result).await?;
                     if edited {
@@ -1128,9 +1239,15 @@ impl Core {
                         }
                         hc::Output::Resize(size)|hc::Output::SizeControl{size,..}=>{
                             let actual=Size{cols:size.cols,rows:size.rows,..self.desired[&id]};
-                            tx.send(Event::Size(id,actual)).await?;
+                            tx.send(Event::Size(id.clone(),actual)).await?;
                         }
-                        hc::Output::Closed(_)=>{self.streams.remove(&id);}
+                        hc::Output::Closed(_)=>{
+                            self.streams.remove(&id);
+                            requests.freeze(tx,&id,"Terminal stream closed".into()).await?;
+                        }
+                    }
+                    if self.streams.get(&id).is_some_and(|s| s.pending_turn && s.io.caught_up()) {
+                        self.publish_turns(tx).await?;
                     }
                 }
             }

@@ -85,6 +85,11 @@ def fixture(dest):
         capture(dest, "paste", "\033[=0u\033[?2004h")
     elif dest.name.startswith("other"):
         os.write(1, b"\033[2J\033[H")
+        if dest.name == "other-direct":
+            # Match Kitty's rendering path in Corral. The layered and
+            # text-only shaders round antialiasing slightly differently.
+            # Keep an independent unlayered capture below, too.
+            os.write(1, b"\033_Ga=T,i=1,s=1,v=1,f=32,C=1,q=2;AAAAAA==\033\\")
         cprs = []
         for line in CORPUS:
             os.write(1, (line + "|\033[6n").encode())
@@ -99,6 +104,11 @@ def fixture(dest):
         for name, mode in MICE.items():
             capture(dest, name, "\033[?1005l\033[?1006l\033[?1002h" + mode, b"\033[21~")
     else:
+        # Round-trip a physical key after the XKB map change. X11 accepts
+        # setxkbmap before Kitty has dispatched the notification. Starting a
+        # modifier-heavy burst at that point can shift even direct Kitty's
+        # first unmodified "a". F8 is consumed here, outside the key matrix.
+        capture(dest, "layout", "\033[=3u", b"\033[19~\033[19;1:3~")
         for f in FLAGS:
             setup = "\033[?1h\033=" if f == "app" else ""
             # F10 is submitted through the same X input queue as every
@@ -135,7 +145,7 @@ def run(layout, inside):
 
         if inside:
             launch(t, cmd)
-        if layout == "other":
+        if layout.startswith("other"):
             t.wait_for("CORPUS-END")
             t.settle()
             png = t.screenshot(dest / "text.png")
@@ -145,6 +155,8 @@ def run(layout, inside):
                 t._run("convert", png, "-crop", region, "+repage", "-depth", 8, "rgb:-")
             )
             (dest / "text").write_text(t.screen())
+            if layout == "other-plain":
+                return
             if inside:
                 t.key("ctrl+b", "b")
             t.resize(250, 26)
@@ -169,10 +181,12 @@ def run(layout, inside):
                 t.key("76")
             t._wait(lambda _: (dest / "sgr").exists(), "fixture finished", 4)
             return
+        t.wait_for("READY-layout-")
         t._run("setxkbmap", "-layout", layout)
         if layout == "us":
             # Fixed keycode avoids transient XKB remaps for F13.
             t._run("xmodmap", "-e", "keycode 191 = F13")
+        t.key("74")
         for f in FLAGS:
             try:
                 t.wait_for(f"READY-{f}-")
@@ -282,8 +296,9 @@ def routing():
             def send(data):
                 t._run(*tmux, "send-keys", "-l", "--", data)
 
-            send("\x02c")
+            send("\x02c\x1b[200~echo IN-NEW-%s | sed s/%s/OK/\x1b[201~\r")
             t.wait_for("2 shell")
+            t.wait_for("IN-NEW-OK")
             send(shlex.join(["python3", str(HERE), "--fixture", str(dest)]) + "\r")
             t.wait_for("READY-legacy-")
             send("\x02p")
@@ -291,11 +306,14 @@ def routing():
             send("\x02nls -d /tmp\r\x02lls -d /tmp\r\x02oopen\r\x02?qquit\r\x02xnnnnna")
             # One independent request for each paste, exceeding the
             # 512-request backend queue without requiring a huge payload.
+            escape_keys = "".join("\x1b" + ch + "iabc" for ch in "P]_^X[O")
+            send(escape_keys)
             send("\x1b[200~x\x1b[201~" * 800 + "END-TEST")
             t._wait(lambda _: result.exists(), "legacy input arrived", 5)
-            assert result.read_bytes() == b"ls -d /tmp\rls -d /tmp\ropen\rquit\ra" + b"x" * 800, (
+            assert (
                 result.read_bytes()
-            )
+                == b"ls -d /tmp\rls -d /tmp\ropen\rquit\ra" + escape_keys.encode() + b"x" * 800
+            ), result.read_bytes()
             t.screenshot(dest / "routing.png")
             print("tmux switch + legacy prefix, dismiss and repeat routing passed")
         finally:
@@ -310,13 +328,15 @@ def held():
     with Terminal([BINARY, "--demo"], cols=100, rows=26) as t:
         launch(t, ["python3", str(HERE), "--fixture", str(dest)])
         t.wait_for("READY-enhanced-")
-        t._run("xset", "r", "rate", "300", "20")
+        # Keep the initial repeat interval longer than dispatch of the
+        # separate Kitty remote-control command, even under CPU pressure.
+        t._run("xset", "r", "rate", "1100", "20")
         t._x("keydown", "a")
         try:
             time.sleep(0.05)
             t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[98;5u\x1b[44u")
             t.wait_for("Rename")
-            time.sleep(0.8)
+            time.sleep(1.5)
         finally:
             t._x("keyup", "a")
         t.screenshot(dest / "held.png")
@@ -351,7 +371,11 @@ def compare():
             diffs.append(f"{name} {a!r} != {b!r}")
     if (OUT / "other-pane/text.rgb").read_bytes() != (OUT / "other-direct/text.rgb").read_bytes():
         diffs.append("corpus pixels differ")
-    for tag in ("direct", "pane"):
+    plain = (OUT / "other-plain-direct/text.rgb").read_bytes()
+    layered = (OUT / "other-direct/text.rgb").read_bytes()
+    if len(plain) != len(layered) or any(abs(a - b) > 1 for a, b in zip(plain, layered)):
+        diffs.append("Kitty's layered and plain text differ beyond 8-bit rounding")
+    for tag in ("direct", "pane", "plain-direct"):
         visible = (OUT / ("other-" + tag) / "text").read_text()
         for line in CORPUS:
             if line + "|" not in visible:
@@ -385,6 +409,7 @@ if __name__ == "__main__":
                 for layout in (*KEYS, "other")
                 for inside in (False, True)
             ]
+            futures.append(pool.submit(run, "other-plain", False))
             futures.extend(pool.submit(job) for job in (actions, routing, held))
             futures.append(pool.submit(repeat_navigation))
             for job in futures:

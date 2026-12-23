@@ -307,6 +307,7 @@ pub enum Axis {
 #[derive(Debug)]
 pub struct Created {
     pub terminal: String,
+    pub incarnation: Option<crate::Incarnation>,
     pub space: String,
     pub tab: String,
     pub pane: String,
@@ -449,21 +450,25 @@ impl Editor {
     }
 
     pub async fn create_tab(mut self, space: &str, name: &str, run: Run) -> Result<Created> {
-        let layout = Layout::project(&self.base.value)?;
-        let identity = space_identity(&self.base.value, &layout.path(Target::Space(space))?)?;
+        // Append to the latest tab list. A concurrent append, reorder or
+        // rename does not change the destination space ID.
         self.base = self.client.doc_get(LAYOUT).await?;
         let tab = fresh();
         let tab_id = tab.clone();
         self.place(space.into(), tab, run, |doc, layout, block| {
-            if space_identity(doc, &layout.path(Target::Space(space))?)? != identity {
-                return Err(invalid("space replaced"));
-            }
             let s = target_mut(doc, layout, Target::Space(space))?;
             array(&mut s["tabs"])?.push(json!({"id":tab_id,"name":name,
                 "root":{"id":tab_id,"type":"row","children":[block]}}));
             Ok(())
         })
         .await
+    }
+
+    /// A split only depends on the anchor still showing this terminal
+    /// in the same tab. Bind its process separately with expect_terminal.
+    pub fn verify_split(&self, pane: &str, tab: &str, address: &str) -> Result<()> {
+        self.selection(Target::Pane(pane))?
+            .split_anchor(tab, address)
     }
 
     pub async fn split(mut self, pane: &str, axis: Axis, run: Run) -> Result<Created> {
@@ -479,7 +484,8 @@ impl Editor {
             })
             .ok_or_else(|| invalid("pane missing"))?;
         let selected = selection(&self.base.value, &layout, Target::Pane(pane))?;
-        selected.terminal()?;
+        let address = selected.terminal()?;
+        let original_tab = tab.clone();
         // Refresh held editors before starting a process. A concurrent edit
         // *after* this check still has to pass the CAS retry below.
         self.base = self.client.doc_get(LAYOUT).await?;
@@ -490,7 +496,7 @@ impl Editor {
         };
         self.place(space, tab, run, |doc, layout, mut block| {
             let path = layout.path(Target::Pane(pane))?;
-            selected.check(doc, layout, Target::Pane(pane))?;
+            selection(doc, layout, Target::Pane(pane))?.split_anchor(&original_tab, address)?;
             if let Some((parent, index)) = path.rsplit_once("/children/")
                 && let Some(parent) = doc.pointer_mut(parent)
                 && parent["type"] == kind
@@ -548,8 +554,13 @@ impl Editor {
         )?;
         protect(protected, &trial, &Layout::project(&trial)?)?;
         self.expected.check(&self.client).await?;
-        let terminal = self.client.run(&run).await?.address;
-        let version = self
+        let started = self.client.run(&run).await?;
+        let incarnation = started.incarnation();
+        let terminal = started.address;
+        // The run is deliberately outside the CAS loop. A retry reuses
+        // both identities, including when a sibling was just inserted.
+        let client = self.client.clone();
+        let write = self
             .apply(|doc, layout| {
                 insert(
                     doc,
@@ -557,13 +568,28 @@ impl Editor {
                     json!({"id":pane,"type":"block","content":{"terminal":terminal}}),
                 )
             })
-            .await
-            .map_err(|source| Error::Unplaced {
-                address: terminal.clone(),
-                source: Box::new(source),
-            })?;
+            .await;
+        let version = match write {
+            Ok(version) => version,
+            Err(source) => {
+                // A lost response can hide a successful CAS. Recheck both
+                // the desktop and the exact child before attempting a stop.
+                let expected = Expected(HashMap::from([(terminal.clone(), incarnation)]));
+                if kill_unplaced(&client, HashSet::from([terminal.clone()]), expected)
+                    .await
+                    .is_err()
+                {
+                    return Err(Error::Unplaced {
+                        address: terminal,
+                        source: Box::new(source),
+                    });
+                }
+                return Err(source);
+            }
+        };
         Ok(Created {
             terminal,
+            incarnation,
             space,
             tab,
             pane,
@@ -933,9 +959,85 @@ fn collapse(doc: &mut Value, path: &str) -> Result<()> {
     Ok(())
 }
 
+impl<'a> Target<'a> {
+    fn key(self) -> (&'static str, &'a str) {
+        match self {
+            Target::Space(id) => ("space", id),
+            Target::Tab(id) => ("tab", id),
+            Target::Pane(id) => ("node", id),
+        }
+    }
+}
+
+/// Earliest published version for which each current close target has
+/// retained its contents. Keep only the current selection per target, even
+/// when a confirmation spans many unrelated edits. Tab and root IDs can
+/// coincide. Compare opaque fields with the same rules as Editor::verify.
+#[derive(Default)]
+pub struct CloseHistory {
+    current: HashMap<(&'static str, String), (Selection, u64)>,
+    version: Option<u64>,
+}
+impl CloseHistory {
+    pub fn observe(&mut self, doc: &Document, layout: &Layout) -> Result<()> {
+        if self.version == Some(doc.version) {
+            return Ok(());
+        }
+        let mut next = HashMap::new();
+        let mut record = |target: Target<'_>, path: &str| -> Result<()> {
+            let (kind, id) = target.key();
+            let key = (kind, id.to_owned());
+            let value = selection_at(&doc.value, path, kind)?;
+            let since = self
+                .current
+                .get(&key)
+                .filter(|(old, _)| *old == value && self.version < Some(doc.version))
+                .map_or(doc.version, |(_, since)| *since);
+            next.insert(key, (value, since));
+            Ok(())
+        };
+        for (i, space) in layout.spaces.iter().enumerate() {
+            let path = format!("/spaces/{i}");
+            record(Target::Space(&space.id), &path)?;
+            for (j, tab) in space.tabs.iter().enumerate() {
+                let path = format!("{path}/tabs/{j}");
+                record(Target::Tab(&tab.id), &path)?;
+                let mut nodes = vec![(&tab.root, format!("{path}/root"))];
+                while let Some((node, path)) = nodes.pop() {
+                    if node.terminal().is_some() {
+                        record(Target::Pane(&node.id), &path)?;
+                    }
+                    nodes.extend(
+                        node.children()
+                            .iter()
+                            .enumerate()
+                            .map(|(k, n)| (n, format!("{path}/children/{k}"))),
+                    );
+                }
+            }
+        }
+        self.current = next;
+        self.version = Some(doc.version);
+        Ok(())
+    }
+
+    pub fn unchanged(&self, target: Target<'_>, version: u64) -> bool {
+        let (kind, id) = target.key();
+        self.version >= Some(version)
+            && self
+                .current
+                .get(&(kind, id.to_owned()))
+                .is_some_and(|(_, since)| version >= *since)
+    }
+}
+
 // Strip only known presentation fields at schema-defined locations. Never
 // descend into a block's opaque content or arbitrary extension objects.
 fn selection(doc: &Value, layout: &Layout, target: Target<'_>) -> Result<Selection> {
+    selection_at(doc, &layout.path(target)?, target.key().0)
+}
+
+fn selection_at(doc: &Value, path: &str, kind: &str) -> Result<Selection> {
     fn strip(v: &mut Value, kind: &str) {
         let Some(obj) = v.as_object_mut() else { return };
         if kind == "node" {
@@ -975,19 +1077,11 @@ fn selection(doc: &Value, layout: &Layout, target: Target<'_>) -> Result<Selecti
         }
     }
     let mut selected = doc
-        .pointer(&layout.path(target)?)
+        .pointer(path)
         .ok_or_else(|| invalid("target missing"))?
         .clone();
-    strip(
-        &mut selected,
-        match target {
-            Target::Space(_) => "space",
-            Target::Tab(_) => "tab",
-            Target::Pane(_) => "node",
-        },
-    );
-    let path = layout.path(target)?;
-    let space = space_identity(doc, &path)?;
+    strip(&mut selected, kind);
+    let space = space_identity(doc, path)?;
     let tab = path
         .split_once("/root")
         .and_then(|(p, _)| doc.pointer(p))
@@ -1012,6 +1106,12 @@ struct Selection {
     value: Value,
 }
 impl Selection {
+    fn split_anchor(&self, tab: &str, address: &str) -> Result<()> {
+        if self.tab.as_ref().and_then(Value::as_str) != Some(tab) || self.terminal()? != address {
+            return Err(invalid("split anchor changed, review and try again"));
+        }
+        Ok(())
+    }
     fn terminal(&self) -> Result<&str> {
         let node: Node = serde_json::from_value(self.value.clone())?;
         if node.opaque() {
@@ -1156,6 +1256,41 @@ mod tests {
     use super::*;
     fn tab(root: Value) -> Value {
         json!({"spaces":[{"id":"s","tabs":[{"id":"t","root":root}]}]})
+    }
+
+    #[test]
+    fn close_history_tracks_scopes_without_retaining_old_versions() {
+        let mut history = CloseHistory::default();
+        let mut doc = Document {
+            version: 0,
+            value: tab(json!({"type":"row","id":"row","children":[
+                {"id":"t","type":"block","content":{"terminal":"t1"}},
+                {"id":"view","type":"block","content":{"mod":"editor"}}
+            ]})),
+        };
+        for version in 1..=100 {
+            doc.version = version;
+            doc.value["extra"] = json!(version);
+            doc.value["spaces"][0]["tabs"][0]["name"] = json!(format!("tab {version}"));
+            if version == 50 {
+                doc.value["spaces"][0]["tabs"][0]["root"]["children"][1]["content"]["mod"] =
+                    json!("changed");
+            }
+            history
+                .observe(&doc, &Layout::project(&doc.value).unwrap())
+                .unwrap();
+            assert_eq!(history.current.len(), 3);
+            assert!(history.unchanged(Target::Pane("t"), 1));
+            for target in [Target::Tab("t"), Target::Space("s")] {
+                assert_eq!(history.unchanged(target, 1), version < 50);
+                assert!(history.unchanged(target, version));
+                assert!(!history.unchanged(target, version + 1));
+            }
+        }
+        doc.version += 1;
+        doc.value = json!({"spaces":[]});
+        history.observe(&doc, &Layout::default()).unwrap();
+        assert!(history.current.is_empty());
     }
 
     #[test]

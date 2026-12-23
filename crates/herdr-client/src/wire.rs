@@ -407,6 +407,14 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
+    pub fn is_closed(&self) -> bool {
+        self.rx.is_closed()
+    }
+
+    pub fn caught_up(&self) -> bool {
+        !self.is_closed() && self.inbox.lock().is_ok_and(|q| q.is_empty())
+    }
+
     // Credit the previous delivery on the next poll. No await between taking
     // a frame and handing it to the caller, so select! cannot lose output.
     pub async fn recv(&mut self, client: &Client) -> Result<(u8, Vec<u8>)> {
@@ -448,6 +456,11 @@ impl Stream {
     }
 
     pub async fn send(&self, client: &Client, kind: u8, data: Vec<u8>) -> Result<()> {
+        // CLOSE can be behind the last paint in the inbox. The route has
+        // already gone away, so do not report a successful input write.
+        if matches!(kind, DATA | FOCUS) && self.rx.is_closed() {
+            return Err(Error::Protocol("terminal stream closed"));
+        }
         if self.close.is_none() {
             return Err(Error::Disconnected);
         }
@@ -506,6 +519,83 @@ mod tests {
             json!({"id":id,"result":result}).to_string().as_bytes(),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn append_reuses_its_child_and_only_rolls_back_unplaced_incarnations() {
+        for case in ["success", "exhausted", "shared", "replaced"] {
+            let (c, mut peer) = mock(json!([])).await;
+            let edit = async {
+                c.edit()
+                    .await?
+                    .create_tab("s", "mine", crate::Run::default())
+                    .await
+            };
+            tokio::pin!(edit);
+            let (mut runs, mut writes, mut kills) = (0, 0, 0);
+            let mut tab = None;
+            let child = json!({"address":"t1","state":"live","pid":123,"created_ms":456,"cols":80,"rows":24});
+            let result = loop {
+                let frame = tokio::select! {
+                    result = &mut edit => break result,
+                    frame = Frame::read(&mut peer) => frame.unwrap(),
+                };
+                let call: Value = serde_json::from_slice(&frame.data).unwrap();
+                let id = call["id"].as_u64().unwrap();
+                let response = match call["method"].as_str().unwrap() {
+                    "doc.get" => {
+                        let addr = if writes == 8 && case == "shared" {
+                            "t1"
+                        } else {
+                            "t99"
+                        };
+                        json!({"version":writes,"value":{"spaces":[{"id":"s","name":format!("rev{writes}"),
+                            "tabs":[{"id":"guest","root":{"id":"other","type":"block","content":{"terminal":addr},"extra":writes}}]}]}})
+                    }
+                    "terminal.run" => {
+                        runs += 1;
+                        child.clone()
+                    }
+                    "doc.set" => {
+                        let params = &call["params"];
+                        assert_eq!(params["version"], writes);
+                        let space = &params["value"]["spaces"][0];
+                        assert_eq!(space["name"], format!("rev{writes}"));
+                        let tabs = &space["tabs"];
+                        assert_eq!(tabs[0]["root"]["extra"], writes);
+                        assert_eq!(tabs[1]["root"]["children"][0]["content"]["terminal"], "t1");
+                        assert_eq!(tab.get_or_insert(tabs[1].clone()), &tabs[1]);
+                        writes += 1;
+                        if case == "success" && writes == 6 {
+                            json!({"version":writes})
+                        } else {
+                            let err = json!({"id":id, "error":{"data":{"kind":"conflict"}}});
+                            send(&mut peer, 0, DATA, err.to_string().as_bytes()).await;
+                            continue;
+                        }
+                    }
+                    "terminal.list" => json!({"terminals":[child]}),
+                    "terminal.get" => {
+                        let mut current = child.clone();
+                        if case == "replaced" {
+                            current["pid"] = 789.into();
+                        }
+                        current
+                    }
+                    "terminal.kill" => {
+                        assert_eq!(call["params"]["terminal"], "t1");
+                        kills += 1;
+                        child.clone()
+                    }
+                    method => panic!("unexpected {method}"),
+                };
+                reply(&mut peer, id, response).await;
+            };
+            assert_eq!(runs, 1);
+            assert_eq!(writes, if case == "success" { 6 } else { 8 });
+            assert_eq!(kills, i32::from(case == "exhausted"));
+            assert_eq!(result.is_ok(), case == "success", "{result:?}");
+        }
     }
 
     #[tokio::test]
@@ -586,6 +676,52 @@ mod tests {
         assert_eq!(credit.data, (bytes.len() as u32).to_le_bytes());
         send(&mut peer, 9, DATA, bytes).await;
         assert!(matches!(a.recv().await.unwrap(),Output::Data(v) if v==bytes));
+    }
+
+    #[tokio::test]
+    async fn fragmented_reflow_uses_zero_history_and_original_credit() {
+        for action in ["match", "timeout", "changed", "error"] {
+            let (c, mut peer) = mock(json!([])).await;
+            let params = Attach::new("t1", 4, 2);
+            let (stream, ()) = tokio::join!(c.attach(&params), async {
+                Frame::read(&mut peer).await.unwrap();
+                reply(&mut peer,1,json!({"channel":9,"terminal":{"address":"t1","state":"live","cols":4,"rows":2}})).await;
+            });
+            let mut stream = stream.unwrap();
+            let parts = [
+                b"\x18\x1b[!p\x1b[?2026l\x1b[?9l\x1b[?1000l\x1b[H\x1b[2J\x1b[3g\x1b[Habcd\r"
+                    .as_slice(),
+                b"\ne\x1b[2;2H\x1b[?9001",
+                b"lLIVE\r\nTAIL",
+            ];
+            let (batch, ()) = tokio::join!(stream.initial_batch(), async {
+                let request = Frame::read(&mut peer).await.unwrap();
+                let call: Value = serde_json::from_slice(&request.data).unwrap();
+                assert_eq!(call["method"], "terminal.read");
+                assert_eq!(call["params"], json!({"terminal":"t1","lines":0}));
+                match action {
+                    "timeout"=>{},
+                    "error"=>send(&mut peer,0,DATA,br#"{"id":2,"error":{"message":"unsupported"}}"#).await,
+                    _=>reply(&mut peer,2,json!({"text":if action=="match" {"abcde"} else {"abcdX"},"how":"screen","complete":true})).await,
+                }
+                for (i, part) in parts.iter().enumerate() {
+                    send(&mut peer, 9, DATA, part).await;
+                    if i < 2 {
+                        let credit = Frame::read(&mut peer).await.unwrap();
+                        assert_eq!(credit.kind, CREDIT);
+                        assert_eq!(credit.data, (part.len() as u32).to_le_bytes());
+                    }
+                }
+            });
+            let mut original = String::from_utf8(parts.concat()).unwrap();
+            if action == "match" {
+                original = original.replace("abcd\r\ne", "abcde");
+            }
+            assert!(
+                matches!(batch.unwrap().as_slice(),[Output::Data(data)] if data==original.as_bytes())
+            );
+            assert!(stream.recv_paint().await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

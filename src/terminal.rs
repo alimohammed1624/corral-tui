@@ -259,6 +259,7 @@ const HISTORY: usize = 5000;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct CopyView {
     pub row: u16,
+    pub offscreen: i32,
     pub anchor: Option<i32>,
     // A previously whole row can occupy part of a row after reflow.
     pub columns: Option<(u16, u16)>,
@@ -363,6 +364,39 @@ impl Screen {
             self.term.selection = selection;
             return;
         }
+        if self.size.cols != size.cols {
+            self.collapse_cleared_wraps(size.cols);
+            // A continuation under the cursor can rejoin the final
+            // history row. Alacritty clamps cursor motion to the viewport
+            // before merging, leaving an empty first row. Expose the
+            // preceding row for the merge, then remove the spare bottom row.
+            if size.cols > self.size.cols
+                && self.term.history_size() > 0
+                && self.term.grid().cursor.point.line == Line(0)
+                && self.term.grid()[Line(-1)][self.term.last_column()]
+                    .flags
+                    .contains(Flags::WRAPLINE)
+                && self.term.grid()[Line(0)]
+                    .line_length()
+                    .0
+                    .max(self.term.grid().cursor.point.column.0 + 1)
+                    <= usize::from(size.cols - self.size.cols)
+            {
+                let extended = Size {
+                    rows: self.size.rows + 1,
+                    ..self.size
+                };
+                self.term.resize(extended);
+                self.term.resize(Size {
+                    cols: size.cols,
+                    ..extended
+                });
+                self.term.resize(Size {
+                    cols: size.cols,
+                    ..self.size
+                });
+            }
+        }
         // Both servers anchor a growing primary page at the top unless
         // the cursor was on the bottom row. On shrink, discard trailing
         // blank rows first and preserve text below the cursor.
@@ -414,6 +448,45 @@ impl Screen {
         self.graphics.scroll(shift, self.modes().alternate);
         self.size = size;
     }
+    // An erased continuation has zero source cells on both servers.
+    // ED 0 and EL 2 can leave the preceding WRAPLINE flag in place.
+    // Alacritty treats the blank row as the end of that logical line and
+    // consequently places all subsequent output one row too low.
+    fn collapse_cleared_wraps(&mut self, cols: u16) {
+        let original = self.size;
+        let mut height = i32::from(original.rows);
+        let last = self.term.last_column();
+        let grid = self.term.grid_mut();
+        for y in (1..height).rev() {
+            if !grid[Line(y - 1)][last].flags.contains(Flags::WRAPLINE)
+                || grid.cursor.point.line == Line(y)
+                || !grid[Line(y)].is_clear()
+            {
+                continue;
+            }
+            grid.scroll_up(&(Line(y)..Line(height)), 1);
+            for point in [&mut grid.cursor.point, &mut grid.saved_cursor.point] {
+                if point.line.0 > y {
+                    point.line.0 -= 1;
+                }
+            }
+            self.graphics.scroll_region(y, height, 1, false);
+            height -= 1;
+        }
+        if height == i32::from(original.rows) {
+            return;
+        }
+        // Leave room for reflow into the vacated rows before growing
+        // the viewport back. Otherwise narrowing could scroll the first
+        // row into history despite available space at the bottom.
+        let compact = Size {
+            rows: height as u16,
+            ..original
+        };
+        self.term.resize(compact);
+        self.term.resize(Size { cols, ..compact });
+        self.term.resize(Size { cols, ..original });
+    }
     // Alacritty rotates its selection on every scroll (including at the
     // history limit, where neither cursor position nor history length moves).
     // Keep it installed only across a mutation. An erased or partially evicted
@@ -426,9 +499,10 @@ impl Screen {
         let CopyView {
             row,
             anchor,
+            offscreen,
             columns,
         } = view;
-        let cursor = i32::from(*row) - self.offset() as i32;
+        let cursor = i32::from(*row) + *offscreen - self.offset() as i32;
         let mark = anchor.unwrap_or(cursor);
         let start = cursor.min(mark);
         let end = cursor.max(mark);
@@ -460,10 +534,19 @@ impl Screen {
         }
         let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
         *anchor = anchor.map(|_| other);
-        self.show_row(target, row);
+        self.track_endpoint(target, row, offscreen);
         (result, true)
     }
-    fn show_row(&mut self, target: i32, row: &mut u16) {
+    fn track_endpoint(&mut self, target: i32, row: &mut u16, offscreen: &mut i32) {
+        if *offscreen == 0 {
+            self.show_row(target, row);
+        } else {
+            let pos = target + self.offset() as i32;
+            *row = pos.clamp(0, i32::from(self.size.rows) - 1) as u16;
+            *offscreen = pos - i32::from(*row);
+        }
+    }
+    pub(crate) fn show_row(&mut self, target: i32, row: &mut u16) {
         let desired = i32::from((*row).min(self.size.rows - 1)) - target;
         let delta = desired - self.offset() as i32;
         if delta != 0 {
@@ -497,9 +580,10 @@ impl Screen {
         let CopyView {
             row,
             anchor,
+            offscreen,
             columns,
         } = view;
-        let cursor = i32::from(*row) - self.offset() as i32;
+        let cursor = i32::from(*row) + *offscreen - self.offset() as i32;
         let top = self.term.topmost_line().0;
         let mark = anchor.unwrap_or(cursor);
         let (Some(mut from), Some(mut to)) = (
@@ -544,7 +628,7 @@ impl Screen {
         *columns = anchor.map(|_| (left, right));
         let (target, other) = if cursor < mark { (a, b) } else { (b, a) };
         *anchor = anchor.map(|_| other);
-        self.show_row(target, row);
+        self.track_endpoint(target, row, offscreen);
         true
     }
     pub fn scroll(&mut self, lines: i32) {
@@ -771,12 +855,26 @@ impl Screen {
         }
     }
     fn text(&mut self, bytes: &[u8]) {
-        // Autowrap may scroll even when there is no explicit index command.
-        let history = self.term.history_size();
-        self.parser.advance(&mut self.term, bytes);
-        let delta = self.term.history_size() as i32 - history as i32;
-        if delta > 0 {
-            self.scroll_images(self.margins.start, delta)
+        if !self.graphics.has_placements() {
+            self.parser.advance(&mut self.term, bytes);
+            return;
+        }
+        // Alacritty rotates the vi cursor with the content, even when
+        // history is full, on the alternate screen and inside margins.
+        // Put this otherwise unused marker at the last scrolling row.
+        // Limit each batch so it cannot travel beyond the top margin.
+        let bottom = self.margins.end - 1;
+        let height = (bottom - self.margins.start).max(1) as usize;
+        let batch = (height * (self.term.columns() - 1) / 2).max(1);
+        for chunk in bytes.chunks(batch) {
+            let saved = self.term.vi_mode_cursor.point;
+            self.term.vi_mode_cursor.point.line = Line(bottom);
+            self.parser.advance(&mut self.term, chunk);
+            let delta = bottom - self.term.vi_mode_cursor.point.line.0;
+            self.term.vi_mode_cursor.point = saved;
+            if delta > 0 {
+                self.scroll_images(self.margins.start, delta)
+            }
         }
     }
     fn scroll_images(&mut self, top: i32, lines: i32) {
@@ -865,6 +963,9 @@ impl Screen {
             }
             _ => {}
         }
+    }
+    pub(crate) fn paint_pending(&self) -> bool {
+        self.pending.is_some() || self.parser.sync_timeout().sync_timeout().is_some()
     }
     pub fn timeout(&mut self) -> Option<Vec<u8>> {
         if self

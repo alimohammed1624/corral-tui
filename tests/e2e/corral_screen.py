@@ -2,6 +2,7 @@
 
 import argparse
 import concurrent.futures
+import itertools
 import os
 import random
 import re
@@ -42,7 +43,11 @@ def emit(s, text):
     tmp = s.root / "part"
     tmp.write_bytes(text.encode())
     tmp.rename(s.root / "output")
-    until((s.root / "sent").exists, "fixture wrote output")
+    deadline = time.monotonic() + 4
+    while not (s.root / "sent").exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError("fixture wrote output")
+        time.sleep(0.004)
     (s.root / "sent").unlink()
 
 
@@ -58,34 +63,84 @@ def viewport(t, height):
     return lines, cursor
 
 
-def compare(t, s, tag, alternate, op=None):
+class OlderWraps:
+    """Keep only the logical rows wholly outside the primary attach dump."""
+
+    def __init__(self):
+        self.rows = {}
+        self.height = 0
+
+    def capture(self, s, full, width):
+        self.rows.clear()
+        window = s.hc("terminal.read", terminal="t1", lines=0)["text"].split("\n")
+        if full[-len(window) :] == window:
+            self.rows = {
+                i: (row, width) for i, row in enumerate(full[: -len(window)]) if len(row) > width
+            }
+
+    def project(self, full):
+        # A paint turns each unknown soft break into a hard newline.
+        # Change only breaks in unchanged rows at their original indices.
+        projected = []
+        for i, row in enumerate(full):
+            old, width = self.rows.get(i, (None, 0))
+            if old == row:
+                projected.extend(row[x : x + width] for x in range(0, len(row), width))
+            else:
+                self.rows.pop(i, None)
+                projected.append(row)
+        return projected
+
+
+def compare(t, s, tag, alternate, op=None, *, continuations=None, attached_in_alt=False, older=None):
     # The text APIs trim trailing blank lines. Keep the final physical row
     # identifiable while leaving the program cursor in place.
     if op != "blank-grow":
         emit(s, "\0337\033[999;1H#\0338")
     time.sleep(0.035)
-    expected = server_screen(s, tag)
-    h, w = expected["rows"], expected["cols"]
-    history, screen = expected["history"], expected["screen"]
     result = "full"
-    if tag == "H":
+    hard_history = hard_screen = None
+    if older is not None and op in ("reattach", "history"):
+        older.rows.clear()
+    if tag == "R":
+        expected = server_screen(s, tag)
+        h, w = expected["rows"], expected["cols"]
+        history, screen, target = expected["history"], expected["screen"], expected["cursor"]
+    else:
+        state = s.hc("terminal.get", terminal="t1")
+        h, w = state["rows"], state["cols"]
+        vt = core_paint(s, "t1")
+        # The fixture's "sent" file means write(2) returned. A delayed
+        # reader may still have the previous region on screen. Wait for
+        # this operation's output before taking the reference snapshot.
+        if op == "region" and b"region" not in vt:
+            vt = until(lambda: p if b"region" in (p := core_paint(s, "t1")) else None, "region applied")
+        history = []
+        # A positive lines count in alt sends wheel events to the app.
+        # Confirm the actual buffer in addition to tracking fixture writes.
+        assert bool(re.search(rb"\x1b\[\?(?:47|1047|1049)h", vt)) == alternate, "unexpected buffer"
+        positions = re.findall(rb"\x1b\[(\d+);(\d+)H", vt)
+        target = (int(positions[-1][1]) - 1, int(positions[-1][0]) - 1) if positions else None
+
         # terminal.read joins soft wraps and may combine across a scroll
         # region. The observer gives a physical screen independent of the
         # terminal.read history. These fixtures only write ASCII characters.
         def physical(lines):
             return [row[i : i + w].rstrip() for row in lines for i in range(0, max(len(row), 1), w)]
 
-        def observer():
-            page = core_paint(s, "t1").rsplit(b"\x1b[H", 1)[1]
+        def observer(data=None):
+            page = (data if data is not None else core_paint(s, "t1")).rsplit(b"\x1b[H", 1)[1]
             page = re.split(rb"\x1b\[\d+;\d+H", page)[0].decode()
             page = re.sub(r"\x1b\[(\d+)C", lambda m: " " * int(m[1]), page)
             page = re.sub(r"\x1b\[[\d;]*m", "", page)
             assert "\x1b" not in page, repr(page)
             return physical(page.split("\r\n"))
 
-        screen = observer()
+        screen = observer(vt)
         if not alternate:
             full = s.hc("terminal.read", terminal="t1", lines=5000)["text"].split("\n")
+            if older is not None and op in ("fresh", "reattach"):
+                older.capture(s, full, w)
             # After a region scroll, core's text formatter can prefix a
             # continuation with the preceding row's unused columns, even
             # after that row scrolls into history. Only recognize the exact
@@ -110,8 +165,23 @@ def compare(t, s, tag, alternate, op=None):
                             until(lambda: observer() == screen, "restored absolute write")
                         full[j] = row.lstrip()
                         result = "core-padding"
+            # ED1 erases row 1 and the fixture writes "above" in
+            # column 3 of row 2. Core may insert extra padding from the
+            # last nonempty row, even after these cells move to history.
+            for j, row in enumerate(full):
+                if j >= 2 and not full[j - 1] and len(row) > w:
+                    padding = w - len(full[j - 2])
+                    if padding > 0 and row.startswith(" " * (padding + 2) + "above"):
+                        full[j] = row[padding:]
+                        result = "core-padding"
             dump = physical(full)
             history = dump[:-h]
+            if older is not None and older.rows and dump[-h:] == screen:
+                hard = physical(older.project(full))
+                if hard != dump:
+                    hard_history, hard_screen = hard[:-h], hard[-h:]
+            if continuations is None:
+                continuations = set()
             if dump[-h:] != screen:
                 # A wrap into a now-empty next row is represented by one
                 # full-width logical line. Find the exact screen suffix,
@@ -121,12 +191,34 @@ def compare(t, s, tag, alternate, op=None):
                 ]
                 if merged and dump[-len(merged) :] == merged:
                     history = dump[: -len(merged)]
+                    # Keep the physical wrap witness after it scrolls off
+                    # screen. Zooming back with the cursor on the bottom
+                    # confirms both servers pull that blank into view.
+                    continuations.update(
+                        a for a, b in itertools.pairwise(screen) if len(a) == w and not b
+                    )
+                    result = "core-wrap"
+                elif (
+                    op == "above"
+                    and not screen[0]
+                    and len(dump) >= h
+                    and len(dump[-h]) == w
+                    and dump[1 - h :] == screen[1:]
+                ):
+                    # With ED1 the empty first row is the continuation of
+                    # the last history row, so it has no text in the dump.
+                    history = dump[: 1 - h]
+                    result = "core-wrap"
                 elif op == "region":
                     result = "screen-only"
                 else:
                     raise AssertionError(("terminal.read suffix", dump[-h:], screen))
+            if any(row in continuations for row in history):
+                history = [
+                    item for row in history for item in ([row, ""] if row in continuations else [row])
+                ]
+                result = "core-wrap"
         screen += [""] * (h - len(screen))
-    target = expected["cursor"]
     if tag == "H" and op == "blank-grow":
         # Upstream trims the two trailing blanks on attach. They reappear
         # on the server when growing, leaving the client two rows short.
@@ -134,12 +226,24 @@ def compare(t, s, tag, alternate, op=None):
         screen = ["boundary", *screen[3:], "", ""]
         target = (4, 24)
         result = "trimmed"
+    grew = older is not None and 0 < older.height < h
+    if older is not None:
+        older.height = h
     deadline = time.monotonic() + 1.6
     while True:
         actual, cursor = viewport(t, h)
         if actual == screen and cursor == target:
             break
         if time.monotonic() > deadline:
+            if grew and actual == hard_screen and actual != screen and cursor == target:
+                n = s.log().count("Connected")
+                raw(t, "\x02R")
+                until(lambda n=n: s.log().count("Connected") > n, "reconnected for old wraps")
+                until(
+                    lambda: viewport(t, h) == (screen, target), "reconnect restores older wrapped rows"
+                )
+                older.rows.clear()
+                return "older-wrap-grow"
             raise AssertionError(f"{w}x{h} cursor {cursor} != {target}\nlocal={actual}\nserver={screen}")
         time.sleep(0.04)
     if result == "screen-only":
@@ -147,8 +251,7 @@ def compare(t, s, tag, alternate, op=None):
     if alternate:
         assert not history, history[-2:]
     raw(t, "\x02[\x1b[5~")
-    t.wait_for("COPY")
-    view = t.screen()
+    view = until(lambda: v if "COPY" in (v := t.screen()) else None, "copy mode")
     match = re.search(r"COPY ↑(\d+)", view)
     offset = int(match[1]) if match else 0
     rows = [line[25:-1].rstrip() for line in view.splitlines()[2 : 2 + offset]]
@@ -158,12 +261,39 @@ def compare(t, s, tag, alternate, op=None):
     def equivalent(lines):
         return offset == min(h - 1, len(lines)) and rows == (lines[-offset:] if offset else [])
 
-    if tag == "H" and op == "reattach" and not equivalent(history) and history and not history[-1]:
+    if (
+        tag == "H"
+        and (op == "reattach" or attached_in_alt and op == "alt" and not alternate)
+        and not equivalent(history)
+        and history
+        and not history[-1]
+    ):
         while history and not history[-1] and not equivalent(history):
             history.pop()
         result = "trimmed"
+    if (
+        not equivalent(history)
+        and hard_history is not None
+        and hard_screen == screen
+        and equivalent(hard_history)
+    ):
+        return "older-wrap"
     assert equivalent(history), ("scrollback", offset, rows, len(history), history[-(h - 1) :])
     return result
+
+
+def start_fixture(s, tag):
+    command = shlex.join(["python3", str(HERE), "--fixture", str(s.root)])
+    if tag == "H":
+        s.command(HC, "send", "--force", "t1", command)
+    else:
+        s.api(
+            "com.superlogical.terminal.write",
+            session_id=s.sid,
+            block_id=s.bid,
+            args={"data": command + "\r"},
+        )
+    until((s.root / "ready").exists, "fixture started")
 
 
 def run(tag, number, args):
@@ -173,21 +303,43 @@ def run(tag, number, args):
         seed(s)
         cmd = s.corral("--backend", backend)
         cmd[cmd.index("--log") - 1] = args.binary.resolve()
+        if number == -2:
+            start_fixture(s, tag)
+            state = s.hc("terminal.get", terminal="t1") if tag == "H" else server_screen(s, tag)
+            cols = state["cols"]
+            exact = "X" * cols
+            soft = "abcdefghijklmnopqrstuvwxyz" * (cols // 13) + "TAIL"
+            emit(s, "\033c\033[3J" + (exact + "\r\n" + soft + "\r\n") * 10 + "FRESH-END")
+            time.sleep(0.1)
         with Terminal(cmd, cols=106, rows=28) as t:
-            t.wait_for("HISTORYEND")
+            t.wait_for("FRESH-END" if number == -2 else "HISTORYEND")
             # Explicitly select the original block so Rex grants size control.
             raw(t, "\x021")
-            command = shlex.join(["python3", str(HERE), "--fixture", str(s.root)])
-            if tag == "H":
-                s.command(HC, "send", "--force", "t1", command)
+            if number != -2:
+                start_fixture(s, tag)
             else:
-                s.api(
-                    "com.superlogical.terminal.write",
-                    session_id=s.sid,
-                    block_id=s.bid,
-                    args={"data": command + "\r"},
-                )
-            until((s.root / "ready").exists, "fixture started")
+                # Capture history and the screen across real width changes,
+                # before writing any other application content.
+                errors = []
+                older = OlderWraps()
+                phases = {"full": 0, "older-wrap": 0, "older-wrap-grow": 0}
+                for width in [106, 127, 88]:
+                    if width != 106:
+                        t.resize(width, 28)
+                        time.sleep(0.35)
+                    try:
+                        outcome = compare(
+                            t, s, tag, False, "fresh" if width == 106 else "resize", older=older
+                        )
+                        phases[outcome] += 1
+                    except AssertionError as exc:
+                        t.screenshot(args.out / f"{tag}-fresh-wrap-{width}.png")
+                        errors.append(f"{tag} fresh-wrap {width}: {exc}")
+                if errors:
+                    raise AssertionError("\n".join(errors))
+                results = " ".join(f"{k}={v}" for k, v in phases.items())
+                print(f"{tag} fresh-wrap {results} screen-only=0 skipped=0", flush=True)
+                return
             alternate = False
             split = False
             zoom = False
@@ -232,6 +384,38 @@ def run(tag, number, args):
                 "absolute",
             ]
             operations.extend(rng.choices(options, k=max(0, args.steps - len(operations))))
+            if number == -3:
+                # At attach, only scrollback contains this 110-cell logical
+                # line. At 60 columns its old hard breaks cost an extra row.
+                # Grow by two with the cursor on the bottom to expose it.
+                emit(
+                    s,
+                    "\033c\033[3J"
+                    + "B" * 80
+                    + "C" * 30
+                    + "\r\n"
+                    + "".join(f"row{i:02}\r\n" for i in range(23))
+                    + "last",
+                )
+                t.wait_for("row00")
+                n = s.log().count("Connected")
+                raw(t, "\x02R")
+                until(lambda n=n: s.log().count("Connected") > n, "reattached with old wrapped line")
+                t.wait_for("row00")
+                if tag == "R":
+                    raw(t, "\x021")
+                time.sleep(0.23)
+                older = OlderWraps()
+                phases = {"full": 0, "older-wrap": 0, "older-wrap-grow": 0}
+                for width, height, op in [(106, 28, "reattach"), (86, 28, "narrow"), (86, 30, "grow")]:
+                    if op != "reattach":
+                        t.resize(width, height)
+                        time.sleep(0.3)
+                    phases[compare(t, s, tag, False, op, older=older)] += 1
+                    t.screenshot(args.out / f"{tag}-history-wrap-{op}.png")
+                results = " ".join(f"{k}={v}" for k, v in phases.items())
+                print(f"{tag} history-wrap {results} screen-only=0 skipped=0", flush=True)
+                return
             if number == -1:
                 # Named regression. The three history rows are "boundary",
                 # blank, blank. Growing after a fresh attach must reveal all.
@@ -267,7 +451,18 @@ def run(tag, number, args):
                     flush=True,
                 )
                 return
-            counts = {"full": 0, "screen-only": 0, "trimmed": 0, "core-padding": 0}
+            continuations = set()
+            attached_in_alt = False
+            older = OlderWraps()
+            counts = {
+                "full": 0,
+                "older-wrap": 0,
+                "older-wrap-grow": 0,
+                "core-wrap": 0,
+                "screen-only": 0,
+                "trimmed": 0,
+                "core-padding": 0,
+            }
 
             def stats():
                 return " ".join(f"{k}={v}" for k, v in counts.items()) + " skipped=0"
@@ -325,10 +520,26 @@ def run(tag, number, args):
                             "absolute": f"\033[{rng.randint(1, 6)};{rng.randint(2, 24)}Hpick-{step}",
                         }[op]
                         emit(s, data)
-                    outcome = compare(t, s, tag, alternate, op)
+                    if op in ("history", "wide", "narrow") and not alternate:
+                        continuations.clear()
+                    if op == "reattach" and alternate:
+                        attached_in_alt = True
+                    outcome = compare(
+                        t,
+                        s,
+                        tag,
+                        alternate,
+                        op,
+                        continuations=continuations,
+                        attached_in_alt=attached_in_alt,
+                        older=older,
+                    )
+                    if not alternate:
+                        attached_in_alt = False
                     counts[outcome] += 1
                     if outcome == "trimmed":
                         # Independent subsequent steps need a shared history.
+                        older.rows.clear()
                         emit(s, "\033[3J")
                         assert compare(t, s, tag, alternate) == "full"
                 except Exception as exc:
@@ -345,7 +556,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=TARGET / "debug/corral")
     parser.add_argument("--out", type=Path, default=HERE.parent / "artifacts/corral-screen")
-    parser.add_argument("--seed", type=int, nargs="+", default=[61, 743])
+    parser.add_argument("--seed", type=int, nargs="+", action="extend")
     parser.add_argument("--steps", type=int, default=36)
     parser.add_argument("--tag", choices=["H", "R"])
     parser.add_argument("--fixture", type=Path)
@@ -354,9 +565,12 @@ if __name__ == "__main__":
         fixture(args.fixture)
     else:
         args.out.mkdir(parents=True, exist_ok=True)
-        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        seeds = args.seed or [61, 743, 1002, 2004]
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
             jobs = [
-                pool.submit(run, tag, n, args) for n in [*args.seed, -1] for tag in (args.tag or "HR")
+                pool.submit(run, tag, n, args)
+                for n in [-3, -2, *seeds, -1]
+                for tag in (args.tag or "HR")
             ]
             failed = False
             for job in jobs:

@@ -463,26 +463,21 @@ for state in ("working", "blocked"):
     time.sleep(.4)
     paste(t, f"python3 {HERE / 'graphics.py'}")
     t.wait_for("Images ready", timeout=15)
-    path = shot(t, tag + "-graphics")
-    for color in ("#ef325b", "#16cd91", "#456bfa"):
-        assert contains_color(path, color, tolerance=2), path
+    from corral_graphics import server_images, expected, NONE
+    server_images(t, OUT, tag + "-graphics", expected([25]))
     prefix(t, "n")
     t.wait_for("ALTERNATE")
+    server_images(t, OUT, tag + "-hidden", NONE)
     prefix(t, "p")
     t.wait_for("Images ready")
-    path = shot(t, tag + "-cached")
-    for color in ("#ef325b", "#16cd91", "#456bfa"):
-        assert contains_color(path, color, tolerance=2), path
+    server_images(t, OUT, tag + "-cached", expected([25]))
     t.key("q")
     time.sleep(.2)
     n = s.log().count("Connected")
     prefix(t, "shift+r")
     until(lambda: s.log().count("Connected") > n, "manual reconnect")
     t.wait_for("Images ready")
-    path = shot(t, tag + "-reattach")
-    for color in ("#ef325b", "#16cd91"):
-        assert contains_color(path, color, tolerance=2) == (tag == "R"), path
-    assert not contains_color(path, "#456bfa", tolerance=2), path
+    server_images(t, OUT, tag + "-reattach", expected([25])[:2] + [[]] if tag == "R" else NONE)
     line(t, "echo RECONNECTED" + tag)
     t.wait_for("│RECONNECTED" + tag)
 
@@ -543,6 +538,19 @@ def mixed_layout(t, s):
     prefix(t, "o")
     time.sleep(.15)
     assert hc_doc(s) == doc["value"]
+    # A stack creates one fixed visual seam. The surrounding real row
+    # dividers must remain independently draggable in the very same tab.
+    edges = [m.end()-1 for m in re.finditer("┐┌", t.screen().splitlines()[1])]
+    assert len(edges) == 3
+    w, h = t.cell
+    t.drag(edges[-1]*w, 8*h, (edges[-1]+4)*w, 8*h)
+    time.sleep(.24)
+    assert hc_doc(s) == doc["value"] and "Divider disappeared" not in t.screen()
+    t.drag(edges[0]*w, 8*h, (edges[0]+7)*w, 8*h)
+    until(lambda: hc_doc(s) != doc["value"], "real divider beside a stack")
+    changed = hc_doc(s)["spaces"][-1]["tabs"][0]["root"]["children"]
+    assert changed[1] == module and changed[-1]["children"] == stack["children"]
+    shot(t, "mixed-divider")
     close(t, "shift+x")
     until(lambda: len(s.hc("terminal.list")["terminals"]) == 3, "mixed space closed")
 
@@ -915,6 +923,224 @@ def frozen(s):
         assert not worker.is_alive()
 
 
+def layered(s):
+    """The boundary between Rex layers is fixed, their inner splits are real."""
+    def shell(label):
+        return dict(block=dict(flavor="com.superlogical.terminal.shell", label=label))
+    s.api("session.new_split", session_id=s.sid, anchor_id=s.bid,
+          direction="horizontal", side="after", layout=shell("Tiled"))
+    window = s.api("session.view", session_id=s.sid)["windows"][0]
+    s.api("session.new_layer", session_id=s.sid, window_id=window["window_id"],
+          bounds=[.1, .1, .8, .6], layout=dict(
+        split=dict(direction="horizontal", before=shell("FloatA"), after=shell("FloatB"))))
+
+    def ratios():
+        layers = s.api("session.view", session_id=s.sid)["windows"][0]["layers"]
+        return [layer["layout"]["split"]["ratio"] for layer in layers]
+
+    with Terminal(s.corral("--backend", "rex"), cols=146, rows=34) as t:
+        t.wait_for("FloatB")
+        t.wait_for("HISTORYEND")
+        edges = [m.end()-1 for m in re.finditer("┐┌", t.screen().splitlines()[1])]
+        assert len(edges) == 3, t.screen()
+        w, h = t.cell
+        t.drag(edges[1]*w, 8*h, (edges[1]+8)*w, 8*h)
+        time.sleep(.2)
+        assert ratios() == [.5, .5] and "Divider disappeared" not in t.screen()
+        for i, edge in enumerate(edges[::2]):
+            t.drag(edge*w, 8*h, (edge+8)*w, 8*h)
+            until(lambda: ratios()[i] > .58, "Rex split inside layer")
+        shot(t, "R-layers")
+        detach(t)
+
+
+def two_creators(s):
+    """Two real clients append to the same space while a third keeps editing."""
+    import threading
+    stopped = threading.Event()
+    revisions = []
+    def writer():
+        while not stopped.wait(.004):
+            doc = s.hc("doc.get", name="herdr-app")
+            doc["value"]["spaces"][0]["name"] = f"work{doc['version']}"
+            try:
+                s.hc("doc.set", name="herdr-app", **doc)
+                revisions.append(doc["version"])
+            except AssertionError as e:
+                if "conflict" not in str(e):
+                    raise
+
+    with Terminal(s.corral("--backend", "herdr-core"), cols=120, rows=32) as a, \
+         Terminal(s.corral("--backend", "herdr-core"), cols=120, rows=32) as b:
+        for t in [a, b]:
+            t.wait_for("HISTORYEND")
+        with ThreadPoolExecutor(3) as pool:
+            editing = pool.submit(writer)
+            try:
+                def create(t, label):
+                    commands = "".join(f"\x02cecho {label}{i}-%s | sed s/%s/OK/\r" for i in range(4))
+                    t._remote("send-text", "--bracketed-paste=disable", "--", commands)
+                    t.wait_for(f"{label}3-OK")
+                both = [pool.submit(create, t, label) for t, label in [(a, "LEFT"), (b, "RIGHT")]]
+                for task in both:
+                    task.result()
+            finally:
+                stopped.set()
+                editing.result()
+        assert revisions
+        print("Racing appends against", len(revisions), "desktop edits", flush=True)
+        tabs = hc_doc(s)["spaces"][0]["tabs"]
+        assert len(tabs) == 10
+        assert len(s.hc("terminal.list")["terminals"]) == 11
+        addresses = [tab["root"]["children"][0]["content"]["terminal"] for tab in tabs[2:]]
+        def results():
+            recorded = []
+            for addr in addresses:
+                text = s.hc("terminal.read", terminal=addr)["text"]
+                matches = re.findall(r"(?:LEFT|RIGHT)[0-3]-OK", text)
+                if len(matches) != 1:
+                    return None
+                recorded.extend(matches)
+            return sorted(recorded)
+        until(lambda: results() == [f"{side}{i}-OK" for side in ["LEFT", "RIGHT"] for i in range(4)],
+              "eight exact creation destinations")
+        for t, side in [(a, "LEFT"), (b, "RIGHT")]:
+            assert side + "3-OK" in t.screen()
+            shot(t, "H-racing-" + side)
+            detach(t)
+
+
+def creation_tokens(s):
+    """Queue two creations and their input before either can get a reply."""
+    for tag in "HR":
+        with Terminal(s.corral("--backend", backend(tag)), cols=120, rows=32) as t:
+            t.wait_for("HISTORYEND")
+            with paused(s, tag):
+                prefix(t, "c")
+                line(t, "echo FIRST-%s | sed s/%s/OK/")
+                prefix(t, "c")
+                paste(t, "echo SECOND-%s | sed s/%s/OK/")
+            t.wait_for("SECOND-OK")
+            if tag == "H":
+                tabs = hc_doc(s)["spaces"][0]["tabs"]
+                ids = [tab["root"]["children"][0]["content"]["terminal"] for tab in tabs]
+            else:
+                windows = s.api("session.view", session_id=s.sid)["windows"]
+                ids = [w["layers"][0]["blocks"][0]["block_id"] for w in windows]
+            assert len(ids) == 4
+            def screen(addr):
+                return "\n".join(server_screen(s, tag, addr)["screen"])
+            until(lambda: "FIRST-OK" in screen(ids[2]), f"{tag} earlier creation received input")
+            assert "SECOND-OK" in screen(ids[3]) and "FIRST-OK" not in screen(ids[3])
+            assert "SECOND-OK" not in screen(ids[2])
+            assert "FIRST-" not in screen(ids[0]) and "SECOND-" not in screen(ids[0])
+            shot(t, tag + "-created")
+            detach(t)
+
+
+def stream_loss(s):
+    """Cut one Rex data connection, keeping the control channel healthy."""
+    import select
+    import socketserver
+    import threading
+
+    print("Rex isolated output loss, resumed and replacement streams", flush=True)
+    relay = s.root / "relay.sock"
+    connected = threading.Event()
+    allow = threading.Event()
+    allow.set()
+    sockets = []
+
+    class Relay(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            client = self.request
+            try:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    buf = client.recv(8192)
+                    if not buf:
+                        return
+                    head += buf
+                data = head.startswith(b"GET /api/data ")
+                if data and not allow.wait(8):
+                    return
+                with socket.socket(socket.AF_UNIX) as upstream:
+                    upstream.connect(str(s.rex))
+                    if data:
+                        sockets.append(client)
+                        connected.set()
+                    upstream.sendall(head)
+                    while True:
+                        for src in select.select([client, upstream], [], [])[0]:
+                            buf = src.recv(65536)
+                            if not buf:
+                                return
+                            (client if src is upstream else upstream).sendall(buf)
+            except ConnectionError:
+                pass
+
+    raw = s.root / "stream"
+    probe = s.root / "raw-stream.py"
+    probe.write_text(r"""import os, sys, tty
+tty.setraw(0)
+with open(sys.argv[1], "ab", buffering=0) as f:
+    os.write(1, b"\033[?2004hSTREAM-READY\r\n")
+    while data := os.read(0,65536):
+        f.write(data)
+        if b"Z" in data:
+            os.write(1, b"AFTER-RESUME\r\n")
+""")
+    with Relay(str(relay), Handler) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever)
+        thread.start()
+        try:
+            with Terminal(s.corral("--backend", "rex", "--socket", f"rex={relay}"),
+                          cols=114, rows=32) as t:
+                t.wait_for("HISTORYEND")
+                line(t, f"exec python3 {probe} {raw}")
+                t.wait_for("STREAM-READY")
+                assert connected.is_set()
+                count = s.log().count("Connected")
+                start, end = "\x1b[200~", "\x1b[201~"
+                t._remote("send-text", "--bracketed-paste=disable", "--", start + "HEAD")
+                until(lambda: raw.read_bytes() == start.encode(), "open paste")
+                expected = (start + end).encode()
+                for case in ("resume", "replace"):
+                    connected.clear()
+                    allow.clear()
+                    sock = sockets[-1]
+                    if case == "replace":
+                        # WebSocket 1013 tells Rex consumers to request a new snapshot.
+                        sock.sendall(b"\x88\x02" + struct.pack(">H", 1013))
+                    else:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    t.wait_for("stale")
+                    if case == "resume":
+                        t._remote("send-text", "--bracketed-paste=disable", "--", "TAIL" + end)
+                    t.type("BAD")
+                    time.sleep(.2)
+                    assert b"BAD" not in raw.read_bytes() and b"TAIL" not in raw.read_bytes()
+                    shot(t, f"R-stale-{case}")
+                    allow.set()
+                    assert connected.wait(5)
+                    until(lambda: "stale" not in t.screen(), "Rex data stream restored")
+                    t.wait_for("STREAM-READY")
+                    t.type("Z")
+                    expected += b"Z"
+                    until(lambda: raw.read_bytes() == expected, "exact repair before input")
+                    t.wait_for("AFTER-RESUME")
+                    shot(t, f"R-restored-{case}")
+                    assert s.log().count("Connected") == count
+                detach(t)
+        finally:
+            allow.set()
+            proxy.shutdown()
+            thread.join()
+
+
 def frozen_rex(s):
     import signal
     print("quiet and frozen Rex", flush=True)
@@ -982,6 +1208,10 @@ finally:
             else:
                 v = next(b for b in s.hc("terminal.list")["terminals"] if b["address"] == "t1")
             return (v.get("columns", v.get("cols")), v["rows"])
+        t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[O\x1b[I")
+        until(lambda: result.read_bytes().endswith(b"\x1b[I"), "owned focus cycle")
+        assert result.read_bytes()[len(batch):] == b"\x1b[O\x1b[I", result.read_bytes()[-24:]
+        batch += "\x1b[O\x1b[I"
         old = grid()
         prefix(t, "n")
         t.wait_for("ALTERNATE")
@@ -1521,6 +1751,250 @@ def snapshot_links_and_crop(s):
         detach(t)
 
 
+def nvim_focus(s):
+    """Neovim requests DECSET 1004 only after Corral is already focused."""
+    if not shutil.which("nvim"):
+        print("SKIP nvim focus requires Neovim")
+        return
+    print("H/R Neovim tab and window focus on first use, attach and reconnect", flush=True)
+    for tag in "RH":
+        log = s.root / (tag + ".events")
+        log.write_text("")
+        script = s.root / (tag + ".vim")
+        script.write_text(f"""autocmd FocusLost * call writefile(["OUT"], "{log}", "a")
+autocmd FocusGained * call writefile(["IN"], "{log}", "a")
+call setline(1, 'FOCUSNVIM')
+""")
+        expected = []
+
+        def change(event):
+            expected.append(event)
+            until(lambda: len(log.read_text().splitlines()) >= len(expected),
+                  f"{tag} Neovim {event} after {expected[:-1]}", timeout=3)
+            assert log.read_text().splitlines() == expected, log.read_text()
+
+        for start in (True, False):
+            with Terminal(s.corral("--backend", backend(tag)), cols=126, rows=32) as t:
+                if start:
+                    t.wait_for("HISTORYEND")
+                    paste(t, f"TERM=xterm-256color nvim -u NONE -i NONE -n -S {script}")
+                t.wait_for("FOCUSNVIM")
+                time.sleep(.25)
+                assert log.read_text().splitlines() == expected
+
+                def switch_tabs():
+                    prefix(t, "n")
+                    t.wait_for("ALTERNATE")
+                    change("OUT")
+                    prefix(t, "p")
+                    t.wait_for("FOCUSNVIM")
+                    change("IN")
+
+                def switch_window():
+                    t._x("windowfocus", "0")
+                    change("OUT")
+                    t._x("windowfocus", "--sync", t.window)
+                    change("IN")
+
+                if tag == "R":
+                    assert bool(size(s)["owner"]) == start
+                switch_tabs()
+                switch_tabs()
+                switch_window()
+                n = s.log().count("Connected")
+                prefix(t, "shift+r")
+                until(lambda: s.log().count("Connected") > n, "reconnect")
+                t.wait_for("FOCUSNVIM")
+                time.sleep(.2)
+                if not start:
+                    t.type("0")
+                    if tag == "R":
+                        until(lambda: size(s)["owner"], "size ownership after typing")
+                switch_window()
+                if tag == "R":
+                    assert bool(size(s)["owner"]) != start
+                switch_tabs()
+                shot(t, tag + "-nvim-focus")
+                detach(t)
+                assert log.read_text().splitlines() == expected, log.read_text()
+        (OUT / (tag + "-nvim-focus.log")).write_text(log.read_text())
+
+
+def first_focus_loss(s):
+    """A passive session starts focused from the outer terminal's perspective."""
+    print("H/R first focus-out without ownership", flush=True)
+    probe = s.root / "focus.py"
+    probe.write_text(r"""import os, sys, tty
+tty.setraw(0)
+with open(sys.argv[1], "wb", buffering=0) as f:
+    os.write(1, b"\033[?1004hFOCUSREADY\r\n")
+    while True:
+        f.write(os.read(0, 4096))
+""")
+    for tag in "RH":
+        path = s.root / (tag + ".focus")
+        cmd = f"exec python3 {probe} {path}"
+        if tag == "R":
+            s.api("com.superlogical.terminal.write", session_id=s.sid,
+                  block_id=s.bid, args=dict(data=cmd + "\r"))
+        else:
+            s.hc("terminal.send", terminal="t1", text=cmd)
+        until(path.exists, "focus probe")
+        with Terminal(s.corral("--backend", backend(tag)), cols=126, rows=32) as t:
+            t.wait_for("FOCUSREADY")
+            expected = b""
+            for code in ("O", "I", "O", "I"):
+                t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[" + code)
+                expected += ("\x1b[" + code).encode()
+                until(lambda: len(path.read_bytes()) >= len(expected), "focus " + code)
+                assert path.read_bytes() == expected, path.read_bytes()
+                if tag == "R":
+                    state = size(s)
+                    assert state["owner"] is None and state["desired"] == [], state
+            detach(t)
+
+
+def close_churn(s):
+    print("H close after unrelated edits and after a target change", flush=True)
+    with Terminal(s.corral("--backend", "herdr-core"), cols=126, rows=32) as t:
+        t.wait_for("HISTORYEND")
+        for change in (True, False):
+            prefix(t, "x")
+            t.wait_for("Close pane")
+            for i in range(16):
+                doc = s.hc("doc.get", name="herdr-app")
+                doc["value"]["external"] = [change, i]
+                if change and i == 5:
+                    doc["value"]["spaces"][0]["tabs"][0]["root"]["children"][0]["extension"] = 42
+                s.hc("doc.set", name="herdr-app", **doc)
+                time.sleep(.09)
+            t.key("y")
+            if change:
+                t.wait_for("review and try again")
+                assert hc_doc(s) == doc["value"]
+                assert s.hc("terminal.get", terminal="t1")["state"] == "live"
+                shot(t, "H-churn-refused")
+            else:
+                t.wait_for("ALTERNATE")
+                assert hc_doc(s)["spaces"][0]["tabs"] == doc["value"]["spaces"][0]["tabs"][1:]
+                assert hc_doc(s)["external"] == [False, 15]
+                until(lambda: len(s.hc("terminal.list")["terminals"]) == 2, "old pane stopped")
+                shot(t, "H-churn-accepted")
+        detach(t)
+
+
+def named_agents(s):
+    print("H/R named agents, Rex labels and H shared seen turns", flush=True)
+    probe = s.root / "agent.py"
+    probe.write_text(r"""from pathlib import Path
+import time, sys
+flag = Path(sys.argv[1])
+print("READYAGENT", flush=True)
+while True:
+    if flag.exists():
+        for item in flag.read_text().split(","):
+            print("\033]7501;state=" + item + ":app=qa\033\\", end="", flush=True)
+        flag.unlink()
+    time.sleep(.01)
+""")
+
+    def send(status):
+        temp = s.root / "pending"
+        temp.write_text(status)
+        temp.replace(flag)
+        until(lambda: not flag.exists(), "OSC sent")
+
+    def record(addr="t1"):
+        return s.hc("terminal.get", terminal=addr)
+
+    def seen(addr="t1"):
+        return record(addr).get("labels", {}).get("herdr.seen")
+
+    def label(value):
+        s.hc("terminal.label", terminal="t1", labels={"herdr.seen": value})
+
+    for tag in "RH":
+        flag = s.root / (tag + ".osc")
+        with Terminal(s.corral("--backend", backend(tag)), cols=126, rows=32) as t:
+            t.wait_for("HISTORYEND")
+            if tag == "R":
+                rename(t, "comma", "Window deadbeef")
+                rename(t, "shift+4", "Session cafebabe")
+                assert s.api("session.view", session_id=s.sid)["windows"][0]["label"] == "Window deadbeef"
+                assert s.api("session.list")["sessions"][0]["label"] == "Session cafebabe"
+            paste(t, f"exec python3 {probe} {flag}")
+            t.wait_for("READYAGENT")
+            send("working:id=one,blocked:id=two")
+            t.wait_for("! blocked")
+            shot(t, tag + "-named")
+            if tag == "H":
+                assert record()["status"] is None and len(record()["records"]) == 2
+            else:
+                states = s.api("com.superlogical.terminal.program_status", session_id=s.sid,
+                               block_id=s.bid, args={})
+                assert "working" in str(states) and "blocked" in str(states), states
+            send("idle:id=two")
+            t.wait_for("● working")
+            send("idle:id=one")
+            if tag == "R":
+                detach(t)
+                continue
+            t.wait_for("○ idle")
+            send("working")
+            t.wait_for("● working")
+            prefix(t, "n")
+            t.wait_for("ALTERNATE")
+            send("done")
+            t.wait_for("✓ done")
+            assert record()["turn"] == 1 and seen() == "0"
+            shot(t, "H-hidden")
+            t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[O")
+            prefix(t, "p")
+            t.wait_for("READYAGENT")
+            time.sleep(.25)
+            assert seen() == "0"
+            prefix(t, "comma")
+            t.wait_for("Rename")
+            t._remote("send-text", "--bracketed-paste=disable", "--", "\x1b[I")
+            time.sleep(.25)
+            assert seen() == "0"
+            t.key("esc")
+            until(lambda: seen() == "1", "first turn looked at")
+            t.wait_for("○ idle")
+            label("0")
+            t.wait_for("✓ done")
+            time.sleep(.25)
+            assert seen() == "0"
+            prefix(t, "n")
+            t.wait_for("ALTERNATE")
+            prefix(t, "p")
+            t.wait_for("READYAGENT")
+            until(lambda: seen() == "1", "looked at again")
+            label("99")
+            send("working,done")
+            until(lambda: record()["turn"] == 2, "second turn")
+            time.sleep(.25)
+            assert seen() == "99" and seen("t3") is None and seen("t2") == "0"
+            done = s.root / "finish-sibling"
+            s.hc("terminal.send", terminal="t3",
+                 text=r"printf '\033]7501;state=working:app=sibling\007SIBLING\n'; "
+                      f"while [ ! -e {done} ]; do sleep .03; done; "
+                      r"printf '\033]7501;state=idle:app=sibling\007'")
+            until(lambda: record("t3").get("status"), "off-screen agent")
+            assert seen("t3") is None
+            doc = s.hc("doc.get", name="herdr-app")
+            doc["value"]["spaces"][0]["tabs"][0]["root"]["children"].append(
+                dict(type="block", id="another", content=dict(terminal="t3")))
+            s.hc("doc.set", name="herdr-app", **doc)
+            t.wait_for("SIBLING")
+            until(lambda: seen("t3") == "0", "visible, unfocused sibling joins at turn zero")
+            done.touch()
+            until(lambda: seen("t3") == "1", "sibling finished")
+            assert seen() == "99"
+            shot(t, "H-visible-siblings")
+            detach(t)
+
+
 def isolated(check):
     with private() as s:
         seed(s)
@@ -1546,7 +2020,8 @@ def main():
     cases = [
         frozen_rex, frozen, resize_h, resize_r, interrupt_h, interrupt_r, nvim_case,
         focus_cases, rapid_cases, input_cases, edits, close_on_exit,
-        incarnations, colors, snapshot_links_and_crop,
+        nvim_focus, first_focus_loss, close_churn, named_agents,
+        incarnations, colors, snapshot_links_and_crop, stream_loss, creation_tokens, layered, two_creators,
     ] if args.regressions else [live, mutations, recovery]
     if args.ssh:
         cases.append(localhost_ssh)

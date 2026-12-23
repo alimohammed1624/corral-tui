@@ -972,6 +972,57 @@ async fn stack_wrap_unwrap_and_active_successors() {
 }
 
 #[tokio::test]
+async fn additive_split_follows_the_same_child_through_desktop_edits() {
+    let Some(core) = Private::new() else { return };
+    let a = core.endpoint().connect().await.unwrap();
+    let b = core.endpoint().connect().await.unwrap();
+    let first = a
+        .edit()
+        .await
+        .unwrap()
+        .create_space_with_tab("work", program("cat"))
+        .await
+        .unwrap();
+    let mut add = a.edit().await.unwrap();
+    add.expect_terminal(&first.terminal, first.incarnation);
+    let strict = a.edit().await.unwrap();
+    let other = b
+        .edit()
+        .await
+        .unwrap()
+        .split(&first.pane, Axis::Column, program("cat"))
+        .await
+        .unwrap();
+    let mut doc = b.doc_get(LAYOUT).await.unwrap();
+    let space = &mut doc.value["spaces"][0];
+    space["name"] = "renamed".into();
+    let children = &mut space["tabs"][0]["root"]["children"][0]["children"];
+    children[0]["extra"] = json!({"desktop":"keep"});
+    children[1]["size"] = json!({"weight":2});
+    b.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
+    assert!(
+        strict
+            .rename(Target::Pane(&first.pane), "wrong")
+            .await
+            .is_err()
+    );
+    let created = add
+        .split(&first.pane, Axis::Row, program("cat"))
+        .await
+        .unwrap();
+    let doc = b.doc_get(LAYOUT).await.unwrap();
+    let children = &doc.value["spaces"][0]["tabs"][0]["root"]["children"][0]["children"];
+    assert_eq!(children[0]["children"][0]["extra"]["desktop"], "keep");
+    assert_eq!(
+        children[0]["children"][1]["content"]["terminal"],
+        created.terminal
+    );
+    assert_eq!(children[1]["content"]["terminal"], other.terminal);
+    assert_eq!(children[1]["size"]["weight"], 2);
+    assert_eq!(a.list(false).await.unwrap().terminals.len(), 3);
+}
+
+#[tokio::test]
 async fn racing_splits_and_closes_keep_the_survivor_and_refuse_a_moved_pane() {
     let Some(core) = Private::new() else { return };
     let a = core.endpoint().connect().await.unwrap();
@@ -1018,12 +1069,14 @@ async fn racing_splits_and_closes_keep_the_survivor_and_refuse_a_moved_pane() {
 
     let held = a.edit().await.unwrap();
     let moved = b.edit().await.unwrap();
+    let moved_split = a.edit().await.unwrap();
     let mut doc = c.doc_get(LAYOUT).await.unwrap();
     doc.value["spaces"][0]["folder"] = "/tmp".into();
     doc.value["spaces"][0]["tabs"][0]["id"] = "new-tab".into();
     c.doc_set(LAYOUT, &doc.value, doc.version).await.unwrap();
     assert!(
-        held.create_tab(&first.space, "wrong", program("cat"))
+        moved_split
+            .split(&first.pane, Axis::Column, program("cat"))
             .await
             .is_err()
     );
@@ -1035,6 +1088,17 @@ async fn racing_splits_and_closes_keep_the_survivor_and_refuse_a_moved_pane() {
     );
     assert_eq!(a.doc_get(LAYOUT).await.unwrap().value, doc.value);
     assert_eq!(a.list(false).await.unwrap().terminals.len(), 1);
+    let appended = held
+        .create_tab(&first.space, "append", program("cat"))
+        .await
+        .unwrap();
+    let new = a.doc_get(LAYOUT).await.unwrap();
+    assert_eq!(new.value["spaces"][0]["folder"], "/tmp");
+    assert_eq!(
+        new.value["spaces"][0]["tabs"][0],
+        doc.value["spaces"][0]["tabs"][0]
+    );
+    assert_eq!(new.value["spaces"][0]["tabs"][1]["id"], appended.tab);
 }
 
 #[tokio::test]
@@ -1116,4 +1180,76 @@ async fn reviewed_child_guards_edits_and_delayed_shutdown() {
         a.get("t2").await.unwrap().incarnation(),
         new_child.incarnation()
     );
+}
+
+#[tokio::test]
+async fn initial_read_never_scrolls_a_full_screen_program_or_holds_typing() {
+    let Some(core) = Private::new() else { return };
+    let writer = core.endpoint().connect().await.unwrap();
+    let reader = core.endpoint().connect().await.unwrap();
+    let log = core.root.path().join("pty-input");
+    let script = r#"import os,sys,tty
+tty.setraw(0)
+with open(sys.argv[1],"wb",buffering=0) as f:
+    os.write(1,b"PRIMARY-READY")
+    while True:
+        data=os.read(0,65536)
+        f.write(data)
+        if data==b"!":
+            os.write(1,b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[HALTERNATE-READY")
+        else:
+            os.write(1,b"GOT-KEY")
+"#;
+    let rec = writer
+        .run(&Run {
+            argv: vec![
+                "/usr/bin/python3".into(),
+                "-c".into(),
+                script.into(),
+                log.to_string_lossy().into_owned(),
+            ],
+            ..program("")
+        })
+        .await
+        .unwrap();
+    let mut params = Attach::new(&rec.address, 80, 24);
+    let mut typing = writer.attach(&params).await.unwrap();
+    timeout(Duration::from_secs(3), until(&mut typing, "PRIMARY-READY"))
+        .await
+        .unwrap();
+    params.resumed = true;
+    let mut expected = vec![];
+    // First switch after the attach response but before the read. All
+    // subsequent reads start with the alternate screen already active.
+    for i in 0..8 {
+        let mut viewer = reader.attach(&params).await.unwrap();
+        if i == 0 {
+            typing.input(b"!").await.unwrap();
+            timeout(
+                Duration::from_secs(2),
+                until(&mut typing, "ALTERNATE-READY"),
+            )
+            .await
+            .unwrap();
+            expected.push(b'!');
+        }
+        let now = tokio::time::Instant::now();
+        let send = async {
+            typing.input(b"z").await.unwrap();
+            until(&mut typing, "GOT-KEY").await;
+            now.elapsed()
+        };
+        let (batch, elapsed) = timeout(Duration::from_secs(2), async {
+            tokio::join!(viewer.initial_batch(), send)
+        })
+        .await
+        .unwrap();
+        batch.unwrap();
+        expected.push(b'z');
+        eprintln!("typing during attach {i}: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500));
+        assert_eq!(fs::read(&log).unwrap(), expected);
+    }
+    sleep(Duration::from_millis(120)).await;
+    assert_eq!(fs::read(&log).unwrap(), expected);
 }

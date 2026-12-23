@@ -4,7 +4,14 @@ use futures_util::SinkExt;
 use memchr::{memchr, memmem};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep, timeout},
@@ -46,11 +53,32 @@ pub enum TerminalEvent {
 pub struct Terminal {
     rx: mpsc::Receiver<Result<TerminalEvent>>,
     reconnect: mpsc::Sender<()>,
+    interruptions: Arc<AtomicU64>,
+    observed: u64,
+    recovering: bool,
 }
 impl Terminal {
     /// Cancellation safe. None means the stream is closed.
     pub async fn recv(&mut self) -> Option<Result<TerminalEvent>> {
-        self.rx.recv().await
+        let event = self.rx.recv().await?;
+        match &event {
+            Ok(TerminalEvent::Reconnecting) => {
+                self.observed += 1;
+                self.recovering = true;
+            }
+            Ok(TerminalEvent::Snapshot(_) | TerminalEvent::Resumed { .. }) => {
+                self.recovering = false
+            }
+            _ => {}
+        }
+        Some(event)
+    }
+    /// The worker can lose a socket while an unrelated control RPC is
+    /// in flight. Block writes even before the consumer drains its backlog.
+    pub fn interrupted(&self) -> bool {
+        self.rx.is_closed()
+            || self.recovering
+            || self.observed != self.interruptions.load(Ordering::Acquire)
     }
     /// Drop the underlying connection and resume at the next unread byte.
     pub async fn reconnect(&self) -> Result<()> {
@@ -69,11 +97,14 @@ impl Client {
         let (tx, rx) = mpsc::channel(16);
         let (reconnect, mut reset) = mpsc::channel(1);
         let (client, sid, bid) = (self.clone(), sid.to_owned(), bid.to_owned());
+        let interruptions = Arc::new(AtomicU64::new(0));
+        let losses = interruptions.clone();
         tokio::spawn(async move {
             let result = tokio::select! {
                 _=tx.closed()=>Ok(()),
-                r=data.run(&client,&sid,&bid,&tx,&mut reset)=>r
+                r=data.run(&client,&sid,&bid,&tx,&mut reset,&losses)=>r
             };
+            losses.fetch_add(1, Ordering::Release);
             if let Err(e) = result {
                 let _ = tx.send(Err(e)).await;
             }
@@ -88,7 +119,13 @@ impl Client {
                 .await;
             }
         });
-        Ok(Terminal { rx, reconnect })
+        Ok(Terminal {
+            rx,
+            reconnect,
+            interruptions,
+            observed: 0,
+            recovering: false,
+        })
     }
 }
 
@@ -230,6 +267,7 @@ impl Data {
         bid: &str,
         tx: &mpsc::Sender<Result<TerminalEvent>>,
         reset: &mut mpsc::Receiver<()>,
+        losses: &AtomicU64,
     ) -> Result<()> {
         loop {
             let ws = self.ws.as_mut().ok_or(Error::Disconnected)?;
@@ -253,11 +291,14 @@ impl Data {
                     return Err(e);
                 }
                 Err(e) => {
+                    losses.fetch_add(1, Ordering::Release);
                     send(tx, TerminalEvent::Reconnecting).await?;
                     if let Some(event) = self
                         .recover(c, sid, bid, matches!(e, Error::Closed(1013, _)))
                         .await?
+                        && self.framer.is_none()
                     {
+                        // A resumed partial snapshot is still unpainted.
                         send(tx, event).await?
                     }
                     continue;
@@ -283,6 +324,9 @@ impl Data {
                 &chunk[..]
             };
             for event in self.filter.push(live)? {
+                if matches!(event, TerminalEvent::ChildExited(_)) {
+                    losses.fetch_add(1, Ordering::Release);
+                }
                 send(tx, event).await?
             }
         }

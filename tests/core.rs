@@ -930,12 +930,22 @@ fn incremental_tty_keys_focus_mouse_queries_and_limits() {
     assert!(matches!(&events[5],Outer::Key(k) if k.text=="ß"));
     assert!(matches!(&events[6],Outer::Key(k) if k.ui(true).code==KeyCode::Up));
     events.clear();
-    let junk = format!(
-        "\x1b[{}u\x1b]{}\x07\x1b[<0;0;2M\x1b[97;999u\x1b[1114112uz",
-        "1".repeat(100_000),
-        "z".repeat(100_000)
-    );
-    parser.push(junk.as_bytes(), |e| events.push(e));
+    // A malformed but complete mouse or keyboard report must not inject a
+    // command. An overlong prefix or unrecognised OSC is typed text: flush
+    // the limited lookahead and resume normal parsing before a terminator.
+    let junk = format!("\x1b[{}u\x1b]{}", "1".repeat(100_000), "z".repeat(100_000));
+    let mut bytes = Vec::new();
+    for part in junk.as_bytes().chunks(113) {
+        parser.push(part, |e| {
+            let Outer::Key(k) = e else { panic!() };
+            bytes.extend(k.encode(Modes::default()));
+        });
+    }
+    assert_eq!(bytes.len(), junk.len());
+    assert_eq!(bytes, junk.as_bytes());
+    parser.push(b"\x1b[<0;0;2M\x1b[97;999u\x1b[1114112uz", |e| {
+        events.push(e)
+    });
     assert!(matches!(events.as_slice(),[Outer::Key(k)] if k.text=="z"));
 }
 
@@ -1196,14 +1206,20 @@ fn confirmation_requires_visible_prompt_even_after_resize() {
 }
 
 #[test]
-fn later_user_input_revokes_pending_focus() {
+fn creation_follows_only_the_returned_id_and_preserves_input_across_navigation() {
     for action in ['C', 'c', '%'] {
-        for typed in [false, true] {
+        for navigate in [false, true] {
             let mut app = tree_app(1);
             prefix(&mut app);
             key(&mut app, action);
-            if typed {
-                key(&mut app, 'a');
+            let Some((_, Request::Create(token, _))) = app.outbox.last() else {
+                panic!()
+            };
+            let token = *token;
+            tty_bytes(&mut app, b"a\x1b[200~pasted\x1b[201~\r");
+            assert!(input_bytes(&app, 1).is_empty());
+            if navigate {
+                tty_bytes(&mut app, b"\x021");
             }
             let mut next = sessions(1);
             match action {
@@ -1219,7 +1235,20 @@ fn later_user_input_revokes_pending_focus() {
             app.event(0, Event::Tree(next));
             render(&mut app);
             key(&mut app, 'q');
-            let expected = if typed { "1" } else { "2" };
+            assert!(input_bytes(&app, 2).is_empty());
+            assert_eq!(app.focused_id(), Some(&Id::new("demo", 1)));
+            app.event(0, Event::Created(token, Ok(Id::new("demo", 2))));
+            render(&mut app);
+            assert_eq!(
+                input_bytes(&app, 2),
+                if navigate {
+                    b"apasted\r".as_slice()
+                } else {
+                    b"apasted\rq"
+                }
+            );
+            key(&mut app, 'b');
+            let expected = if navigate { "1" } else { "2" };
             assert!(
                 matches!(app.outbox.last(),Some((0,Request::Input(id,_))) if id.local==expected),
                 "{action}"
@@ -1476,24 +1505,20 @@ fn one_read_switches_wait_for_each_destinations_replayed_modes() {
         b"\x02n\x1b[A\x1b[200~test\x1b[201~\x02pfirst\x02nsecond",
     );
     assert!(app.waiting_for_input());
-    for id in [2, 1, 2] {
-        draw_without_ack(&mut app);
-        assert_eq!(app.focused_id(), Some(&Id::new("demo", id)));
-        let dest = Id::new("demo", id);
-        if id == 2 && input_bytes(&app, 2).is_empty() {
-            app.event(0, Event::Terminal(dest.clone(), Output::Reset(size())));
-            app.event(
-                0,
-                Event::Terminal(
-                    dest.clone(),
-                    Output::Replay(b"\x1b[?1h\x1b[?2004h".to_vec()),
-                ),
-            );
-            assert!(input_bytes(&app, 2).is_empty());
-        }
-        assert!(app.waiting_for_input());
-        app.event(0, Event::Attached(dest, Ok(())));
-    }
+    draw_without_ack(&mut app);
+    let dest = Id::new("demo", 2);
+    assert_eq!(app.focused_id(), Some(&dest));
+    assert_eq!(input_bytes(&app, 1), b"first");
+    app.event(0, Event::Terminal(dest.clone(), Output::Reset(size())));
+    app.event(
+        0,
+        Event::Terminal(
+            dest.clone(),
+            Output::Replay(b"\x1b[?1h\x1b[?2004h".to_vec()),
+        ),
+    );
+    assert!(input_bytes(&app, 2).is_empty());
+    app.event(0, Event::Attached(dest, Ok(())));
     assert!(!app.waiting_for_input());
     assert_eq!(input_bytes(&app, 1), b"first");
     assert_eq!(input_bytes(&app, 2), b"\x1bOA\x1b[200~test\x1b[201~second");
@@ -1685,5 +1710,411 @@ fn placement_refresh_never_deletes_live_images() {
         let commands = String::from_utf8_lossy(&out);
         assert!(commands.contains("a=p,") && !commands.contains("a=d,"));
         assert_eq!(commands.contains("a=t,"), y == 1);
+    }
+}
+
+#[test]
+fn erased_continuations_reflow_as_zero_cells_in_both_directions() {
+    for erase in ["\x1b[0J", "\x1b[2K"] {
+        for width in [6, 13] {
+            let mut s = Screen::new(Size::new(10, 7));
+            live(
+                &mut s,
+                &format!("0123456789tail\x1b[2;1H{erase}\x1b[4;1HMARK\x1b[7;1H#\x1b[H"),
+            );
+            assert_eq!(s.line(3), "MARK");
+            s.resize(Size::new(width, 7));
+            assert_eq!(s.line(0), if width == 6 { "012345" } else { "0123456789" });
+            assert_eq!(s.line(if width == 6 { 2 } else { 1 }), "MARK");
+            s.scroll(7);
+            assert_eq!(s.offset(), 0);
+        }
+        let mut s = Screen::new(Size::new(10, 7));
+        live(
+            &mut s,
+            &format!("0123456789tail\x1b[2;1H{erase}\x1b[3;1Hadj\x1b[H"),
+        );
+        s.resize(Size::new(16, 7));
+        assert_eq!(s.line(0), "0123456789adj");
+    }
+}
+#[test]
+fn cursor_can_rejoin_previous_wrapped_history_line() {
+    let mut screen = Screen::new(Size::new(10, 4));
+    live(&mut screen, "0123456789\r\nMARK\x1b[4;1H#\x1b[H");
+    screen.resize(Size::new(6, 4));
+    assert_eq!(screen.line(0), "6789");
+    screen.resize(Size::new(10, 4));
+    assert_eq!(screen.line(0), "0123456789");
+    assert_eq!(screen.line(1), "MARK");
+    assert_eq!(screen.cursor().unwrap().x, 6);
+}
+
+#[test]
+fn creation_burst_replies_can_arrive_in_any_order_and_never_select_a_guest() {
+    for order in [[1, 2], [2, 1]] {
+        let mut app = tree_app(1);
+        app.outbox.clear();
+        tty_bytes(&mut app, b"old\x02cA\x02cB");
+        assert_eq!(input_bytes(&app, 1), b"old");
+        app.event(0, Event::Tree(sessions(2)));
+        app.event(0, Event::Created(99, Ok(Id::new("demo", 2))));
+        assert_eq!(app.focused_id(), Some(&Id::new("demo", 1)));
+        app.event(0, Event::Tree(sessions(4)));
+        for token in order {
+            app.event(0, Event::Created(token, Ok(Id::new("demo", token + 2))));
+        }
+        assert_eq!(app.focused_id(), Some(&Id::new("demo", 4)));
+        draw_without_ack(&mut app);
+        assert!(input_bytes(&app, 3).is_empty());
+        assert!(input_bytes(&app, 4).is_empty());
+        for pane in [4, 3] {
+            app.event(0, Event::Attached(Id::new("demo", pane), Ok(())));
+        }
+        assert_eq!(input_bytes(&app, 2), b"");
+        assert_eq!(input_bytes(&app, 3), b"A");
+        assert_eq!(input_bytes(&app, 4), b"B");
+        tty_bytes(&mut app, b"\x02csecret");
+        app.event(0, Event::Created(3, Err("denied".into())));
+        assert!(render(&mut app).contains("input not sent"));
+        assert_eq!(input_bytes(&app, 4), b"B");
+    }
+}
+#[test]
+fn stale_pane_blocks_input_until_recovery_and_does_not_freeze_its_sibling() {
+    let mut app = tree_app(1);
+    let mut tree = sessions(1);
+    tree[0].tabs[0].root = split();
+    app.event(0, Event::Tree(tree));
+    render(&mut app);
+    let id = Id::new("demo", 1);
+    app.event(
+        0,
+        Event::Terminal(id.clone(), Output::Live(b"last frame\x1b[?1004h".to_vec())),
+    );
+    app.outbox.clear();
+    app.event(0, Event::Stale(id.clone(), Some("stream lost".into())));
+    tty_bytes(&mut app, b"secret\x1b[200~bad\x1b[201~\x1b[I");
+    let frame = render(&mut app);
+    assert!(
+        frame.contains("STALE") && frame.contains("last frame") && frame.contains("input not sent"),
+        "{frame}"
+    );
+    assert!(app.cursor.is_none() && app.outbox.is_empty());
+    tty_bytes(&mut app, b"\x02oOK\x02o");
+    assert_eq!(input_bytes(&app, 2), b"OK");
+    app.event(0, Event::Stale(id, None));
+    tty_bytes(&mut app, b"new");
+    assert_eq!(input_bytes(&app, 1), b"new");
+}
+#[test]
+fn only_confirmed_open_pastes_are_repaired_for_the_exact_incarnation() {
+    for (ack, closed, stamp) in [
+        (true, false, 1),
+        (false, false, 1),
+        (true, true, 1),
+        (true, false, 2),
+    ] {
+        let mut app = tree_app(1);
+        app.event(0, Event::Tree(incarnation(false, 1)));
+        tty_bytes(&mut app, b"\x02n");
+        render(&mut app);
+        let id = app.focused_id().unwrap().clone();
+        app.event(
+            0,
+            Event::Terminal(id.clone(), Output::Live(b"\x1b[?2004h".to_vec())),
+        );
+        app.outbox.clear();
+        key(&mut app, 'a');
+        app.outer(input::Outer::PasteStart);
+        app.outer(input::Outer::Paste("BODY".into()));
+        assert!(matches!(&app.outbox[1].1,Request::Input(_,b) if b==b"\x1b[200~"));
+        if ack {
+            app.event(0, Event::PasteBoundary(id.clone(), true));
+        }
+        if closed {
+            app.outer(input::Outer::PasteEnd);
+            app.event(0, Event::PasteBoundary(id.clone(), false));
+        }
+        app.outbox.clear();
+        app.event(0, Event::Connection(Connection::Reconnecting));
+        app.event(0, Event::Connection(Connection::Connected));
+        app.event(0, Event::Tree(incarnation(false, stamp)));
+        if !closed {
+            app.outer(input::Outer::Paste("TAIL".into()));
+            app.outer(input::Outer::PasteEnd);
+        }
+        key(&mut app, 'z');
+        let frame = render(&mut app);
+        if !closed {
+            assert!(frame.contains("incomplete"));
+        }
+        let bytes: Vec<_> = app
+            .outbox
+            .iter()
+            .filter_map(|(_, r)| {
+                if let Request::Input(_, b) = r {
+                    Some(b.as_slice())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if ack && !closed && stamp == 1 {
+            assert_eq!(bytes, vec![b"\x1b[201~".as_slice(), b"z"]);
+        } else {
+            assert_eq!(bytes, vec![b"z"]);
+        }
+    }
+}
+#[test]
+fn per_divider_permissions_override_the_focused_pane() {
+    for allowed in [false, true] {
+        let mut app = tree_app(1);
+        let mut tree = sessions(1);
+        tree[0].tabs[0].root = split();
+        app.event(0, Event::Tree(tree));
+        app.event(
+            0,
+            Event::Limits(
+                [(
+                    Id::new("demo", if allowed { 1 } else { 3 }),
+                    Capabilities::all() - Capabilities::DIVIDER,
+                )]
+                .into(),
+            ),
+        );
+        render(&mut app);
+        app.outbox.clear();
+        for (column, kind) in [
+            (62, MouseEventKind::Down(MouseButton::Left)),
+            (73, MouseEventKind::Drag(MouseButton::Left)),
+        ] {
+            app.input(Input::Mouse(MouseEvent {
+                column,
+                row: 3,
+                kind,
+                modifiers: Mod::NONE,
+            }));
+        }
+        assert_eq!(
+            app.outbox
+                .iter()
+                .any(|(_, r)| matches!(r,Request::Divider(id,_) if id.local=="3")),
+            allowed
+        );
+    }
+}
+
+#[test]
+fn rapid_escape_keys_never_lock_the_terminal() {
+    let mut app = tree_app(1);
+    for ch in b"P]_^X[O" {
+        app.outbox.clear();
+        let bytes = [b"\x1b".as_slice(), &[*ch], b"iabcvisible"].concat();
+        tty_bytes(&mut app, &bytes);
+        assert_eq!(input_bytes(&app, 1), bytes);
+    }
+    let mut candidates = [
+        b"\x1b[".as_slice(),
+        b"\x1bO",
+        b"\x1b]10;rgb:ff/",
+        b"\x1b_Gi=7",
+        b"\x1b[1;2",
+    ]
+    .map(|data| {
+        let mut parser = input::Parser::default();
+        parser.push(data, |_| panic!("premature dispatch"));
+        (data, parser)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(125));
+    for (data, p) in &mut candidates {
+        app.outbox.clear();
+        p.expire(|e| app.outer(e));
+        p.push(b"k", |e| app.outer(e));
+        assert_eq!(input_bytes(&app, 1), [&data[..], b"k"].concat());
+    }
+}
+#[test]
+fn directional_focus_requires_overlap_with_current_pane() {
+    let mut app = tree_app(1);
+    let mut tree = sessions(1);
+    tree[0].tabs[0].root = Layout::Split {
+        id: Id::new("demo", "outer"),
+        axis: Axis::Columns,
+        ratio: 500,
+        first: Box::new(Layout::Split {
+            id: Id::new("demo", "inner"),
+            axis: Axis::Rows,
+            ratio: 500,
+            first: Box::new(pane(1)),
+            second: Box::new(pane(2)),
+        }),
+        second: Box::new(pane(3)),
+    };
+    app.event(0, Event::Tree(tree));
+    render(&mut app);
+    tty_bytes(&mut app, b"\x02l\x02k\x02j");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 3)));
+    tty_bytes(&mut app, b"\x02h\x02j");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 2)));
+}
+
+#[test]
+fn autocomplete_and_rename_treat_pasted_and_typed_unicode_equally() {
+    let mut app = tree_app(3);
+    tty_bytes(&mut app, b"\x02w");
+    render(&mut app);
+    tty_bytes(&mut app, b"\x1b[B\x1b[200~shell3\x1b[201~\r");
+    assert_eq!(app.focused_id(), Some(&Id::new("demo", 3)));
+    render(&mut app);
+    tty_bytes(&mut app, b"\x02,");
+    render(&mut app);
+    app.input(Input::Paste("東".repeat(70)));
+    tty_bytes(&mut app, b"ABC");
+    assert!(render(&mut app).contains("ABC"));
+    app.input(Input::Paste("東".repeat(137)));
+    assert!(render(&mut app).contains("character limit"));
+    tty_bytes(&mut app, b"\r");
+    assert!(
+        matches!(app.outbox.last(),Some((_,Request::Rename(_,s))) if s.chars().count()==200 && s.contains("ABC"))
+    );
+}
+#[test]
+fn autowrap_rotates_placements_with_full_history_alt_and_margins() {
+    for setup in ["", "\x1b[?1049h", "\x1b[3;12r"] {
+        let mut s = Screen::new(Size::new(80, 12));
+        live(&mut s, &"row\r\n".repeat(5200));
+        live(&mut s, setup);
+        live(
+            &mut s,
+            "\x1b[2J\x1b[10;4H\x1b_Ga=T,i=9,f=24,s=1,v=1,c=8,r=2,C=1;/wAA\x1b\\\x1b[10;16HANCHOR\x1b[12;1H",
+        );
+        live(&mut s, &format!("{}END", "x".repeat(400)));
+        assert!(s.line(4).contains("ANCHOR"), "{setup}");
+        let draw = s
+            .graphics
+            .visible(Rect::new(0, 0, 80, 12), 0, s.modes().alternate);
+        assert_eq!(draw[0].area.y, 4, "{setup}");
+    }
+}
+#[test]
+fn budget_discards_the_oldest_offscreen_image_before_a_visible_one() {
+    let mut g = Graphics::default();
+    let mut command = |data: &str| g.command(data.as_bytes(), (0, 0), size(), false).reply;
+    command("a=T,i=1,f=24,s=1,v=1,C=1;/wAA");
+    for id in 2..=129 {
+        assert!(command(&format!("a=t,i={id},f=24,s=1,v=1;/wAA")).ends_with(b";OK\x1b\\"));
+    }
+    assert!(command("a=p,i=1").ends_with(b";OK\x1b\\"));
+    assert!(
+        String::from_utf8(command("a=p,i=2"))
+            .unwrap()
+            .contains("ENOENT")
+    );
+    assert!(command("a=p,i=129").ends_with(b";OK\x1b\\"));
+}
+
+#[test]
+fn late_graphics_reply_accepts_only_the_probe_and_never_reaches_the_pty() {
+    let mut app = tree_app(1);
+    app.outbox.clear();
+    for response in [
+        "\x1b_Gi=1;OK\x1b\\",
+        "\x1b_Gi=4288711;ERROR\x1b\\",
+        "\x1b_Gi=4288711;OK\x1b\\",
+    ] {
+        let mut parser = input::Parser::default();
+        assert!(!app.kitty);
+        for b in response.bytes() {
+            parser.push(&[b], |event| app.outer(event));
+        }
+    }
+    assert!(app.kitty);
+    assert!(input_bytes(&app, 1).is_empty());
+}
+
+#[test]
+fn creation_queue_overflow_discards_the_entire_command_including_return() {
+    let mut app = tree_app(1);
+    app.outbox.clear();
+    tty_bytes(&mut app, b"\x02cstart");
+    app.outer(input::Outer::PasteStart);
+    app.outer(input::Outer::Paste("x".repeat(4 << 20)));
+    app.outer(input::Outer::PasteEnd);
+    tty_bytes(&mut app, b"end\r");
+    app.event(0, Event::Tree(sessions(2)));
+    app.event(0, Event::Created(1, Ok(Id::new("demo", 2))));
+    render(&mut app);
+    assert!(render(&mut app).contains("queue full"));
+    assert!(input_bytes(&app, 1).is_empty() && input_bytes(&app, 2).is_empty());
+    tty_bytes(&mut app, b"next");
+    assert_eq!(input_bytes(&app, 2), b"next");
+}
+
+#[test]
+fn outer_layer_is_independent_of_pane_deletion_and_presentation() {
+    let mut out = Vec::new();
+    corral::graphics::enable_layer(&mut out).unwrap();
+    let command = std::str::from_utf8(&out).unwrap();
+    assert!(command.starts_with("\x1b7\x1b[H\x1b_Ga=T,"));
+    assert!(command.ends_with("C=1,q=2;AAAAAA==\x1b\\\x1b8"));
+    let id: u32 = command
+        .split_once("i=")
+        .unwrap()
+        .1
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut screen = Screen::new(size());
+    live(
+        &mut screen,
+        &format!("\x1b_Ga=T,i={id},p=1,s=1,v=1,f=24,C=1;/wAA\x1b\\"),
+    );
+    let rect = Rect::new(0, 0, 10, 5);
+    let visible = screen.graphics.visible(rect, 0, false);
+    assert_eq!(visible.len(), 1);
+    assert_ne!(visible[0].image_id(), id);
+    let mut painter = Painter::default();
+    out.clear();
+    painter.update(&mut out, visible).unwrap();
+    live(&mut screen, "\x1b_Ga=d,d=A,q=2\x1b\\");
+    painter
+        .update(&mut out, screen.graphics.visible(rect, 0, false))
+        .unwrap();
+    assert!(
+        !String::from_utf8(out)
+            .unwrap()
+            .contains(&format!("i={id},"))
+    );
+    let mut cleanup = Vec::new();
+    corral::graphics::disable_layer(&mut cleanup).unwrap();
+    assert_eq!(
+        cleanup,
+        format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").as_bytes()
+    );
+}
+
+#[test]
+fn renderer_identity_is_separate_from_graphics_and_limited_to_the_probe() {
+    for (reply, kitty) in [
+        (b"\x1bP>|kitty(0.48.2)\x1b\\".as_slice(), true),
+        (b"\x1bP>|another terminal\x1b\\", false),
+        (b"\x1b[?62;52;c", false),
+    ] {
+        let mut app = tree_app(1);
+        app.outbox.clear();
+        let mut parser = input::Parser::default();
+        parser.expect_version();
+        for b in reply {
+            parser.push(&[*b], |e| app.outer(e));
+        }
+        assert_eq!(app.native_kitty, kitty);
+        assert!(!app.kitty);
+        parser.push(b"\x1b_Gi=4288711;OK\x1b\\\x1bP", |e| app.outer(e));
+        assert!(app.kitty);
+        assert_eq!(input_bytes(&app, 1), b"\x1bP");
     }
 }

@@ -12,6 +12,8 @@ pub enum Outer {
     Paste(String),
     PasteEnd,
     Palette(Vec<u8>),
+    GraphicsSupported,
+    KittyVersion,
 }
 
 #[derive(Default)]
@@ -19,11 +21,9 @@ enum State {
     #[default]
     Ground,
     Escape(Instant),
-    Control(bool),
-    IgnoreControl,
-    StringStart(u8, Instant),
-    String(bool),
-    X10,
+    Control(bool, Instant),
+    Response(u8, Instant),
+    X10(Instant),
     Utf8(bool),
     Paste(usize),
 }
@@ -34,23 +34,20 @@ const PASTE_CHUNK: usize = 32768;
 pub struct Parser {
     state: State,
     buf: Vec<u8>,
-    osc: Option<Vec<u8>>,
+    awaiting_version: bool,
 }
 
 impl Parser {
+    /// Only consider ESC P a DCS while waiting for the startup XTVERSION.
+    pub fn expect_version(&mut self) {
+        self.awaiting_version = true;
+    }
+
     pub fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(Outer)) {
         for &b in bytes {
             match self.state {
                 State::Ground => self.start(b, false, &mut emit),
-                State::Escape(_) => match b {
-                    b'[' | b'O' => self.state = State::Control(b == b'O'),
-                    b'_' | b']' | b'P' | b'^' => self.state = State::StringStart(b, Instant::now()),
-                    27 => {
-                        emit(legacy(27, false));
-                        self.state = State::Escape(Instant::now())
-                    }
-                    _ => self.start(b, true, &mut emit),
-                },
+                State::Escape(_) => self.escape(b, &mut emit),
                 State::Utf8(alt) => {
                     if b & 0xc0 != 0x80 {
                         self.buf.clear();
@@ -66,62 +63,98 @@ impl Parser {
                     self.buf.clear();
                     self.state = State::Ground;
                 }
-                State::StringStart(..) | State::String(_) => {
-                    if matches!(self.state, State::StringStart(b']', _)) {
-                        self.osc = Some(Vec::new());
+                State::Response(intro, _) => {
+                    // Reject non-matching prefixes immediately. ESC P in
+                    // particular is a common pair of Vim commands.
+                    let esc = self.buf.last() == Some(&27);
+                    if esc && b != b'\\' {
+                        self.buf.pop();
+                        self.literal(intro, &mut emit);
+                        self.escape(b, &mut emit);
+                        continue;
                     }
-                    let esc = matches!(self.state, State::String(true));
-                    self.state = if b == 7 || (esc && b == b'\\') {
-                        if let Some(data) = self.osc.take()
-                            && matches!(
-                                data.split(|&c| c == b';').next(),
-                                Some(b"4" | b"10" | b"11" | b"12")
-                            )
-                            && data.windows(4).any(|s| s == b"rgb:")
-                        {
-                            emit(Outer::Palette(data));
+                    if esc || b == 7 {
+                        if esc {
+                            self.buf.pop();
                         }
-                        State::Ground
-                    } else {
-                        if let Some(data) = &mut self.osc {
-                            if data.len() >= 64 || esc {
-                                self.osc = None
-                            } else if b != 27 {
-                                data.push(b)
+                        if intro == b'P' && self.buf.starts_with(b">|") {
+                            self.awaiting_version = false;
+                            if self.buf.starts_with(b">|kitty(") && self.buf.ends_with(b")") {
+                                emit(Outer::KittyVersion);
+                            }
+                        } else if intro == b'_' && self.buf == b"Gi=4288711;OK" {
+                            emit(Outer::GraphicsSupported);
+                        } else if intro == b']' && self.buf.windows(4).any(|s| s == b"rgb:") {
+                            emit(Outer::Palette(std::mem::take(&mut self.buf)));
+                        } else if intro != b'_' || !self.buf.starts_with(b"Gi=") {
+                            self.literal(intro, &mut emit);
+                            if esc {
+                                emit(legacy(b'\\', true))
+                            } else {
+                                emit(legacy(7, false))
                             }
                         }
-                        State::String(b == 27)
+                        self.buf.clear();
+                        self.state = State::Ground;
+                    } else if b == 27 {
+                        self.buf.push(b);
+                    } else if !b.is_ascii_graphic() && b != b' ' || self.buf.len() >= 128 {
+                        self.literal(intro, &mut emit);
+                        self.start(b, false, &mut emit);
+                    } else {
+                        self.buf.push(b);
+                        let expected: &[&[u8]] = if intro == b']' {
+                            &[b"4;", b"10;", b"11;", b"12;"]
+                        } else if intro == b'P' {
+                            &[b">|"]
+                        } else {
+                            &[b"Gi="]
+                        };
+                        if !expected
+                            .iter()
+                            .any(|s| s.starts_with(&self.buf) || self.buf.starts_with(s))
+                        {
+                            self.literal(intro, &mut emit);
+                        }
                     }
                 }
-                State::IgnoreControl => {
-                    if (64..=126).contains(&b) {
-                        self.state = State::Ground
-                    }
-                }
-                State::Control(ss3) => {
+                State::Control(ss3, _) => {
+                    let intro = if ss3 { b'O' } else { b'[' };
                     if (64..=126).contains(&b) {
                         self.state = State::Ground;
+                        if !ss3 && b == b'c' && self.buf.starts_with(b"?") {
+                            self.awaiting_version = false;
+                        }
                         if !ss3 && b == b'~' && self.buf == b"200" {
                             self.state = State::Paste(0);
                             emit(Outer::PasteStart);
                         } else if !ss3 && b == b'M' && self.buf.is_empty() {
-                            self.state = State::X10;
+                            self.state = State::X10(Instant::now());
                         } else if let Some(e) = control_event(&self.buf, b, ss3) {
                             emit(e)
+                        } else if !(!ss3
+                            && (matches!(b, b'u' | b'c') && self.buf.starts_with(b"?")
+                                || b == b'R' && self.buf.contains(&b';')
+                                || matches!(b, b'M' | b'm') && self.buf.starts_with(b"<")
+                                || b == b'u' && !self.buf.is_empty()))
+                        {
+                            self.buf.push(b);
+                            self.literal(intro, &mut emit);
                         }
                         self.buf.clear();
                     } else if self.buf.len() >= 4096 || !(32..=63).contains(&b) {
-                        self.buf.clear();
-                        self.state = if b == 27 {
-                            State::Escape(Instant::now())
-                        } else {
-                            State::IgnoreControl
-                        };
+                        self.literal(intro, &mut emit);
+                        self.start(b, false, &mut emit);
                     } else {
                         self.buf.push(b)
                     }
                 }
-                State::X10 => {
+                State::X10(_) => {
+                    if b < 32 {
+                        self.literal(b'[', &mut emit);
+                        self.start(b, false, &mut emit);
+                        continue;
+                    }
                     self.buf.push(b);
                     if let [code, x, y] = *self.buf.as_slice() {
                         if let Some(e) = pointer(
@@ -179,6 +212,18 @@ impl Parser {
             self.buf.drain(..n);
         }
     }
+    fn escape(&mut self, b: u8, emit: &mut impl FnMut(Outer)) {
+        match b {
+            b'[' | b'O' => self.state = State::Control(b == b'O', Instant::now()),
+            b'P' if self.awaiting_version => self.state = State::Response(b, Instant::now()),
+            b'_' | b']' => self.state = State::Response(b, Instant::now()),
+            27 => {
+                emit(legacy(27, false));
+                self.state = State::Escape(Instant::now())
+            }
+            _ => self.start(b, true, emit),
+        }
+    }
     fn start(&mut self, b: u8, alt: bool, emit: &mut impl FnMut(Outer)) {
         self.state = match b {
             27 => State::Escape(Instant::now()),
@@ -193,23 +238,33 @@ impl Parser {
             _ => State::Ground,
         }
     }
-    /// A lone Escape is indistinguishable from an Alt prefix on legacy ttys.
-    pub fn expire(&mut self) -> Option<Outer> {
-        // Alt+P, Alt+] etc. on legacy terminals start like a DCS or
-        // OSC. Once a payload starts, ignore the whole string through ST.
-        if let State::StringStart(b, at) = self.state
-            && at.elapsed() >= Duration::from_millis(100)
-        {
-            self.state = State::Ground;
-            return Some(legacy(b, true));
+    fn literal(&mut self, intro: u8, emit: &mut impl FnMut(Outer)) {
+        emit(legacy(intro, true));
+        if matches!(self.state, State::X10(_)) {
+            emit(legacy(b'M', false));
         }
-        if let State::Escape(at) = self.state
-            && at.elapsed() >= Duration::from_millis(35)
-        {
-            self.state = State::Ground;
-            return Some(legacy(27, false));
+        for b in self.buf.drain(..) {
+            emit(legacy(b, false));
         }
-        None
+        self.state = State::Ground;
+    }
+    /// On legacy ttys an Alt key or a rapid Escape and another key can
+    /// share a prefix with a reply. Never hold a partial candidate forever.
+    pub fn expire(&mut self, mut emit: impl FnMut(Outer)) {
+        let (intro, at) = match self.state {
+            State::Escape(at) if at.elapsed() >= Duration::from_millis(35) => {
+                self.state = State::Ground;
+                emit(legacy(27, false));
+                return;
+            }
+            State::Response(intro, at) => (intro, at),
+            State::Control(ss3, at) => (if ss3 { b'O' } else { b'[' }, at),
+            State::X10(at) => (b'[', at),
+            _ => return,
+        };
+        if at.elapsed() >= Duration::from_millis(100) {
+            self.literal(intro, &mut emit);
+        }
     }
 }
 
@@ -320,8 +375,11 @@ fn control_event(buf: &[u8], suffix: u8, ss3: bool) -> Option<Outer> {
     if fields.next().is_some() {
         return None;
     }
+    if ss3 && !matches!(suffix, b'A'..=b'F' | b'H' | b'P'..=b'S' | b'p'..=b'y' | b'M') {
+        return None;
+    }
     let number = match suffix {
-        b'u' if char::from_u32(n).is_some() => n,
+        b'u' if !s.is_empty() && char::from_u32(n).is_some() => n,
         b'A' => 57352,
         b'B' => 57353,
         b'C' => 57351,

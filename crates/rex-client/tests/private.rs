@@ -365,6 +365,7 @@ async fn input_resume_output_exit() {
     .unwrap();
     a.write(&s, &b, "d\\n'\r").await.unwrap();
     until(&mut t, "abcd").await;
+    assert!(!t.interrupted());
     t.reconnect().await.unwrap();
     // The shell prompt can arrive in its own frame after "abcd". It
     // belongs to the old stream and must precede the reconnect boundary.
@@ -375,6 +376,7 @@ async fn input_resume_output_exit() {
             other => panic!("expected reconnect, got {other:?}"),
         }
     }
+    assert!(t.interrupted());
     a.write(
         &s,
         &b,
@@ -383,6 +385,7 @@ async fn input_resume_output_exit() {
     .await
     .unwrap();
     assert!(matches!(next(&mut t).await,TerminalEvent::Resumed{offset} if offset>1000));
+    assert!(!t.interrupted());
     let out = until(&mut t, "END").await;
     let out = String::from_utf8(out).unwrap().replace('\r', "");
     let expected = (1..=2000).map(|i| format!("{i}\n")).collect::<String>();

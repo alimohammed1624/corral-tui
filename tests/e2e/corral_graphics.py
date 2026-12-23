@@ -1,7 +1,7 @@
 """Real Kitty pixel checks. Run python3 tests/e2e/corral_graphics.py --binary PATH --out DIR.
 
-Uses only the demo backend and disposable Kitty and tmux instances. The fixture
-also runs directly in Kitty to provide a reference for offsets and cropping.
+Uses isolated Kitty and tmux instances and, when available, private servers.
+The fixture also runs directly in Kitty as a reference for offsets and cropping.
 """
 
 import argparse
@@ -9,8 +9,8 @@ import base64
 import concurrent.futures
 import os
 import shlex
+import shutil
 import signal
-import struct
 import subprocess
 import sys
 import termios
@@ -18,8 +18,8 @@ import time
 import tty
 from pathlib import Path
 
-from graphics import COLORS, ESC, delete, emit, move, show, transmit
-from harness import Terminal, color_bbox
+from graphics import COLORS, ESC, delete, emit, move, png, show, transmit
+from harness import Terminal, wait_for_pixels
 
 ROOT = Path(__file__).resolve().parents[2]
 W, H = 10, 19  # harness DejaVu Sans Mono; checked against Kitty before measuring
@@ -45,6 +45,26 @@ def fixture():
             if key == "g":
                 show()
                 sys.stdout.write(f"{ESC}[3J")
+            elif key == "j":
+                clear()
+                data = base64.b64encode(png(1024, 1024, bytes.fromhex(COLORS[0] + "ff"))).decode()
+                for offset in range(0, len(data), 4096):
+                    params = "a=T,f=100,c=8,r=4,C=1," if offset == 0 else ""
+                    emit(f"{params}q=2,m={int(offset + 4096 < len(data))}", data[offset : offset + 4096])
+                move(1, 8)
+                sys.stdout.write("budget")
+            elif key == "h":
+                sys.stdout.write("row\r\n" * 5200)
+                sys.stdout.write(f"{ESC}[2J{ESC}[H")
+                transmit(44, COLORS[0])
+                place(44, 4, 10)
+                move(16, 10)
+                sys.stdout.write("AT-IMAGE")
+                move(1, rows)
+                sys.stdout.write("BOTTOM")
+            elif key == "w":
+                move(1, rows)
+                sys.stdout.write("x" * (cols * 5) + "END")
             elif key == "s":
                 move(1, rows)
                 sys.stdout.write("\r\n" * 5)
@@ -143,35 +163,85 @@ NONE = [[], [], []]
 
 
 def check(t, out, name, boxes):
-    """Check every solid pixel AND the total count to catch any stray copies."""
     assert t.cell == (W, H), t.cell
-    path = out / (name + ".png")
-    deadline = time.monotonic() + 4
-    t.settle(quiet=0.12)
-    while True:
-        t.screenshot(path)
-        stride = struct.unpack(">I", path.read_bytes()[16:20])[0]
-        pixels = subprocess.check_output(["convert", path, "-depth", "8", "rgb:-"])
-        problems = []
-        for hex_color, rects in zip(COLORS, boxes):
-            color = bytes.fromhex(hex_color)
-            total = sum((r - l) * (b - a) for l, a, r, b in rects)
-            # All fixture colors are distinct, including channel rotations.
-            count = pixels.count(color)
-            if count != total or any(
-                pixels[3 * (y * stride + l) : 3 * (y * stride + r)] != color * (r - l)
-                for l, a, r, b in rects
-                for y in range(a, b)
-            ):
-                problems.append((hex_color, count, total, rects))
-        if not problems:
-            print(name, flush=True)
-            return
-        if time.monotonic() > deadline:
-            (out / (name + ".txt")).write_text(t.screen())
-            actual = [color_bbox(path, c, tolerance=2) for c in COLORS]
-            raise AssertionError(f"{name} {problems}, actual bounds {actual}, {path}")
-        time.sleep(0.08)
+    assert len(boxes) == len(COLORS)
+    return wait_for_pixels(t, out / (name + ".png"), dict(zip(COLORS, boxes)))
+
+
+def server_images(t, out, name, boxes):
+    path = check(t, out, name, boxes)
+    path.with_suffix(".txt").write_text(t.screen())
+
+
+def server_sequence(binary, out, order, slow=False):
+    from corral_servers import HERE, paste, private, seed, switch, until
+
+    with private() as s:
+        seed(s)
+        cmd = s.corral()
+        cmd[cmd.index("--log") - 1] = binary
+        with Terminal(cmd, cols=114, rows=32, timeout=12) as t:
+            t.wait_for("Hseed")
+            t.wait_for("Rseed")
+            for tag in order:
+                switch(t, tag + "seed")
+                t.wait_for("HISTORYEND")
+                key = f"{order}-{tag}"
+                # The first placement in a fresh Kitty may require shader
+                # compilation. Exercise it separately, then clear and resize.
+                paste(t, f"python3 {HERE / 'graphics.py'}")
+                t.wait_for("Images ready")
+                server_images(t, out, key + "-startup", expected([25]))
+                t.key("d")
+                t.wait_for("Images deleted")
+                server_images(t, out, key + "-deleted", NONE)
+                t.key("q")
+                t.resize(120, 34)
+                paste(t, "echo BEFORE-VIM")
+                t.wait_for("│BEFORE-VIM")
+                # Exit a real alternate-screen application before drawing.
+                paste(
+                    t, "TERM=xterm-256color vim -Nu NONE -n -i NONE -c 'call setline(1, \"VIM-READY\")'"
+                )
+                t.wait_for("│VIM-READY")
+                t.type(":q!")
+                t.key("enter")
+                t.wait_for("│BEFORE-VIM")
+                t.resize(114, 32)
+                if slow:
+                    pid = int(t._x("getwindowpid", t.window))
+                    children = Path(f"/proc/{t.server.pid}/task/{t.server.pid}/children")
+                    assert str(pid) in children.read_text().split()
+                    paste(
+                        t,
+                        f"echo WAITS; while [ ! -e {s.root / tag} ]; do sleep .01; done; python3 {HERE / 'graphics.py'}",
+                    )
+                    t.wait_for("│WAITS")
+                    os.kill(pid, signal.SIGSTOP)
+                    try:
+                        (s.root / tag).touch()
+                        time.sleep(0.5)
+                    finally:
+                        os.kill(pid, signal.SIGCONT)
+                else:
+                    paste(t, f"python3 {HERE / 'graphics.py'}")
+                t.wait_for("Images ready")
+                server_images(t, out, key + "-graphics", expected([25]))
+                prefix(t, "n")
+                t.wait_for("ALTERNATE")
+                server_images(t, out, key + "-hidden", NONE)
+                prefix(t, "p")
+                t.wait_for("Images ready")
+                server_images(t, out, key + "-cached", expected([25]))
+                t.key("q")
+                n = s.log().count("Connected")
+                t.key("ctrl+b", "shift+r")
+                until(lambda n=n: s.log().count("Connected") > n, "reconnected")
+                t.wait_for("Images ready")
+                boxes = expected([25])[:2] + [[]] if tag == "R" else NONE
+                server_images(t, out, key + "-reattach", boxes)
+                paste(t, "echo RECONNECTED" + tag)
+                t.wait_for("│RECONNECTED" + tag)
 
 
 def prefix(t, key):
@@ -211,7 +281,7 @@ def run(binary, out):
         check(t, out, "tab-away", NONE)
         prefix(t, "p")
         check(t, out, "tab-return", expected([left, right]))
-        for n in range(5):
+        for n in range(30):
             prefix(t, "n")
             t.wait_for("2 shell")
             t._wait(lambda _: "Images ready" not in t.screen(), "tab hidden", 4)
@@ -321,6 +391,19 @@ def controls(binary, out):
             check(t, out, "delete-range", [[], [], full[2]])
             t.key("5")
             check(t, out, "delete-all", NONE)
+            for i in range(6):
+                t.key("j")
+                t.wait_for("budget")
+                check(t, out, f"budget-{i}", [[cells(25, 2)], [], []])
+                t.key("c")
+                t._wait(lambda _: "budget" not in t.screen(), "cleared page", 5)
+            t.key("h")
+            t.wait_for("BOTTOM")
+            check(t, out, "full-history", [[cells(28, 11)], [], []])
+            t.key("w")
+            t.wait_for("END")
+            check(t, out, "wrapped-history", [[cells(28, 6)], [], []])
+            assert "AT-IMAGE" in t.screen().splitlines()[6]
             t.resize(125, 37)
             t.settle()
             t.key("b")
@@ -329,7 +412,7 @@ def controls(binary, out):
 
 def delayed(binary, out):
     # Pause only this harness's own Kitty process. Its PTY buffers the real
-    # capability query until we resume it, well beyond the former 160ms limit.
+    # capability query until we resume it, beyond the startup probe deadline.
     cmd = [
         "sh",
         "-c",
@@ -346,7 +429,7 @@ def delayed(binary, out):
         os.kill(pid, signal.SIGSTOP)
         try:
             (Path(t.env["HOME"]) / "go").touch()
-            time.sleep(0.5)
+            time.sleep(2.6)
         finally:
             os.kill(pid, signal.SIGCONT)
         t.wait_for("@demo")
@@ -392,5 +475,7 @@ if __name__ == "__main__":
         os.chdir(ROOT)
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             jobs = [pool.submit(check, binary, out) for check in (run, controls, delayed, fallback)]
+            if all(shutil.which(tool) for tool in ("herdr-core", "rex")):
+                jobs.extend(pool.submit(server_sequence, binary, out, order) for order in ("HR", "RH"))
             for job in jobs:
                 job.result()

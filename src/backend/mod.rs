@@ -1,8 +1,11 @@
 //! One actor per connection. IDs are opaque and stable within their backend.
-//! The UI calls run_with_palette with a watch receiver, then queues List then Subscribe, then Attach for each visible pane. Subscribe
-//! publishes an authoritative Tree (including changes since List) and subsequent
-//! replacements. On Attach send Reset, zero or more Replay chunks, then Live,
-//! or a full Grid then patches. Never interleave replay with live output.
+//! The UI starts run_with_palette with a watch receiver and queues List,
+//! Subscribe and then Attach for each visible pane. Subscribe publishes an
+//! authoritative Tree (including changes since List) and subsequent replacements.
+//! For a successful Attach send Reset, zero or more Replay chunks, then Attached
+//! before Live, or a full Grid, Attached and then patches. Never interleave
+//! replay with live output. Created follows the Tree naming the destination.
+//! The UI holds early input for that destination until Attached succeeds.
 //! Visibility(id, None) releases input/size ownership but keeps receiving
 //! output. Visibility(id, Some(size)) resumes a cached stream without replay
 //! or implicit focus. Never resize or claim a hidden stream. Detach stops output.
@@ -185,6 +188,14 @@ impl Target {
         }
     }
 }
+/// A creation with an explicit destination. Tokens are unique per UI run.
+#[derive(Debug, Clone)]
+pub enum Creation {
+    Session,
+    Tab(Id),
+    Split(Id, Axis),
+}
+
 #[derive(Debug)]
 pub enum Request {
     List,
@@ -206,9 +217,15 @@ pub enum Request {
     /// UI sends once per transition when requested by the application. If
     /// Focus already reported focus-in on the wire, coalesce the duplicate.
     FocusReport(Id, bool),
+    /// A foreground frame presented this agent turn. This is metadata only.
+    Seen(Id, u64),
     Resize(Id, Size),
-    CreateSession,
-    CreateTab(Id),
+    /// Reply with exactly one Created outcome. A success follows the Tree
+    /// containing the new pane. Each key and paste belongs to the latest
+    /// creation until explicit navigation. The UI holds it for this exact
+    /// destination through Created and Attached, even after focus moves.
+    /// A failed creation discards its own input and reports the loss.
+    Create(u64, Creation),
     /// Verify the complete set of namespaced pane IDs against a fresh server
     /// view at execution time. Reject a vanished target or mismatched membership.
     Close {
@@ -218,7 +235,6 @@ pub enum Request {
         version: Option<u64>,
     },
     Rename(Target, String),
-    Split(Id, Axis),
     /// Explicit user selection only, never implicit initial focus.
     Focus(Id),
     Divider(Id, u16),
@@ -236,16 +252,30 @@ pub enum Event {
     /// When available, immediately precedes the one Tree it describes.
     TreeVersion(u64),
     Tree(Vec<Session>),
+    /// Complete set of attached agent turns, ordered after their PTY output.
+    AgentTurns(std::collections::HashMap<Id, u64>),
     /// Persistent backend-specific tree diagnostic. None signals recovery.
     TreeProblem(Option<String>),
     Terminal(Id, Output),
+    /// Original creation token and the exact pane ID in the preceding Tree
+    /// (or the empty session ID when the new session contains no panes).
+    /// Return Err on failure, rejection or interruption, never guess by diff.
+    Created(u64, Result<Id, String>),
+    /// Some(reason) freezes the last frame and prohibits all input. None
+    /// resumes only after the replacement stream has delivered its paint.
+    Stale(Id, Option<String>),
+    /// After successfully writing an isolated Input of ESC[200~ (true)
+    /// or ESC[201~ (false), acknowledge the marker in event order before
+    /// any disconnect. Do not acknowledge rejected or failed writes.
+    PasteBoundary(Id, bool),
     /// Exactly one outcome per Attach or Visibility(_, Some(_)), in order per
     /// pane, including cached reveals. Only Ok means input may be sent.
     /// Reset/Grid alone describe screen state and may also occur midstream.
     Attached(Id, Result<(), String>),
     /// In-order PTY size change. Keep the emulator independent of the viewport.
     Size(Id, Size),
-    /// Per-pane action overrides, e.g. terminals outside the desktop layout.
+    /// Per-target action overrides. DIVIDER is checked on Layout::Split.id
+    /// only. Omit DIVIDER for a divider that cannot be changed independently.
     /// CLOSE_TAB and CLOSE_SESSION are absent on every affected pane (or
     /// empty session ID) if unknown desktop content prevents that close.
     Limits(std::collections::HashMap<Id, Capabilities>),

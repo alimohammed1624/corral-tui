@@ -1,3 +1,5 @@
+mod routing;
+use routing::{Destination, Routing, Stroke};
 mod view;
 use crate::{
     backend::{Capabilities as Cap, *},
@@ -23,6 +25,7 @@ pub struct Server {
     connection: Connection,
     sessions: Vec<Session>,
     loaded: bool,
+    turns: HashMap<Id, u64>,
     version: Option<u64>,
     next_version: Option<u64>,
     desktop: HashMap<Id, usize>,
@@ -103,13 +106,6 @@ fn target_name<'a>(target: &Target, tree: &'a [Session]) -> Option<&'a str> {
         }
     })
 }
-// Follow only additions inside the requested parent. Navigation and
-// typing revoke this intent even while a server is still handling the RPC.
-enum Follow {
-    Session,
-    Tab(Id),
-    Split(Id),
-}
 enum Overlay {
     None,
     Help(usize),
@@ -157,8 +153,10 @@ pub struct App {
     opening: HashMap<Id, usize>,
     ready: HashSet<Id>,
     failed: HashMap<Id, String>,
-    deferred: Option<(Id, Vec<input::Outer>)>,
+    route: Routing,
     servers: Vec<Server>,
+    foreground: bool,
+    looked: HashMap<Id, u64>,
     active: usize,
     focus: Option<Id>,
     pending_focus: Option<Id>,
@@ -177,14 +175,14 @@ pub struct App {
     quit_hint: bool,
     pub dirty: bool,
     pub kitty: bool,
+    pub native_kitty: bool,
     pub cell: (u16, u16),
     pub local_demo: bool,
     prefix: char,
     pending: bool,
-    forwarded: HashSet<u32>,
+    forwarded: HashMap<u32, Destination>,
     pub enhanced_keyboard: bool,
     legacy_guard: Option<LegacyClose>,
-    paste: Option<(usize, Id, bool)>,
     sidebar: u16,
     hide_sidebar: bool,
     zoom: bool,
@@ -200,7 +198,6 @@ pub struct App {
     reveal_selection: bool,
     tree_area: Rect,
     message: Option<(String, Instant)>,
-    waiting: Option<(usize, Follow)>,
 }
 
 impl App {
@@ -212,6 +209,7 @@ impl App {
                 connection: Connection::Connecting,
                 sessions: vec![],
                 loaded: false,
+                turns: HashMap::new(),
                 version: None,
                 next_version: None,
                 desktop: HashMap::new(),
@@ -222,6 +220,8 @@ impl App {
             .collect();
         Self {
             servers,
+            foreground: true,
+            looked: HashMap::new(),
             active: 0,
             focus: None,
             pending_focus: None,
@@ -240,19 +240,19 @@ impl App {
             quit_hint: false,
             dirty: true,
             kitty: false,
+            native_kitty: false,
             cell: (8, 16),
             local_demo: false,
             prefix,
             pending: false,
-            forwarded: HashSet::new(),
+            forwarded: HashMap::new(),
             enhanced_keyboard: false,
             legacy_guard: None,
             opening: HashMap::new(),
             ready: HashSet::new(),
             failed: HashMap::new(),
-            deferred: None,
+            route: Routing::default(),
             palette_tx: None,
-            paste: None,
             sidebar,
             hide_sidebar: false,
             zoom: false,
@@ -268,13 +268,15 @@ impl App {
             reveal_selection: true,
             tree_area: Rect::default(),
             message: None,
-            waiting: None,
         }
     }
     fn supports(&self, c: Cap) -> bool {
         let Some(s) = self.servers.get(self.active) else {
             return false;
         };
+        if c == Cap::DIVIDER {
+            return self.tiles.dividers.iter().any(|d| s.allows(&d.id, c));
+        }
         if c.intersects(Cap::RECONNECT | Cap::CREATE_SESSION) {
             return s.supports(c);
         }
@@ -296,23 +298,14 @@ impl App {
         let allowed = match &req {
             Request::Input(id, _)
             | Request::Pointer(id, _)
-            | Request::Focus(id)
             | Request::FocusReport(id, _)
-            | Request::Split(id, _) => self.servers[self.active].allows(id, cap),
+            | Request::Focus(id) => {
+                self.servers[self.active].allows(id, cap) && !self.input_blocked(id)
+            }
+            Request::Divider(id, _) => self.servers[self.active].allows(id, cap),
             _ => self.supports(cap),
         };
         if allowed {
-            let follow = match &req {
-                Request::CreateSession => Some(Follow::Session),
-                Request::CreateTab(session) => Some(Follow::Tab(session.clone())),
-                Request::Split(id, _) => self.servers[self.active]
-                    .locate(id)
-                    .map(|(_, tab)| Follow::Split(tab.id.clone())),
-                _ => None,
-            };
-            if let Some(follow) = follow {
-                self.waiting = Some((self.active, follow));
-            }
             self.outbox.push((self.active, req))
         } else {
             self.unavailable("Unavailable on this backend")
@@ -360,13 +353,14 @@ impl App {
         if self.screen().is_some_and(|s| s.modes().focus)
             && let Some(id) = self.focus.clone()
             && self.attached.contains_key(&id)
+            && !self.input_blocked(&id)
             && !self.hidden.contains(&id)
         {
             self.request(Cap::INPUT, Request::FocusReport(id, on))
         }
     }
     fn select(&mut self, server: usize, id: Option<Id>) {
-        self.waiting = None;
+        self.route.follow = None;
         self.set_selection(server, id, true)
     }
     fn set_selection(&mut self, server: usize, id: Option<Id>, explicit: bool) {
@@ -418,51 +412,8 @@ impl App {
         }
         self.focus_event(true);
     }
-    // A tty read can include navigation and a whole following command.
-    // Stop reading at the next read boundary, and retain this read's tail
-    // unencoded until the destination's actual terminal modes are known.
-    pub fn waiting_for_input(&self) -> bool {
-        self.deferred.is_some()
-    }
-    fn defer(&mut self, event: input::Outer) -> bool {
-        let Some(id) = self.focus.clone() else {
-            self.notice("No active pane");
-            return true;
-        };
-        if id.exited {
-            self.notice("Program has ended");
-            return true;
-        }
-        if let Some(reason) = self.failed.get(&id).cloned() {
-            self.notice(&reason);
-            return true;
-        }
-        if !self.supports(Cap::INPUT) {
-            self.unavailable("Input unavailable");
-            return true;
-        }
-        if self.ready.contains(&id) && !self.hidden.contains(&id) {
-            return false;
-        }
-        self.deferred = Some((id, vec![event]));
-        true
-    }
-    fn resolve_input(&mut self) {
-        let Some((id, _)) = &self.deferred else {
-            return;
-        };
-        if Some(id) != self.focus.as_ref() || !self.servers[self.active].loaded {
-            self.deferred = None;
-            self.notice("Destination disappeared · queued input not sent");
-        } else if let Some(reason) = self.failed.get(id).cloned() {
-            self.deferred = None;
-            self.notice(&format!("Input not sent · {reason}"));
-        } else if self.ready.contains(id) && !self.hidden.contains(id) {
-            let (_, events) = self.deferred.take().unwrap();
-            for event in events {
-                self.outer(event)
-            }
-        }
+    fn input_blocked(&self, id: &Id) -> bool {
+        self.route.stale.contains_key(id) || self.route.repair.contains(id)
     }
     pub fn event(&mut self, i: usize, event: Event) {
         // A switcher belongs to the user, not to either connection. Keep
@@ -488,7 +439,7 @@ impl App {
         } else {
             self.apply_event(i, event);
         }
-        self.resolve_input();
+        self.resolve_input(i);
     }
     fn apply_event(&mut self, i: usize, event: Event) {
         self.dirty = true;
@@ -509,15 +460,11 @@ impl App {
                         self.drag = None;
                         self.forwarded.clear();
                     }
-                    if matches!(self.waiting,Some((j,_)) if j==i) {
-                        self.waiting = None;
-                    }
-                    if self.paste_backend() == Some(i) {
-                        self.paste = None
-                    }
+                    self.disconnected(i);
                     self.servers[i].problem = None;
                     self.servers[i].limits.clear();
                     self.servers[i].loaded = false;
+                    self.servers[i].turns.clear();
                     self.servers[i].version = None;
                     self.servers[i].next_version = None;
                     self.servers[i].desktop.clear();
@@ -531,11 +478,13 @@ impl App {
             Event::TreeProblem(text) => {
                 self.servers[i].problem = text.map(|s| clean(&s));
             }
-            Event::Error(text) => {
-                if matches!(self.waiting,Some((j,_)) if j==i) {
-                    self.waiting = None;
+            Event::Error(text) => self.notice(&text),
+            Event::Created(token, result) => self.created(i, token, result),
+            Event::Stale(id, reason) => self.stale(i, id, reason),
+            Event::PasteBoundary(id, open) => {
+                if self.servers[i].locate(&id).is_some() {
+                    self.route.boundary(id, open)
                 }
-                self.notice(&text)
             }
             Event::Limits(limits) => {
                 self.servers[i].limits = limits;
@@ -614,14 +563,19 @@ impl App {
                     } else {
                         screen.apply(out)
                     };
-                    if !reply.is_empty() && self.servers[i].allows(&id, Cap::INPUT) {
+                    if !reply.is_empty()
+                        && !self.input_blocked(&id)
+                        && self.servers[i].allows(&id, Cap::INPUT)
+                    {
                         self.outbox.push((i, Request::AutomaticInput(id, reply)))
                     }
                 }
             }
             Event::DesktopContent(counts) => self.servers[i].next_desktop = counts,
             Event::TreeVersion(v) => self.servers[i].next_version = Some(v),
+            Event::AgentTurns(turns) => self.servers[i].turns = turns,
             Event::Tree(sessions) => {
+                self.servers[i].turns.clear();
                 if self.active == i {
                     if let Some(old) = &self.focus
                         && let Some(new) = sessions
@@ -673,40 +627,6 @@ impl App {
                     .map(|(s, t)| (s.id.clone(), t.id.clone()));
                 let prev: HashSet<_> = server.panes().map(|p| p.id.clone()).collect();
                 let was_loaded = server.loaded;
-                let new = self
-                    .waiting
-                    .as_ref()
-                    .filter(|(j, _)| *j == i && i == self.active)
-                    .and_then(|(_, follow)| {
-                        sessions.iter().find_map(|session| match follow {
-                            Follow::Session
-                                if !server.sessions.iter().any(|s| s.id == session.id) =>
-                            {
-                                Some(session_focus(session))
-                            }
-                            Follow::Tab(sid) if *sid == session.id => session
-                                .tabs
-                                .iter()
-                                .find(|tab| {
-                                    !server
-                                        .sessions
-                                        .iter()
-                                        .flat_map(|s| &s.tabs)
-                                        .any(|old| old.id == tab.id)
-                                })
-                                .and_then(tab_focus),
-                            Follow::Split(tid) => {
-                                session.tabs.iter().find(|t| t.id == *tid).and_then(|t| {
-                                    t.root
-                                        .panes()
-                                        .into_iter()
-                                        .find(|p| !prev.contains(&p.id))
-                                        .map(|p| p.id.clone())
-                                })
-                            }
-                            _ => None,
-                        })
-                    });
                 server.sessions = sessions;
                 server.loaded = true;
                 server.version = server.next_version.take();
@@ -726,12 +646,11 @@ impl App {
                     {
                         self.screens.insert(ended.clone(), screen);
                     }
-                    if self
-                        .paste
-                        .as_ref()
-                        .is_some_and(|(_, target, _)| target == id)
-                    {
-                        self.paste = None
+                    if self.route.removed(id) {
+                        self.message = Some((
+                            "Destination disappeared · queued input not sent".into(),
+                            Instant::now() + Duration::from_secs(4),
+                        ));
                     }
                     self.hidden.retain(|p| p != id);
                     if self.attached.remove(id).is_some() {
@@ -755,15 +674,7 @@ impl App {
                                 .iter()
                                 .any(|s| s.tabs.is_empty() && s.id == *id)
                     });
-                if matches!(self.waiting,Some((j,_)) if j==i)
-                    && !matches!(self.overlay, Overlay::None)
-                {
-                    self.waiting = None;
-                }
-                if self.waiting.is_some() && new.is_some() {
-                    self.waiting = None;
-                    self.select(i, new);
-                } else if lost || self.initial_selection && !panes.is_empty() {
+                if lost || self.initial_selection && !panes.is_empty() {
                     // Prefer a surviving sibling, then the same session.
                     let target = previous
                         .and_then(|(sid, tid)| {
@@ -841,6 +752,8 @@ impl App {
             if let Some(bytes) = timeout {
                 self.dirty = true;
                 if !bytes.is_empty()
+                    && !self.route.repair.contains(id)
+                    && !self.route.stale.contains_key(id)
                     && let Some(i) = self.servers.iter().position(|s| s.allows(id, Cap::INPUT))
                 {
                     self.outbox
@@ -850,21 +763,6 @@ impl App {
         }
         if evicted {
             self.cancel_overlay("Selection evicted from scrollback");
-        }
-    }
-    fn send(&mut self, bytes: Vec<u8>) {
-        if !bytes.is_empty()
-            && let Some(id) = self.focus.clone()
-        {
-            if let Some((i, Request::Input(target, data))) = self.outbox.last_mut()
-                && *i == self.active
-                && target == &id
-                && data.len() + bytes.len() <= 65536
-            {
-                data.extend(bytes);
-            } else {
-                self.request(Cap::INPUT, Request::Input(id, bytes))
-            }
         }
     }
     fn cycle(&mut self, delta: isize, panes: bool) {
@@ -929,6 +827,9 @@ impl App {
         self.popup_offset = 0;
         self.overlay_keys.clear();
         self.pending = false;
+        if !matches!(key.code, K::Char('b' | 'z')) {
+            self.route.follow = None;
+        }
         let focus = self.focus.clone().filter(|_| self.current().is_some());
         match key.code {
             K::Char('d' | 'q') => self.quit = true,
@@ -937,12 +838,12 @@ impl App {
             K::Char('b') => self.hide_sidebar = !self.hide_sidebar,
             K::Char('z') => self.zoom = !self.zoom,
             K::Char('R') => self.request(Cap::RECONNECT, Request::Reconnect),
-            K::Char('C') => self.request(Cap::CREATE_SESSION, Request::CreateSession),
+            K::Char('C') => self.create(Cap::CREATE_SESSION, Creation::Session),
             K::Char('c') => {
                 if let Some(s) = self.selected_session() {
-                    self.request(Cap::CREATE_TAB, Request::CreateTab(s.id.clone()))
+                    self.create(Cap::CREATE_TAB, Creation::Tab(s.id.clone()))
                 } else {
-                    self.request(Cap::CREATE_SESSION, Request::CreateSession)
+                    self.create(Cap::CREATE_SESSION, Creation::Session)
                 }
             }
             K::Char('%' | '"' | '|' | '-') => {
@@ -953,7 +854,7 @@ impl App {
                         Axis::Rows
                     };
                     self.zoom = false;
-                    self.request(Cap::SPLIT, Request::Split(id, axis))
+                    self.create(Cap::SPLIT, Creation::Split(id, axis))
                 }
             }
             K::Char('n') => self.cycle(1, false),
@@ -1042,31 +943,44 @@ impl App {
             .iter()
             .filter_map(|(id, r)| {
                 let (a, b) = center(r);
-                let (along, cross) = match k {
-                    K::Left | K::Char('h') => (x - a, y - b),
-                    K::Right | K::Char('l') => (a - x, y - b),
-                    K::Up | K::Char('k') => (y - b, x - a),
-                    _ => (b - y, x - a),
+                let horizontal = here.x < r.right() && r.x < here.right();
+                let vertical = here.y < r.bottom() && r.y < here.bottom();
+                let edge = match k {
+                    K::Left | K::Char('h') if vertical => {
+                        (here.x.checked_sub(r.right())?, (y - b).abs())
+                    }
+                    K::Right | K::Char('l') if vertical => {
+                        (r.x.checked_sub(here.right())?, (y - b).abs())
+                    }
+                    K::Up | K::Char('k') if horizontal => {
+                        (here.y.checked_sub(r.bottom())?, (x - a).abs())
+                    }
+                    K::Down | K::Char('j') if horizontal => {
+                        (r.y.checked_sub(here.bottom())?, (x - a).abs())
+                    }
+                    _ => return None,
                 };
-                (along > 0).then_some((along + cross.abs() * 2, id))
+                Some((edge, id))
             })
             .min_by_key(|(d, _)| *d);
         if let Some((_, id)) = best {
             self.select(self.active, Some(id.clone()))
-        } else if self.zoom {
-            self.cycle(1, true)
         }
     }
     fn copy_key(&mut self, k: K, view: CopyView) {
         let CopyView {
             mut row,
             mut anchor,
+            offscreen,
             columns,
         } = view;
         let Some(s) = self.focused_mut() else { return };
         let max = s.size.rows - 1;
         row = row.min(max);
-        let location = i32::from(row) - s.offset() as i32;
+        let location = i32::from(row) + offscreen - s.offset() as i32;
+        if offscreen != 0 && !matches!(k, K::Char('y' | 'q' | ']') | K::Esc | K::Enter) {
+            s.show_row(location, &mut row);
+        }
         match k {
             K::Esc | K::Char('q' | ']') => {
                 s.bottom();
@@ -1115,6 +1029,7 @@ impl App {
         self.overlay = Overlay::Copy(CopyView {
             row,
             anchor,
+            offscreen: 0,
             columns: if anchor == view.anchor && i32::from(row) - s.offset() as i32 == location {
                 columns
             } else {
@@ -1275,7 +1190,7 @@ impl App {
     }
     fn mouse(&mut self, event: MouseEvent) {
         if matches!(event.kind, M::Down(_) | M::ScrollUp | M::ScrollDown) {
-            self.waiting = None;
+            self.route.follow = None;
             self.initial_selection = false;
         }
         if let Some(capture) = &mut self.capture {
@@ -1339,13 +1254,13 @@ impl App {
                 self.select(*i, id.clone());
                 return;
             }
-            if self.supports(Cap::DIVIDER)
-                && let Some(d) = self
-                    .tiles
-                    .dividers
-                    .iter()
-                    .rev()
-                    .find(|d| d.hit.contains(pos))
+            if let Some(d) = self
+                .tiles
+                .dividers
+                .iter()
+                .rev()
+                .find(|d| d.hit.contains(pos))
+                && self.servers[self.active].allows(&d.id, Cap::DIVIDER)
             {
                 self.drag = Some(d.clone());
                 return;
@@ -1366,11 +1281,13 @@ impl App {
         if x == r.x || y == r.y || x + 1 >= r.right() || y + 1 >= r.bottom() {
             return;
         }
+        let blocked = self.input_blocked(&id);
         let Some(s) = self.screens.get_mut(&id) else {
             return;
         };
         let mode = s.modes();
-        let can_report = self.ready.contains(&id)
+        let can_report = !blocked
+            && self.ready.contains(&id)
             && !self.hidden.contains(&id)
             && self.servers[self.active].allows(&id, Cap::INPUT);
         if can_report
@@ -1425,15 +1342,19 @@ impl App {
                 let data = input::key(KeyEvent::new(code, Mod::NONE), mode).repeat(3);
                 self.request(Cap::INPUT, Request::Input(id, data));
             } else {
+                let old = s.offset() as i32;
                 s.scroll(if event.kind == M::ScrollUp { 3 } else { -3 });
                 if let Overlay::Copy(view) = &mut self.overlay {
-                    view.columns = None;
+                    // Scrolling the viewport must not move either endpoint
+                    // of a marked range, including partial rows after reflow.
+                    if view.anchor.is_some() {
+                        let target = i32::from(view.row) + view.offscreen - old + s.offset() as i32;
+                        view.row = target.clamp(0, i32::from(s.size.rows) - 1) as u16;
+                        view.offscreen = target - i32::from(view.row);
+                    }
                 }
             }
         }
-    }
-    pub fn paste_backend(&self) -> Option<usize> {
-        self.paste.as_ref().map(|(i, _, _)| *i)
     }
     pub fn outer(&mut self, event: input::Outer) {
         use input::Outer;
@@ -1448,10 +1369,6 @@ impl App {
             }
             return;
         }
-        if let Some((_, tail)) = &mut self.deferred {
-            tail.push(event);
-            return;
-        }
         if let Some(g) = &mut self.legacy_guard {
             if let Outer::Key(k) = &event
                 && k == &g.key
@@ -1463,56 +1380,43 @@ impl App {
                 return;
             }
             self.flush_legacy();
-            if let Some((_, tail)) = &mut self.deferred {
-                tail.push(event);
-                return;
-            }
         }
         self.dirty = true;
         match event {
             Outer::Palette(_) => unreachable!(),
+            Outer::GraphicsSupported => self.kitty = true,
+            Outer::KittyVersion => self.native_kitty = true,
             Outer::Key(k) => self.handle_key(k),
             Outer::Event(e) => self.input(e),
             Outer::PasteStart => {
-                self.waiting = None;
                 self.initial_selection = false;
-                self.paste = None;
+                self.route.paste = None;
                 if matches!(self.overlay, Overlay::None)
                     && !self.pending
-                    && self.defer(Outer::PasteStart)
+                    && let Some(dest) = self.destination()
                 {
-                    return;
-                }
-                if matches!(self.overlay, Overlay::None)
-                    && !self.pending
-                    && self.supports(Cap::INPUT)
-                    && let (Some(id), Some(screen)) = (self.focus.clone(), self.screen())
-                {
-                    let bracket = screen.modes().bracketed_paste;
-                    self.paste = Some((self.active, id, bracket));
-                    if bracket {
-                        self.send(b"\x1b[200~".to_vec())
-                    }
+                    self.route.paste = Some(dest.clone());
+                    self.route_input(dest, Stroke::Start);
                 }
             }
             Outer::Paste(text) => {
-                if let Some((i, id, bracket)) = &self.paste {
-                    let data = if *bracket {
-                        text.replace(['\x1b', '\u{9b}'], "").into_bytes()
-                    } else {
-                        input::paste(&text, Modes::default())
-                    };
-                    if !data.is_empty() {
-                        self.outbox.push((*i, Request::Input(id.clone(), data)))
-                    }
+                if let Some(dest) = self.route.paste.clone() {
+                    self.route_input(dest, Stroke::Text(text));
                 } else if let Overlay::Switch(s, _) | Overlay::Rename(_, s) = &mut self.overlay {
-                    s.extend(clean(&text).chars().take(200usize.saturating_sub(s.len())));
+                    s.extend(
+                        clean(&text)
+                            .chars()
+                            .take(EDIT_LIMIT.saturating_sub(s.chars().count())),
+                    );
+                    if let Overlay::Switch(_, index) = &mut self.overlay {
+                        *index = 0;
+                        self.popup_offset = 0;
+                    }
                 }
             }
             Outer::PasteEnd => {
-                if let Some((i, id, true)) = self.paste.take() {
-                    self.outbox
-                        .push((i, Request::Input(id, b"\x1b[201~".to_vec())))
+                if let Some(dest) = self.route.paste.take() {
+                    self.route_input(dest, Stroke::End);
                 }
             }
         }
@@ -1536,7 +1440,6 @@ impl App {
         if key.kind == KeyEventKind::Release {
             self.overlay_keys.remove(&key.number);
         } else if !key.modifier_only() {
-            self.waiting = None;
             self.initial_selection = false;
         }
         if key.kind == KeyEventKind::Repeat && self.overlay_keys.contains(&key.number) {
@@ -1549,16 +1452,15 @@ impl App {
             return;
         }
         if key.kind != KeyEventKind::Press {
-            let owned = if key.kind == KeyEventKind::Release {
+            let owner = if key.kind == KeyEventKind::Release {
                 self.forwarded.remove(&key.number)
             } else {
-                self.forwarded.contains(&key.number)
+                self.forwarded.get(&key.number).cloned()
             };
-            if owned
+            if let Some(dest) = owner
                 && (key.kind == KeyEventKind::Release || matches!(self.overlay, Overlay::None))
-                && let Some(s) = self.screen()
             {
-                self.send(key.encode(s.modes()))
+                self.route_input(dest, Stroke::Key(key))
             }
             return;
         }
@@ -1629,25 +1531,16 @@ impl App {
         {
             self.quit = true
         } else {
-            if !self.focus.as_ref().is_some_and(|id| {
-                self.ready.contains(id)
-                    && !id.exited
-                    && !self.hidden.contains(id)
-                    && self.servers[self.active].allows(id, Cap::INPUT)
-            }) && self.defer(input::Outer::Key(key.clone()))
-            {
-                return;
-            }
             self.pending = false;
-            if let Some(s) = self.focused_mut() {
-                s.bottom();
-                let modes = s.modes();
-                if (self.enhanced_keyboard || key.enhanced || modes.keyboard & 2 != 0)
+            if let Some(dest) = self.destination() {
+                if (self.enhanced_keyboard
+                    || key.enhanced
+                    || self.screen().is_some_and(|s| s.modes().keyboard & 2 != 0))
                     && self.forwarded.len() < 256
                 {
-                    self.forwarded.insert(key.number);
+                    self.forwarded.insert(key.number, dest.clone());
                 }
-                self.send(key.encode(modes));
+                self.route_input(dest, Stroke::Key(key));
             }
             return;
         }
@@ -1670,8 +1563,12 @@ impl App {
                 self.outer(input::Outer::Paste(text));
                 self.outer(input::Outer::PasteEnd);
             }
-            Input::FocusGained => self.focus_event(true),
+            Input::FocusGained => {
+                self.foreground = true;
+                self.focus_event(true)
+            }
             Input::FocusLost => {
+                self.foreground = false;
                 self.release_pointer();
                 self.focus_event(false);
             }
@@ -1701,12 +1598,17 @@ fn is_prefix(key: KeyEvent, prefix: char) -> bool {
     key.modifiers == Mod::CONTROL
         && matches!(key.code,K::Char(c) if c.eq_ignore_ascii_case(&prefix))
 }
+const EDIT_LIMIT: usize = 200;
 fn edit(text: &mut String, k: K) {
     match k {
         K::Backspace => {
             text.pop();
         }
-        K::Char(c) if !c.is_control() && text.len() < 200 => text.push(c),
+        K::Char(c)
+            if crate::printable(c) && c != '\u{10eeee}' && text.chars().count() < EDIT_LIMIT =>
+        {
+            text.push(c)
+        }
         _ => {}
     }
 }

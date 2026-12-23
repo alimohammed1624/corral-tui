@@ -104,10 +104,15 @@ impl Config {
             .or_else(|| value.strip_prefix("c-"))
             .filter(|s| s.len() == 1)
             .and_then(|s| s.chars().next())
-            .filter(char::is_ascii_lowercase)
+            .filter(|c| c.is_ascii_lowercase() || *c == '[')
         else {
             bail!("prefix must be ctrl- followed by a letter")
         };
+        if matches!(c, 'i' | 'm' | '[') {
+            bail!(
+                "Ctrl-{c} is indistinguishable from Tab, Enter or Esc on legacy terminals and tmux. Choose another prefix, such as ctrl-b"
+            )
+        }
         Ok(c)
     }
 }
@@ -122,6 +127,7 @@ fn log_file() -> Result<File> {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static KITTY_LAYER: AtomicBool = AtomicBool::new(false);
 static KEYBOARD: AtomicBool = AtomicBool::new(false);
 struct Guard;
 impl Guard {
@@ -132,12 +138,20 @@ impl Guard {
         execute!(io::stdout(), EnterAlternateScreen)?;
         Ok(guard)
     }
+    fn start_layer() -> io::Result<()> {
+        // Register cleanup first, including errors partway through setup.
+        KITTY_LAYER.store(true, Ordering::SeqCst);
+        corral::graphics::enable_layer(&mut io::stdout().lock())
+    }
     fn restore() {
         if !ACTIVE.swap(false, Ordering::SeqCst) {
             return;
         }
         let mut out = io::stdout();
         let _ = execute!(out, terminal::EndSynchronizedUpdate);
+        if KITTY_LAYER.swap(false, Ordering::SeqCst) {
+            let _ = corral::graphics::disable_layer(&mut out);
+        }
         if KEYBOARD.swap(false, Ordering::SeqCst) {
             let _ = execute!(out, PopKeyboardEnhancementFlags);
         }
@@ -178,12 +192,26 @@ impl Drop for Guard {
 
 // Probe before starting asynchronous reads. DA terminates the reply on terminals
 // which ignore unknown APCs. Preserve ordinary early keystrokes.
-fn probe(palette: &mut Palette) -> Result<(bool, bool, bool, Vec<u8>)> {
+#[derive(Default)]
+struct Probe {
+    graphics: bool,
+    native_kitty: bool,
+    awaiting_version: bool,
+    keyboard: bool,
+    widths: bool,
+    early: Vec<u8>,
+}
+
+fn probe(palette: &mut Palette) -> Result<Probe> {
+    let mut result = Probe::default();
     let mut out = io::stdout();
     // tmux and screen use APC for the window title. A graphics query
     // would show up in the status bar and cannot reach the outer emulator.
     if env::var_os("TMUX").is_none() && env::var_os("STY").is_none() {
-        write!(out, "\x1b_Ga=q,i=4288711,s=1,v=1,f=24;AAAA\x1b\\")?;
+        // XTVERSION identifies the renderer even over SSH or with a
+        // generic TERM. Graphics support is a separate capability.
+        result.awaiting_version = true;
+        write!(out, "\x1b[>q\x1b_Ga=q,i=4288711,s=1,v=1,f=24;AAAA\x1b\\")?;
         // Test explicit grapheme widths with a double-cell space and CPR.
         write!(out, "\x1b[H\x1b]66;w=2; \x07\x1b[6n\x1b[H")?;
     }
@@ -199,6 +227,9 @@ fn probe(palette: &mut Palette) -> Result<(bool, bool, bool, Vec<u8>)> {
     let until = Instant::now() + Duration::from_secs(2);
     let mut data = vec![];
     for first in (0..256).step_by(64) {
+        if Instant::now() >= until {
+            break;
+        }
         let start = data.len();
         for index in first..first + 64 {
             write!(out, "\x1b]4;{index};?\x1b\\")?;
@@ -226,10 +257,6 @@ fn probe(palette: &mut Palette) -> Result<(bool, bool, bool, Vec<u8>)> {
             }
         }
     }
-    let mut kitty = false;
-    let mut keyboard = false;
-    let mut widths = false;
-    let mut early = vec![];
     let mut rest = &data[..];
     while !rest.is_empty() {
         if let Some(osc) = rest.strip_prefix(b"\x1b]")
@@ -238,27 +265,40 @@ fn probe(palette: &mut Palette) -> Result<(bool, bool, bool, Vec<u8>)> {
             && palette.record(&osc[..end]).is_some()
         {
             rest = &osc[end + if osc[end] == 7 { 1 } else { 2 }..];
-        } else if rest.starts_with(b"\x1b_G") {
+        } else if result.awaiting_version && rest.starts_with(b"\x1bP>|") {
             let Some(end) = rest.windows(2).position(|s| s == b"\x1b\\") else {
+                result.early.extend_from_slice(rest);
                 break;
             };
-            kitty = rest[..end].starts_with(b"\x1b_Gi=4288711;OK");
+            result.native_kitty = rest[4..end].starts_with(b"kitty(") && rest[end - 1] == b')';
+            result.awaiting_version = false;
+            rest = &rest[end + 2..];
+        } else if rest.starts_with(b"\x1b_Gi=4288711;") {
+            let Some(end) = rest.windows(2).position(|s| s == b"\x1b\\") else {
+                result.early.extend_from_slice(rest);
+                break;
+            };
+            result.graphics |= rest[..end] == *b"\x1b_Gi=4288711;OK";
             rest = &rest[end + 2..];
         } else if rest.starts_with(b"\x1b[1;") && rest.get(5) == Some(&b'R') {
-            widths = rest[4] == b'3';
+            result.widths = rest[4] == b'3';
             rest = &rest[6..];
         } else if rest.starts_with(b"\x1b[?") {
             let Some(end) = rest.iter().skip(3).position(|b| b.is_ascii_alphabetic()) else {
+                result.early.extend_from_slice(rest);
                 break;
             };
-            keyboard |= rest[end + 3] == b'u';
+            result.keyboard |= rest[end + 3] == b'u';
+            if rest[end + 3] == b'c' {
+                result.awaiting_version = false;
+            }
             rest = &rest[end + 4..];
         } else {
-            early.push(rest[0]);
+            result.early.push(rest[0]);
             rest = &rest[1..]
         }
     }
-    Ok((kitty, keyboard, widths, early))
+    Ok(result)
 }
 
 fn cursor(c: Cursor) -> ShapeCmd {
@@ -427,7 +467,14 @@ async fn run() -> Result<()> {
     install_panic_hook();
     let _guard = Guard::enter()?;
     let mut palette = Palette::default();
-    let (kitty, keyboard, widths, mut early) = probe(&mut palette)?;
+    let Probe {
+        graphics: kitty,
+        native_kitty,
+        awaiting_version,
+        keyboard,
+        widths,
+        mut early,
+    } = probe(&mut palette)?;
     if keyboard {
         // Crossterm's bitflags omit REPORT_ASSOCIATED_TEXT (16).
         io::stdout().write_all(b"\x1b[>31u")?;
@@ -448,6 +495,9 @@ async fn run() -> Result<()> {
         terminal::Clear(terminal::ClearType::All),
         crossterm::cursor::MoveTo(0, 0)
     )?;
+    if native_kitty && kitty {
+        Guard::start_layer()?;
+    }
     let mut painter = Painter::default();
 
     let mut app = App::new(
@@ -459,6 +509,7 @@ async fn run() -> Result<()> {
     app.palette = palette;
     app.palette_tx = Some(palette_tx);
     app.kitty = kitty;
+    app.native_kitty = native_kitty;
     app.cell = pixel_size();
     app.local_demo = cli.demo;
     let mut senders = vec![];
@@ -522,9 +573,12 @@ async fn run() -> Result<()> {
     let input = unsafe { tokio::io::unix::AsyncFd::register(tty) }?;
     let mut resize = signal(SignalKind::window_change())?;
     let mut parser = corral::input::Parser::default();
+    if awaiting_version {
+        parser.expect_version();
+    }
     let mut backlog = std::collections::VecDeque::<(usize, Request)>::new();
     let mut batch = Vec::with_capacity(4);
-    let mut last_frame = (0, 0);
+    let mut last_frame = terminal::size()?;
     let mut buf = [0; 16384];
     app.enhanced_keyboard = keyboard;
     let mut interval = time::interval(Duration::from_millis(16));
@@ -532,7 +586,7 @@ async fn run() -> Result<()> {
     loop {
         // Let the tty apply backpressure during long pastes while continuing
         // to service backend output, resize, redraw and shutdown.
-        let can_read = backlog.is_empty() && !app.waiting_for_input();
+        let can_read = backlog.is_empty();
         let blocked = backlog.front().map(|(i, _)| *i);
         tokio::select! {
             biased;
@@ -560,29 +614,30 @@ async fn run() -> Result<()> {
                 app.input(Input::Resize(cols,rows));
             }
             _=interval.tick()=>{
-                if let Some(e)=parser.expire(){app.outer(e)}
+                parser.expire(|e|app.outer(e));
                 app.tick();
-                if app.dirty || painter.refresh_due(){
+                if app.dirty {
+                    let kitty=app.kitty;
                     if kitty {execute!(io::stdout(),terminal::BeginSynchronizedUpdate)?;}
                     terminal.try_draw(|f| -> io::Result<()> {
-                        last_frame = (f.area().width, f.area().height);
+                        let size = (f.area().width, f.area().height);
+                        // Ratatui clears the outer screen on resize before this
+                        // callback. Also handle a late graphics probe reply.
+                        if app.native_kitty && kitty && (size != last_frame || !KITTY_LAYER.load(Ordering::SeqCst)) {
+                            Guard::start_layer()?;
+                        }
+                        last_frame = size;
                         app.draw(f);
                         app.encode_frame(f, widths);
                         // Install virtual placements before the corresponding
                         // placeholder glyphs reach Kitty, in the same frame.
                         if kitty {
-                            let refresh=painter.refresh_due();
                             painter.update(&mut io::stdout().lock(),std::mem::take(&mut app.draws))?;
-                            // Image updates can leave Kitty's text
-                            // layer idle. Repaint one real cell to present it.
-                            if refresh && let Some(cell)=f.buffer_mut().cell_mut((0,0)){
-                                cell.set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
-                            }
                         }
                         Ok(())
                     })?;
                     if let Some(c)=app.cursor{execute!(io::stdout(),cursor(c))?}
-                    if kitty{execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
+                    if kitty {execute!(io::stdout(),terminal::EndSynchronizedUpdate)?;}
                 }
             }
             Some((i,event))=next_event(&mut events,&mut batch,app.focused_id())=>{
@@ -649,6 +704,16 @@ mod registration {
     use super::*;
 
     #[test]
+    fn ambiguous_legacy_prefixes_have_an_actionable_warning() {
+        for c in ["i", "m", "["] {
+            let config = Config {
+                prefix: format!("ctrl-{c}"),
+                ..Default::default()
+            };
+            assert!(config.key().unwrap_err().to_string().contains("tmux"));
+        }
+    }
+    #[test]
     fn unknown_settings_are_actionable() {
         let error = toml::from_str::<Config>("sidebr_width=32").err().unwrap();
         assert!(error.to_string().contains("unknown field `sidebr_width`"));
@@ -698,6 +763,7 @@ mod registration {
             assert!(!before.is_empty());
             let fail = || -> Result<()> {
                 let _guard = Guard::enter()?;
+                Guard::start_layer()?;
                 bail!("simulated setup error")
             };
             assert!(fail().is_err());
@@ -706,12 +772,14 @@ mod registration {
             assert!(
                 std::panic::catch_unwind(|| {
                     let _guard = Guard::enter().unwrap();
+                    Guard::start_layer().unwrap();
                     panic!("simulated panic")
                 })
                 .is_err()
             );
             assert_eq!(before, stty());
             assert!(!ACTIVE.load(Ordering::SeqCst));
+            assert!(!KITTY_LAYER.load(Ordering::SeqCst));
             return;
         }
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
@@ -733,6 +801,11 @@ mod registration {
         assert!(child.wait().unwrap().success(), "{output}");
         let before_panic = output.split_once("simulated panic").unwrap().0;
         assert_eq!(before_panic.matches("\x1b[?1049l").count(), 2);
+        for run in before_panic.split("\x1b[?1049l").take(2) {
+            let (_, after_layer) = run.split_once("\x1b_Ga=T,i=").unwrap();
+            let id = after_layer.split_once(',').unwrap().0;
+            assert!(after_layer.contains(&format!("\x1b_Ga=d,d=I,i={id},")));
+        }
     }
 
     #[test]

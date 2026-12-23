@@ -15,10 +15,12 @@ pub struct Demo {
     shells: HashMap<Id, Shell>,
 }
 
+type WriteJob = (Vec<u8>, Option<tokio::sync::oneshot::Sender<()>>);
+
 struct Shell {
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<WriteJob>,
     replay: Vec<u8>,
     attached: bool,
 }
@@ -80,11 +82,14 @@ impl Shell {
                 }
             }
         });
-        let (input, mut rx) = mpsc::channel::<Vec<u8>>(256);
+        let (input, mut rx) = mpsc::channel::<WriteJob>(256);
         thread::spawn(move || {
-            while let Some(bytes) = rx.blocking_recv() {
+            while let Some((bytes, ack)) = rx.blocking_recv() {
                 if writer.write_all(&bytes).is_err() {
                     break;
+                }
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
                 }
             }
         });
@@ -151,14 +156,51 @@ impl Demo {
             root: Layout::Leaf(p),
         }
     }
-    fn session(&mut self) {
+    fn session(&mut self) -> Id {
         let id = self.id();
         let tab = self.tab();
+        let pane = tab.focused.clone().unwrap();
         self.sessions.push(Session {
             id,
             title: format!("local {}", self.sessions.len() + 1),
             tabs: vec![tab],
         });
+        pane
+    }
+    fn create(&mut self, creation: Creation) -> anyhow::Result<Id> {
+        match creation {
+            Creation::Session => Ok(self.session()),
+            Creation::Tab(id) => {
+                let tab = self.tab();
+                let pane = tab.focused.clone().unwrap();
+                let session = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| anyhow::anyhow!("Session disappeared"))?;
+                session.tabs.push(tab);
+                Ok(pane)
+            }
+            Creation::Split(key, axis) => {
+                let pane = self.pane();
+                let created = pane.id.clone();
+                let id = self.id();
+                for t in self.tabs() {
+                    if let Some(node) = find(&mut t.root, &key) {
+                        t.focused = Some(created.clone());
+                        *node = Layout::Split {
+                            id,
+                            axis,
+                            ratio: 500,
+                            first: Box::new(node.clone()),
+                            second: Box::new(Layout::Leaf(pane)),
+                        };
+                        return Ok(created);
+                    }
+                }
+                anyhow::bail!("Pane disappeared");
+            }
+        }
     }
     fn tabs(&mut self) -> impl Iterator<Item = &mut Tab> {
         self.sessions.iter_mut().flat_map(|s| s.tabs.iter_mut())
@@ -195,7 +237,7 @@ impl Demo {
     fn request(&mut self, req: Request, output: &Sender<PtyOutput>) -> anyhow::Result<Vec<Event>> {
         use Request::*;
         match req {
-            List | Subscribe => {}
+            List | Subscribe | Seen(..) => {}
             Reconnect => {
                 for shell in self.shells.values_mut() {
                     shell.attached = false;
@@ -206,12 +248,14 @@ impl Demo {
                     Event::Tree(self.sessions.clone()),
                 ]);
             }
-            CreateSession => self.session(),
-            CreateTab(id) => {
-                let t = self.tab();
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) {
-                    s.tabs.push(t)
-                }
+            Create(token, creation) => {
+                return Ok(match self.create(creation) {
+                    Ok(id) => vec![
+                        Event::Tree(self.sessions.clone()),
+                        Event::Created(token, Ok(id)),
+                    ],
+                    Err(e) => vec![Event::Created(token, Err(e.to_string()))],
+                });
             }
             Attach(id, size) => {
                 if !self.tabs().any(|t| find(&mut t.root, &id).is_some()) {
@@ -254,23 +298,6 @@ impl Demo {
                     t.focused = Some(id)
                 }
                 return Ok(vec![]);
-            }
-            Split(key, axis) => {
-                let pane = self.pane();
-                let id = self.id();
-                for t in self.tabs() {
-                    if let Some(node) = find(&mut t.root, &key) {
-                        t.focused = Some(pane.id.clone());
-                        *node = Layout::Split {
-                            id,
-                            axis,
-                            ratio: 500,
-                            first: Box::new(node.clone()),
-                            second: Box::new(Layout::Leaf(pane)),
-                        };
-                        break;
-                    }
-                }
             }
             Divider(id, value) => {
                 for t in self.tabs() {
@@ -331,20 +358,33 @@ impl Backend for Demo {
             .send(Event::Connection(Connection::Connected))
             .await?;
         let (tx, mut rx) = mpsc::channel::<PtyOutput>(2);
-        let mut pending = None::<(Sender<Vec<u8>>, Vec<u8>)>;
+        let mut pending = None::<(Sender<WriteJob>, Id, Vec<u8>)>;
+        let mut boundary = None::<(Id, bool, tokio::sync::oneshot::Receiver<()>)>;
         loop {
             tokio::select! {
                 biased;
                 // Keep draining the PTY while a large paste is backpressured.
                 // The foreground program may need to finish writing first.
                 permit=async {pending.as_ref().unwrap().0.clone().reserve_owned().await},if pending.is_some()=>{
-                    let (_,bytes)=pending.take().unwrap();
+                    let (_,id,bytes)=pending.take().unwrap();
                     match permit {
-                        Ok(permit)=>{permit.send(bytes);},
+                        Ok(permit)=>{
+                            let ack = if matches!(bytes.as_slice(), b"\x1b[200~"|b"\x1b[201~") {
+                                let (tx,rx)=tokio::sync::oneshot::channel();
+                                boundary=Some((id,bytes==b"\x1b[200~",rx));
+                                Some(tx)
+                            } else {None};
+                            permit.send((bytes,ack));
+                        },
                         Err(_)=>events.send(Event::Error("Shell input closed".into())).await?,
                     }
                 }
-                req=requests.recv(),if pending.is_none()=>{
+                result=async{(&mut boundary.as_mut().unwrap().2).await},if boundary.is_some()=>{
+                    let (id,open,_)=boundary.take().unwrap();
+                    if result.is_ok(){ events.send(Event::PasteBoundary(id,open)).await?; }
+                    else {events.send(Event::Error("Paste interrupted".into())).await?;}
+                }
+                req=requests.recv(),if pending.is_none() && boundary.is_none()=>{
                     let Some(req)=req else{break};
                     use Request::*;
                     let req=match req {
@@ -356,7 +396,7 @@ impl Backend for Demo {
                             events.send(Event::Error("Program has ended".into())).await?;
                             continue;
                         };
-                        pending=Some((shell.input.clone(),bytes));
+                        pending=Some((shell.input.clone(),id,bytes));
                         continue;
                     }
                     let opening=match &req {

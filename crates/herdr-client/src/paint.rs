@@ -2,7 +2,7 @@
 //! the screen and input modes with DECRST/DECSET 9001 (then status reports
 //! and an optional partial VT sequence). Recovery paints request no history.
 //! Never scan for the signature in live data, even after a viewer falls behind.
-const START: &[u8] = b"\x18\x1b[!p\x1b[?2026l\x1b[?9l\x1b[?1000l";
+pub(crate) const START: &[u8] = b"\x18\x1b[!p\x1b[?2026l\x1b[?9l\x1b[?1000l";
 const END: &[u8] = b"\x1b[?9001";
 const RESET: &[u8] = b"\x1b[0m\r";
 const CLEAR: &[u8] = b"\x1b[H\x1b[2J\x1b[3g";

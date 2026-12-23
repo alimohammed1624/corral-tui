@@ -100,19 +100,28 @@ pub enum AgentState {
 
 impl Terminal {
     pub fn agent(&self) -> Option<AgentState> {
-        Some(match self.status.as_ref()?.state.as_str() {
-            "blocked" | "error" => AgentState::NeedsAttention,
-            "working" => AgentState::Working,
-            _ => match self
-                .labels
-                .get("herdr.seen")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                Some(n) if self.turn > n => AgentState::Done,
-                None if self.turn > 0 => AgentState::UnknownSeen,
-                _ => AgentState::Idle,
-            },
-        })
+        let mut agent = None;
+        for status in self.status.iter().chain(self.records.values()) {
+            match status.state.as_str() {
+                "blocked" | "error" => return Some(AgentState::NeedsAttention),
+                "working" => agent = Some(AgentState::Working),
+                _ if agent.is_none() => {
+                    agent = Some(
+                        match self
+                            .labels
+                            .get("herdr.seen")
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            Some(n) if self.turn > n => AgentState::Done,
+                            None if self.turn > 0 => AgentState::UnknownSeen,
+                            _ => AgentState::Idle,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+        agent
     }
 }
 
@@ -414,6 +423,71 @@ pub struct Attachment {
     resize_notifications: bool,
 }
 impl Attachment {
+    /// A CLOSE frame can be queued behind the terminal's final output.
+    pub fn is_closed(&self) -> bool {
+        self.stream.is_closed()
+    }
+
+    /// True when the channel is live and all received frames have been read.
+    pub fn caught_up(&self) -> bool {
+        self.stream.caught_up()
+    }
+
+    /// Best-effort initial batch for cores that don't preserve soft wraps.
+    /// Consume this before recv_paint(). Size-control cores already include
+    /// reflow information. Skip the extra request for observers.
+    pub async fn initial_batch(&mut self) -> Result<Vec<Output>> {
+        if self.size_control || self.observer || self.paint.done {
+            return Ok(vec![]);
+        }
+        #[derive(Deserialize)]
+        struct Screen {
+            text: String,
+            how: String,
+            complete: bool,
+        }
+        let client = self.client.clone();
+        let addr = self.terminal.address.clone();
+        // Keep lines fixed at zero. Asking for history makes core send scroll
+        // input to full-screen applications. A switch can occur between
+        // attach and read, even when the original paint is on primary.
+        let read = client.rpc::<Screen>("terminal.read", json!({"terminal":addr,"lines":0}));
+        let mut bytes = Vec::new();
+        let mut tail = None;
+        let batch = async {
+            while !self.paint.done && bytes.len() < 2 * 1024 * 1024 {
+                match self.recv().await? {
+                    Output::Data(data) => bytes.extend(data),
+                    other => {
+                        tail = Some(other);
+                        break;
+                    }
+                }
+            }
+            Ok::<_, Error>(())
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            tokio::join!(batch, read)
+        })
+        .await;
+        if let Ok((received, screen)) = result {
+            received?;
+            if self.paint.done
+                && let Ok(s) = screen
+                && s.how == "screen"
+                && s.complete
+            {
+                crate::reflow::restore(&mut bytes, &s.text, self.terminal.cols, self.terminal.rows);
+            }
+        }
+        let mut events = vec![];
+        if !bytes.is_empty() {
+            events.push(Output::Data(bytes));
+        }
+        events.extend(tail);
+        Ok(events)
+    }
+
     /// Read through core's initial mode restoration. Current versions finish
     /// with mode 9001. It is not a protocol delimiter, so return promptly on
     /// idle too. recv() still owns flow control for the original frame sizes.

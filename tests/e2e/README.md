@@ -15,6 +15,14 @@ host filesystem. The supervisor reaps descendants when the context closes.
 
 ## Worked example
 
+Kitty on a software-rendered virtual display can take up to about a second
+to present the first image after the text appears. A stable screenshot from
+`settle` can still show an empty frame. Use `wait_for_pixels` for image
+assertions. It watches X11 without sending input, prints the measured delay
+and requires every pixel of each requested colour to be inside the supplied
+solid rectangles. An empty list checks that the colour disappears and stays
+absent across subsequent frames. The default deadline is two seconds.
+
 Capture three image placements, then send a real keystroke to delete them.
 
 ```sh
@@ -26,16 +34,19 @@ python3 harness.py --size 80x24 --timeout 8 \
 ```
 
 ```python
-from harness import Terminal, color_bbox, contains_color
+from harness import Terminal, color_bbox, contains_color, wait_for_pixels
 
 with Terminal(["python3", "graphics.py"]) as t:
     t.wait_for("Images ready")
-    t.settle()
-    shot = t.screenshot("artifacts/before.png")
     w, h = t.cell
+    expected = {"#ef325b": [(3*w, 3*h, 11*w, 7*h)]}
+    shot = wait_for_pixels(t, "artifacts/before.png", expected)
     assert color_bbox(shot, "#ef325b", tolerance=2) == (3*w, 3*h, 11*w, 7*h)
     assert contains_color(shot, "#ef325b", (4*w, 4*h, 5*w, 5*h), tolerance=2)
     print(t.screen(ansi=True))
+    t.key("d")
+    t.wait_for("Images deleted")
+    wait_for_pixels(t, "artifacts/after.png", {"#ef325b": []})
 ```
 
 Regions use pixel coordinates with exclusive right and bottom edges. Tolerance
