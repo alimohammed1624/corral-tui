@@ -7,14 +7,15 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Address {
     #[default]
     Local,
     Socket(PathBuf),
     Ssh {
         host: String,
-        socket: String,
+        /// Looked up on the host at each connection when absent.
+        socket: Option<String>,
     },
 }
 
@@ -323,7 +324,7 @@ pub(super) struct Colors {
 }
 
 impl Colors {
-    fn new(mut updates: Option<OuterPalette>) -> Self {
+    pub(super) fn new(mut updates: Option<OuterPalette>) -> Self {
         let palette = updates
             .as_mut()
             .map(|p| p.borrow_and_update().clone())

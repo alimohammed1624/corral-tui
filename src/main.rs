@@ -1,10 +1,11 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::Parser;
 use corral::{
     backend::{demo::Demo, *},
+    config::{self, Config, Overrides, xdg},
     graphics::Painter,
     terminal::Palette,
-    ui::App,
+    ui::{App, Setup},
 };
 use crossterm::{
     cursor::{SetCursorStyle as ShapeCmd, Show},
@@ -18,13 +19,11 @@ use crossterm::{
 };
 use nix::poll::{PollFd, PollFlags, poll};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use serde::Deserialize;
 use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     os::{fd::AsFd, unix::fs::OpenOptionsExt},
-    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -38,7 +37,7 @@ use tokio::{
 #[command(
     version,
     about,
-    after_help = "Ctrl-b ?  Help    Ctrl-b d  Detach    Ctrl-b w  Switch\nConfig: $XDG_CONFIG_HOME/corral/config.toml"
+    after_help = "Ctrl-b ?  Help    Ctrl-b d  Detach    Ctrl-b w  Switch    Ctrl-b m  Settings\nConfig: $XDG_CONFIG_HOME/corral/config.toml"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -55,90 +54,12 @@ struct Cli {
     /// Set a local or remote Unix socket (repeatable)
     #[arg(long, value_name="NAME=PATH",value_parser=setting)]
     socket: Vec<(String, String)>,
-    /// Forward a remote socket over OpenSSH (repeatable, requires a socket)
+    /// Connect over OpenSSH. Finds the remote socket unless --socket names it (repeatable)
     #[arg(long, value_name="NAME=HOST",value_parser=setting)]
     ssh: Vec<(String, String)>,
     /// Write connection and error logs under $XDG_STATE_HOME/corral
     #[arg(long)]
     log: bool,
-}
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Config {
-    update_check: bool,
-    prefix: String,
-    sidebar_width: u16,
-    backends: Vec<String>,
-    sockets: std::collections::HashMap<String, String>,
-    ssh: std::collections::HashMap<String, String>,
-    log: bool,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            prefix: "ctrl-b".into(),
-            sidebar_width: 24,
-            backends: vec!["herdr-core".into(), "rex".into()],
-            sockets: Default::default(),
-            ssh: Default::default(),
-            update_check: true,
-            log: false,
-        }
-    }
-}
-fn xdg(var: &str, default: &str) -> Result<PathBuf> {
-    let base = env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(default)))
-        .context("Set HOME or an XDG path")?;
-    Ok(base.join("corral"))
-}
-impl Config {
-    fn read() -> Result<Self> {
-        let path = xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
-        let read = || -> Result<Self> {
-            let mut file = match File::options()
-                .read(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(&path)
-            {
-                Ok(file) => file,
-                // A dangling symlink is a broken configuration, not a request for defaults.
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && fs::symlink_metadata(&path)
-                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-                {
-                    return Ok(Self::default());
-                }
-                Err(e) => return Err(e.into()),
-            };
-            anyhow::ensure!(file.metadata()?.is_file(), "expected a regular file");
-            let mut raw = String::new();
-            file.read_to_string(&mut raw)?;
-            Ok(toml::from_str(&raw)?)
-        };
-        read().with_context(|| format!("Invalid configuration at {}", path.display()))
-    }
-    fn key(&self) -> Result<char> {
-        let value = self.prefix.to_ascii_lowercase();
-        let Some(c) = value
-            .strip_prefix("ctrl-")
-            .or_else(|| value.strip_prefix("c-"))
-            .filter(|s| s.len() == 1)
-            .and_then(|s| s.chars().next())
-            .filter(|c| c.is_ascii_lowercase() || *c == '[')
-        else {
-            bail!("prefix must be ctrl- followed by a letter")
-        };
-        if matches!(c, 'i' | 'm' | '[') {
-            bail!(
-                "Ctrl-{c} is indistinguishable from Tab, Enter or Esc on legacy terminals and tmux. Choose another prefix, such as ctrl-b"
-            )
-        }
-        Ok(c)
-    }
 }
 fn log_file() -> Result<File> {
     let dir = xdg("XDG_STATE_HOME", ".local/state")?;
@@ -408,99 +329,12 @@ fn setting(value: &str) -> std::result::Result<(String, String), String> {
         .ok_or_else(|| "expected NAME=VALUE".into())
 }
 
-fn connections(specs: &[String]) -> Result<Vec<(&str, &str)>> {
-    anyhow::ensure!(!specs.is_empty(), "Expected at least one backend");
-    let mut names = std::collections::HashSet::new();
-    let mut connections = Vec::new();
-    for spec in specs {
-        let (key, kind) = spec.split_once('=').unwrap_or((spec, spec));
-        if key.is_empty() || key.trim() != key || corral::clean(key) != key || !names.insert(key) {
-            bail!("Empty, invalid or duplicate connection name {key:?}")
-        }
-        if !matches!(kind, "herdr-core" | "rex") {
-            bail!("Unknown backend {kind:?}, expected herdr-core or rex")
-        }
-        connections.push((key, kind));
+fn overrides(cli: &Cli) -> Overrides {
+    Overrides {
+        backends: cli.backend.clone(),
+        sockets: cli.socket.clone(),
+        ssh: cli.ssh.clone(),
     }
-    Ok(connections)
-}
-
-fn validate_settings<'a>(
-    connections: &[(&str, &str)],
-    source: &str,
-    settings: impl IntoIterator<Item = (&'a String, &'a String)>,
-) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    for (key, value) in settings {
-        if !connections.iter().any(|(name, _)| *name == key) {
-            let (closest, _) = connections
-                .iter()
-                .min_by_key(|(name, _)| strsim::osa_distance(key, name))
-                .unwrap();
-            bail!("No backend named {key:?} in {source}. Did you mean {closest:?}?")
-        }
-        if !seen.insert(key) {
-            bail!("Duplicate {source} setting for {key:?}")
-        }
-        if value.trim().is_empty() || value.contains(char::is_control) {
-            bail!("Empty or invalid {source} value for {key:?}")
-        }
-        if matches!(source, "[ssh]" | "--ssh")
-            && (value.starts_with('-') || value.contains(char::is_whitespace))
-        {
-            bail!("Invalid SSH host for {key}")
-        }
-    }
-    Ok(())
-}
-
-fn register(cli: &Cli, config: &Config) -> Result<Vec<Box<dyn Backend>>> {
-    // Validate each source against its own connection list before applying overrides.
-    let mut specs = connections(&config.backends)?;
-    validate_settings(&specs, "[ssh]", &config.ssh)?;
-    validate_settings(&specs, "[sockets]", &config.sockets)?;
-    if !cli.backend.is_empty() {
-        specs = connections(&cli.backend)?;
-    }
-    validate_settings(&specs, "--ssh", cli.ssh.iter().map(|(k, v)| (k, v)))?;
-    validate_settings(&specs, "--socket", cli.socket.iter().map(|(k, v)| (k, v)))?;
-    let mut sockets = config.sockets.clone();
-    sockets.extend(cli.socket.iter().cloned());
-    let mut ssh = config.ssh.clone();
-    ssh.extend(cli.ssh.iter().cloned());
-    let mut adapters: Vec<Box<dyn Backend>> = Vec::new();
-    for (key, kind) in specs {
-        let name = key.to_owned();
-        let address = match (ssh.get(key), sockets.get(key)) {
-            (Some(host), path) => {
-                let socket = path
-                    .filter(|p| p.starts_with('/') && !p.contains(':'))
-                    .with_context(|| {
-                        format!("Set an absolute remote socket with --socket {key}=/path")
-                    })?;
-                Address::Ssh {
-                    host: host.clone(),
-                    socket: socket.clone(),
-                }
-            }
-            (None, Some(path)) => Address::Socket(match path.strip_prefix("~/") {
-                Some(rest) => env::home_dir()
-                    .context("Cannot expand ~/ without a home directory")?
-                    .join(rest.trim_start_matches('/')),
-                None => path.into(),
-            }),
-            (None, None) => Address::Local,
-        };
-        adapters.push(match kind {
-            "herdr-core" => Box::new(herdr::Herdr { name, address }),
-            "rex" => Box::new(rex::Rex { name, address }),
-            _ => unreachable!("validated by connections"),
-        });
-    }
-    if cli.demo {
-        return Ok(vec![Box::new(Demo::default())]);
-    }
-    Ok(adapters)
 }
 
 // Work on at most one chunk before polling the tty and frame clock again.
@@ -758,9 +592,23 @@ async fn run() -> Result<std::process::ExitCode> {
         action.run(state).await?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
-    let config = Config::read()?;
+    // Resolve before an update can replace the binary under this process.
+    let exe = env::current_exe().ok();
+    let path = config::path()?;
+    let config = Config::read(&path)?;
     let prefix = config.key()?;
-    let adapters = register(&cli, &config)?;
+    let overrides = overrides(&cli);
+    let connections = config.connections(&overrides)?;
+    let remote: std::collections::HashSet<_> = connections
+        .iter()
+        .filter(|c| matches!(c.address, Address::Ssh { .. }))
+        .map(|c| c.name.clone())
+        .collect();
+    let adapters: Vec<Box<dyn Backend>> = if cli.demo {
+        vec![Box::new(Demo::default())]
+    } else {
+        connections.into_iter().map(adapter).collect()
+    };
     let log = (cli.log || config.log).then(log_file).transpose();
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("corral requires an interactive terminal")
@@ -818,10 +666,7 @@ async fn run() -> Result<std::process::ExitCode> {
         None
     });
     if let Ok(home) = env::var("HOME") {
-        app.set_local_home(&home, |id| {
-            cli.demo
-                || (!config.ssh.contains_key(id) && !cli.ssh.iter().any(|(name, _)| name == id))
-        });
+        app.set_local_home(&home, |id| cli.demo || !remote.contains(id));
     }
     let (palette_tx, palette_rx) = tokio::sync::watch::channel(palette.clone());
     app.palette = palette;
@@ -847,6 +692,15 @@ async fn run() -> Result<std::process::ExitCode> {
     {
         app.enable_updates(dir);
     }
+    app.enable_settings(Setup {
+        path,
+        config,
+        overrides,
+        exe,
+        home: env::home_dir().unwrap_or_default(),
+        log: cli.log,
+        updates: corral::update::enabled(cli.no_update_check, true),
+    });
     let mut senders = vec![];
     let mut workers = vec![];
     // A queued PTY read can cost a full frame in a debug build. Keep the
@@ -1037,6 +891,7 @@ async fn run() -> Result<std::process::ExitCode> {
         dispatch_input(&mut app, &mut keys, &mut exit_key, painted);
         if painted {
             app.poll_updates();
+            app.poll_settings();
         }
         if app.quit {
             if app.sending {
@@ -1167,7 +1022,20 @@ async fn run() -> Result<std::process::ExitCode> {
         };
         eprintln!("corral: {what}");
     }
-    if let Some(exe) = app.restart {
+    if let Some(exe) = app.restart.take() {
+        app.stop_test().await;
+        // exec keeps child processes, but the next image cannot know them.
+        // Give stopped SSH clients a moment to exit, then collect them.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            // SAFETY: a null status pointer is allowed.
+            match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+                -1 => break,
+                0 if Instant::now() >= deadline => break,
+                0 => time::sleep(Duration::from_millis(10)).await,
+                _ => {}
+            }
+        }
         corral::update::restart(&exe)?;
     }
     Ok(exit_status)
@@ -1414,11 +1282,12 @@ mod registration {
     #[test]
     fn defaults_aliases_and_invalid_destinations() {
         let defaults = Cli::parse_from(["corral"]);
+        let register = |cli: &Cli, config: &Config| config.connections(&overrides(cli));
         let names = |cli: &Cli, config: &Config| {
             register(cli, config)
                 .unwrap()
-                .iter()
-                .map(|b| b.host().id)
+                .into_iter()
+                .map(|c| c.name)
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&defaults, &Config::default()), ["herdr-core", "rex"]);

@@ -57,21 +57,27 @@ impl Backend for Rex {
         server::run(&*self, rx, tx, Some(palette)).await
     }
 }
+async fn open(address: Address) -> Result<api::Client> {
+    let (transport, remote) = match address {
+        Address::Local => (api::Transport::discover()?, None),
+        Address::Socket(path) => (api::Transport::unix(path), None),
+        Address::Ssh { host, socket } => {
+            let socket = socket.context("Missing remote socket")?;
+            (api::Transport::ssh(&host, &socket)?, Some(socket.into()))
+        }
+    };
+    let path = match remote {
+        Some(path) => path,
+        None => transport.local_path().await?.to_owned(),
+    };
+    api::Client::connect_once(transport)
+        .await
+        .map_err(|e| server::connect_error(e.into(), &path))
+}
 #[async_trait]
 impl Driver for Rex {
     async fn connect(&self, colors: server::Colors) -> Result<Box<dyn Live>> {
-        let transport = match &self.address {
-            Address::Local => api::Transport::discover()?,
-            Address::Socket(path) => api::Transport::unix(path),
-            Address::Ssh { host, socket } => api::Transport::ssh(host, socket)?,
-        };
-        let path = match &self.address {
-            Address::Ssh { socket, .. } => socket.into(),
-            _ => transport.local_path().await?.to_owned(),
-        };
-        let client = api::Client::connect_once(transport)
-            .await
-            .map_err(|e| server::connect_error(e.into(), &path))?;
+        let client = super::remote::connect(&self.address, crate::config::Kind::Rex, open).await?;
         Ok(Box::new(Control {
             colors,
             name: self.name.clone(),

@@ -348,12 +348,19 @@ pub(crate) async fn install(exe: &Path, version: &Version) -> Result<Version> {
 }
 
 pub fn restart(exe: &Path) -> Result<()> {
-    let mut args = env::args_os();
-    let mut cmd = std::process::Command::new(exe);
-    if let Some(name) = args.next() {
-        cmd.arg0(name);
-    }
-    Err(cmd.args(args).exec()).context("cannot restart corral")
+    let run = |exe: &Path| {
+        let mut args = env::args_os();
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(name) = args.next() {
+            cmd.arg0(name);
+        }
+        cmd.args(args).exec()
+    };
+    let error = run(exe);
+    // During an upgrade the file can be missing, incomplete or still open for
+    // writing. This process has a working copy, whatever the reason was.
+    run(Path::new("/proc/self/exe"));
+    Err(error).context("cannot restart corral")
 }
 
 impl Action {

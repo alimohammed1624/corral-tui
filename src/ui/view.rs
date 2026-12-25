@@ -1,5 +1,8 @@
 use super::*;
-use crate::terminal::{cell_width, single_cluster};
+use crate::{
+    config::Accent,
+    terminal::{cell_width, single_cluster},
+};
 use ratatui::{
     Frame,
     buffer::CellDiffOption,
@@ -28,7 +31,7 @@ fn contrast(rgb: [u8; 3], bg: f64) -> f64 {
     (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
 }
 
-// Keep the terminal's cyan. If necessary, shade or tint it just enough
+// Keep the terminal's accent colour. If necessary, shade or tint it just enough
 // to distinguish the focused outline, independently of the title text.
 fn focus_color(rgb: [u8; 3], bg: f64) -> Color {
     if contrast(rgb, bg) >= 3.0 {
@@ -54,7 +57,22 @@ fn focus_color(rgb: [u8; 3], bg: f64) -> Color {
 }
 
 impl App {
-    fn label_style(&self, style: Style) -> Style {
+    /// Colour and palette index used for focus, selection and headings.
+    fn accent_color(&self) -> (Color, usize) {
+        match self.accent {
+            Accent::Cyan => (Color::Cyan, 6),
+            Accent::Blue => (Color::Blue, 4),
+            Accent::Green => (Color::Green, 2),
+            Accent::Magenta => (Color::Magenta, 5),
+            Accent::Yellow => (Color::Yellow, 3),
+            Accent::Red => (Color::Red, 1),
+            Accent::Plain => (Color::Reset, 256),
+        }
+    }
+    pub(super) fn accent(&self) -> Style {
+        Style::default().fg(self.accent_color().0).bold()
+    }
+    pub(super) fn label_style(&self, style: Style) -> Style {
         let Some(bg) = self.palette.rgb(257).map(luminance) else {
             return style;
         };
@@ -62,6 +80,9 @@ impl App {
             Some(Color::Cyan) => 6,
             Some(Color::Yellow) => 3,
             Some(Color::Green) => 2,
+            Some(Color::Blue) => 4,
+            Some(Color::Magenta) => 5,
+            Some(Color::Red) => 1,
             Some(Color::DarkGray) => 8,
             _ => 256,
         };
@@ -76,7 +97,7 @@ impl App {
             .unwrap_or_else(|| if readable(&[0; 3]) { [0; 3] } else { [255; 3] });
         style.fg(Color::Rgb(r, g, b))
     }
-    fn line(&self, f: &mut Frame, r: Rect, text: &str, style: Style) {
+    pub(super) fn line(&self, f: &mut Frame, r: Rect, text: &str, style: Style) {
         if !r.is_empty() {
             f.buffer_mut().set_stringn(
                 r.x,
@@ -131,7 +152,7 @@ fn tail(text: &str, width: usize) -> &str {
     }
     &text[start..]
 }
-fn head(text: &str, width: usize) -> &str {
+pub(super) fn head(text: &str, width: usize) -> &str {
     let mut used = 0;
     for (i, g) in text.grapheme_indices(true) {
         used += g.width();
@@ -171,17 +192,18 @@ fn directory(path: &str, width: usize) -> String {
     // Keep complete trailing components whenever the last one fits.
     format!("…{}", suffix.find('/').map_or(suffix, |i| &suffix[i..]))
 }
-fn accent() -> Style {
-    Style::default().cyan().bold()
-}
-fn muted() -> Style {
+pub(super) fn muted() -> Style {
     Style::default().dark_gray()
 }
 impl App {
     fn border(&self, f: &mut Frame, area: Rect, title: &str, focused: bool) {
-        let style = self.label_style(if focused { accent() } else { muted() });
-        let border = match (focused, self.palette.rgb(6), self.palette.rgb(257)) {
-            (true, Some(cyan), Some(bg)) => style.fg(focus_color(cyan, luminance(bg))),
+        let style = self.label_style(if focused { self.accent() } else { muted() });
+        let border = match (
+            focused,
+            self.palette.rgb(self.accent_color().1),
+            self.palette.rgb(257),
+        ) {
+            (true, Some(rgb), Some(bg)) => style.fg(focus_color(rgb, luminance(bg))),
             _ => style,
         };
         let block = Block::bordered()
@@ -362,6 +384,7 @@ impl App {
         self.hyperlinks.clear();
         self.links.clear();
         self.tree_area = Rect::default();
+        self.settings_button = Rect::default();
         self.cursor = None;
         self.dirty = false;
         if self.foreground
@@ -377,7 +400,7 @@ impl App {
             // There is no new layout. Keep the last usable attachments
             // so a temporary shrink cannot relinquish Rex size ownership.
             self.looked.clear();
-            self.line(f, area, "Too small · enlarge terminal", accent());
+            self.line(f, area, "Too small · enlarge terminal", self.accent());
             return;
         }
         let width = if self.hide_sidebar || area.width < 56 {
@@ -466,6 +489,9 @@ impl App {
                     f,
                     row,
                     match (self.quit_hint, row.width) {
+                        (true, 46..) if self.settings.is_some() => {
+                            "q to quit · Settings and machines: prefix m"
+                        }
                         (true, 46..) => "q to quit · Run corral --demo for a local shell",
                         (true, _) => "q to quit",
                         (false, 42..) => "Use prefix w to switch · prefix d to detach",
@@ -495,7 +521,7 @@ impl App {
                 }
                 Draw::cover(&mut self.draws, line);
                 f.buffer_mut()
-                    .set_style(line, Style::default().on_cyan().black());
+                    .set_style(line, self.accent().not_bold().reversed());
             }
             if matches!(self.overlay, Overlay::Copy(..)) {
                 self.presented = true;
@@ -505,7 +531,11 @@ impl App {
         if !matches!(self.overlay, Overlay::None | Overlay::Copy(..)) {
             self.quit_hint = false;
             self.cursor = None;
-            self.popup(f);
+            if matches!(self.overlay, Overlay::Settings) {
+                self.draw_settings(f);
+            } else {
+                self.popup(f);
+            }
         }
         if let Some(c) = self.cursor {
             f.set_cursor_position((c.x, c.y))
@@ -563,9 +593,9 @@ impl App {
             lines.push((
                 format!(" {icon} {}", host.host.title),
                 if i == self.active && self.focus.is_none() {
-                    accent().reversed()
+                    self.accent().reversed()
                 } else if connected {
-                    accent()
+                    self.accent()
                 } else {
                     muted()
                 },
@@ -626,9 +656,9 @@ impl App {
                     lines.push((
                         format!("   {branch}─ {}  {}", tab_index + 1, t.title),
                         if active && compact {
-                            accent().reversed()
+                            self.accent().reversed()
                         } else if active {
-                            accent()
+                            self.accent()
                         } else {
                             Style::default()
                         },
@@ -671,7 +701,7 @@ impl App {
                                 p.title
                             ),
                             if focused {
-                                accent().reversed()
+                                self.accent().reversed()
                             } else if alert(p) {
                                 Style::default().yellow()
                             } else {
@@ -696,7 +726,13 @@ impl App {
         }
         self.tree_start = self.tree_start.min(last);
         let start = self.tree_start;
-        self.line(f, Rect::new(0, 0, width, 1), "  corral", accent());
+        self.line(f, Rect::new(0, 0, width, 1), "  corral", self.accent());
+        let label = if width < 20 { "≡ " } else { "≡ Settings " };
+        let size = label.width() as u16;
+        if self.settings.is_some() && width >= size + 9 {
+            self.settings_button = Rect::new(width - size, 0, size, 1);
+            self.line(f, self.settings_button, label, muted());
+        }
         for (n, (name, style, i, id)) in lines.iter().skip(start).take(height).enumerate() {
             let r = Rect::new(0, 1 + n as u16, width, 1);
             if style
@@ -714,7 +750,12 @@ impl App {
             let badge = state.badge(bar.width);
             let width = badge.width() as u16;
             bar.width -= width;
-            self.line(f, Rect::new(bar.right(), 0, width, 1), &badge, accent());
+            self.line(
+                f,
+                Rect::new(bar.right(), 0, width, 1),
+                &badge,
+                self.accent(),
+            );
         }
         let Some((session, active)) = self.current() else {
             return;
@@ -767,7 +808,7 @@ impl App {
                 r,
                 &title,
                 if selected == n {
-                    accent().reversed()
+                    self.accent().reversed()
                 } else {
                     Style::default()
                 },
@@ -882,7 +923,7 @@ impl App {
                         r.height.min(1),
                     );
                     Draw::cover(&mut self.draws, center);
-                    self.line(f, center, &label, accent().reversed());
+                    self.line(f, center, &label, self.accent().reversed());
                 }
             } else if focused {
                 if let Overlay::Copy(view) = self.overlay {
@@ -1154,7 +1195,10 @@ impl App {
             if hints.width() > available && !host.is_empty() {
                 hints.clear();
             } else {
-                for hint in ["  ? help", "  w switch", "  d detach"] {
+                for hint in ["  ? help", "  w switch", "  d detach", "  m settings"] {
+                    if hint.ends_with("settings") && self.settings.is_none() {
+                        break;
+                    }
                     if hints.width() + hint.len() > available {
                         break;
                     }
@@ -1187,6 +1231,26 @@ impl App {
         f.buffer_mut()
             .set_style(r, self.label_style(Style::default().reversed()));
         self.line(f, r, &text, Style::default().reversed());
+    }
+    /// Clear a box over the panes and draw its border.
+    pub(super) fn panel(&mut self, f: &mut Frame, r: Rect, title: &str) {
+        Draw::cover(&mut self.draws, r);
+        self.hyperlinks
+            .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
+        self.underlines
+            .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
+        // A wide glyph straddling the left edge must not consume the
+        // popup's border cell when the final frame is encoded.
+        if r.x > 0 {
+            for y in r.top()..r.bottom() {
+                let cell = &mut f.buffer_mut()[(r.x - 1, y)];
+                if cell_width(cell.symbol()) > 1 {
+                    cell.reset();
+                }
+            }
+        }
+        f.render_widget(Clear, r);
+        self.border(f, r, title, true);
     }
     fn popup(&mut self, f: &mut Frame) {
         let area = f.area();
@@ -1241,6 +1305,11 @@ impl App {
                         .then_some(("]  Close unfinished paste   !  Continue", Cap::empty()))
                         .into_iter()
                         .chain(
+                            self.settings
+                                .as_ref()
+                                .map(|_| ("m  Settings, machines and appearance", Cap::empty())),
+                        )
+                        .chain(
                             self.updates
                                 .as_ref()
                                 .map(|_| ("U  Update corral", Cap::empty())),
@@ -1253,7 +1322,7 @@ impl App {
                 )
             }
             Overlay::Switch(query, index) => {
-                let mut lines = vec![(query.display(available), accent())];
+                let mut lines = vec![(query.display(available), self.accent())];
                 let items = self.matches(query);
                 let no_matches = items.is_empty();
                 if no_matches {
@@ -1311,7 +1380,7 @@ impl App {
                     lines.push((
                         name,
                         if n == *index && !self.switch_lost {
-                            accent().reversed()
+                            self.accent().reversed()
                         } else {
                             Style::default()
                         },
@@ -1356,9 +1425,9 @@ impl App {
                     (
                         name.display(available),
                         if name.selected {
-                            accent().reversed()
+                            self.accent().reversed()
                         } else {
-                            accent()
+                            self.accent()
                         },
                     ),
                     (
@@ -1383,7 +1452,10 @@ impl App {
             ),
             Overlay::Waiting(..) => (
                 "Creating pane".into(),
-                vec![("Waiting for destination · Esc to cancel".into(), accent())],
+                vec![(
+                    "Waiting for destination · Esc to cancel".into(),
+                    self.accent(),
+                )],
                 0,
             ),
             Overlay::Refused(reason) => (
@@ -1531,7 +1603,7 @@ impl App {
                 || lines.len() <= count);
         if !self.presented {
             title = "Enlarge".into();
-            lines = vec![("Esc back".into(), accent())];
+            lines = vec![("Esc back".into(), self.accent())];
         }
         let height = area.height.min(lines.len().min(18) as u16 + 2);
         let r = Rect::new(
@@ -1540,23 +1612,7 @@ impl App {
             width,
             height,
         );
-        Draw::cover(&mut self.draws, r);
-        self.hyperlinks
-            .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
-        self.underlines
-            .retain(|&(x, y), _| !r.contains(Position::new(x, y)));
-        // A wide glyph straddling the left edge must not consume the
-        // popup's border cell when the final frame is encoded.
-        if r.x > 0 {
-            for y in r.top()..r.bottom() {
-                let cell = &mut f.buffer_mut()[(r.x - 1, y)];
-                if cell_width(cell.symbol()) > 1 {
-                    cell.reset();
-                }
-            }
-        }
-        f.render_widget(Clear, r);
-        self.border(f, r, &title, true);
+        self.panel(f, r, &title);
         let skip = (selected + 1)
             .min(lines.len())
             .saturating_sub((height - 2) as usize);

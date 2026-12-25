@@ -3,7 +3,10 @@
 ## Connecting and restoring focus
 
 Each connection retries independently. SSH uses OpenSSH batch mode to forward
-a Unix socket. The offline view shows a short diagnostic from SSH, including
+a Unix socket. Without a configured socket, each connection first runs a short
+`sh` script on the host. It checks the server's environment variables and usual
+locations, prints the sockets it finds and changes nothing. Corral uses the
+first one that answers. The offline view shows a short diagnostic from SSH, including
 host key and authentication failures. Run `corral --log` to record connections
 and errors in `$XDG_STATE_HOME/corral/corral.log`. The state directory defaults to
 `~/.local/state`.
@@ -25,6 +28,14 @@ own, press **Esc**, click a pane or navigate. Corral consumes that Return
 or Esc. A Return inside a paste or in the same burst as discarded text
 doesn’t count. Without key releases, pause at least 150 ms before Return.
 Only a confirmed program exit also lets you resume after 250 ms of quiet.
+
+## Settings
+
+Corral reads the file again when you open the settings menu and before each
+change, so edits made elsewhere are kept. It refuses a change the next start
+would reject, and leaves read-only files alone. A symlinked `config.toml` stays a
+link. Connections, the log and update checks need a restart, which the menu
+offers. With `--backend`, saved machines wait for a start without it.
 
 ## Layout and closing
 

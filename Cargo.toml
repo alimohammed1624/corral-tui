@@ -37,6 +37,7 @@ toml = "1"
 unicode-properties = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+toml_edit = "0.25"
 
 [dev-dependencies]
 tokio = { version = "1.55", features = ["test-util"] }

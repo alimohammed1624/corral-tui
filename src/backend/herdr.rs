@@ -45,32 +45,48 @@ impl Backend for Herdr {
     }
 }
 
+async fn open(
+    address: Address,
+) -> Result<(
+    hc::Client,
+    hc::Model,
+    hc::Events,
+    Option<corral_rex::Transport>,
+)> {
+    let mut tunnel = None;
+    let mut remote = None;
+    let endpoint = match address {
+        Address::Local => hc::Endpoint::local()?,
+        Address::Socket(p) => hc::Endpoint::Unix(p),
+        Address::Ssh { host, socket } => {
+            let socket = socket.context("Missing remote socket")?;
+            let forward = corral_rex::Transport::ssh(&host, &socket)?;
+            let path = forward.local_path().await?.to_owned();
+            tunnel = Some(forward);
+            remote = Some(socket);
+            hc::Endpoint::Unix(path)
+        }
+    };
+    let (client, model, changes) = tokio::time::timeout(Duration::from_secs(12), async {
+        let client = endpoint.connect().await?;
+        let (model, changes) = client.model().await?;
+        Ok::<_, hc::Error>((client, model, changes))
+    })
+    .await
+    .context("Core stopped responding")?
+    .map_err(|e| match (&remote, &endpoint) {
+        (Some(socket), _) => server::connect_error(e.into(), socket.as_ref()),
+        (_, hc::Endpoint::Unix(path)) => server::connect_error(e.into(), path),
+        _ => e.into(),
+    })?;
+    Ok((client, model, changes, tunnel))
+}
+
 #[async_trait]
 impl Driver for Herdr {
     async fn connect(&self, colors: server::Colors) -> Result<Box<dyn Live>> {
-        let mut tunnel = None;
-        let endpoint = match &self.address {
-            Address::Local => hc::Endpoint::local()?,
-            Address::Socket(p) => hc::Endpoint::Unix(p.clone()),
-            Address::Ssh { host, socket } => {
-                let forward = corral_rex::Transport::ssh(host, socket)?;
-                let path = forward.local_path().await?.to_owned();
-                tunnel = Some(forward);
-                hc::Endpoint::Unix(path)
-            }
-        };
-        let (client, model, changes) = tokio::time::timeout(Duration::from_secs(12), async {
-            let client = endpoint.connect().await?;
-            let (model, changes) = client.model().await?;
-            Ok::<_, hc::Error>((client, model, changes))
-        })
-        .await
-        .context("Core stopped responding")?
-        .map_err(|e| match (&self.address, &endpoint) {
-            (Address::Ssh { socket, .. }, _) => server::connect_error(e.into(), socket.as_ref()),
-            (_, hc::Endpoint::Unix(path)) => server::connect_error(e.into(), path),
-            _ => e.into(),
-        })?;
+        let (client, model, changes, tunnel) =
+            super::remote::connect(&self.address, crate::config::Kind::Herdr, open).await?;
         Ok(Box::new(Core {
             colors,
             name: self.name.clone(),
