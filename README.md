@@ -43,7 +43,7 @@ to a running test on another.
 - **Leave a job running.** Detach and come back later. The servers keep your terminals alive.
 - **Agent activity.** See which agents are working, blocked or done without opening each pane.
 - **Inline images.** Preview a plot or screenshot beside your code with kitty graphics.
-- **Local or over SSH.** Connect to a Unix socket directly or forward it with OpenSSH.
+- **Local or over SSH.** Add machines from the settings menu. Corral finds the remote server's socket for you.
 - **One binary.** Update a release build from inside Corral with **Ctrl-b U**.
 
 ## Install
@@ -133,7 +133,13 @@ To try it without either server, run `corral --demo` for disposable Bash shells.
 
 1. Press **Ctrl-b**, release it, then press **w** to open Switch.
 2. Type a name, a directory, `tab 2` or `pane 3`. Choose with ↑/↓ or Ctrl-N/P and press Enter.
-3. Press **Ctrl-b d** to detach. Run `corral` again to return to your last pane.
+3. Press **Ctrl-b m** to add another machine or change the sidebar, accent color and prefix key.
+4. Press **Ctrl-b d** to detach. Run `corral` again to return to your last pane.
+
+<p align="center">
+  <img src="docs/screenshots/settings.gif" width="100%" alt="Adding a remote machine called studio from the SSH config, testing it, restarting to connect, opening its render session, then changing the accent color and hiding the sidebar">
+  <br><sub>Add a machine over SSH, open its session, then change the accent color and hide the sidebar.</sub>
+</p>
 
 If that pane is gone, Corral follows your connection order, preferring servers
 with sessions and using the active pane when the server reports one.
@@ -194,6 +200,7 @@ the program. **Ctrl-b ?** shows the commands available in the current pane.
 | `v` · `-` | Split into columns · split into rows |
 | Arrows · `z` | Focus a neighboring pane · toggle zoom |
 | `n` · `p` · `1`–`9` | Next, previous or numbered tab |
+| `m` | Settings, machines and appearance |
 | `[` · `d` | Enter copy mode · detach |
 
 <details>
@@ -203,7 +210,8 @@ the program. **Ctrl-b ?** shows the commands available in the current pane.
 | --- | --- |
 | `?` or F1 | Help. Scroll with ↑/↓, `k`/`j` or Page Up/Down. Space pages down. Close with Esc, Enter, `?` or `q`. |
 | `w`, `s` or `f` | Switch. Tab or Ctrl-N moves down, Ctrl-P moves up. Shift-←/→ pans a long result. |
-| `b` · `z` | Toggle sidebar · toggle zoom |
+| `m` | Settings. Move with ↑/↓, change with Enter or ←/→, close with Esc. |
+| `b` · `z` | Show or hide the sidebar, also for later runs · toggle zoom |
 | `C` · `c` | Create a session · create a tab, or a session if none is selected |
 | `v`, `%` or `\|` · `-` or `"` | Split into columns · split into rows |
 | `n` · `p` · `1`–`9` | Next, previous or numbered tab |
@@ -245,35 +253,51 @@ mouse-aware programs, use Shift-drag if your terminal passes it through.
 
 ## Configuration and SSH
 
-`--backend` replaces the connection list. Give each connection a unique name.
-Each accepts one `--socket` and one `--ssh` override. Local sockets accept `~/`.
-Corral also respects `HC_SOCKET` and `REX_SERVER`.
+Press **Ctrl-b m**, or click **≡ Settings** above the sidebar.
+
+**Add a remote machine**, as shown in the [video above](#first-steps). Choose **Add a machine**, pick a host from your SSH
+config or type one, then **Test connection** and **Save**. Press `r` to restart
+Corral and connect. Server terminals keep running and you return to your last pane.
+
+The host needs a running Rex or herdr-core server and an SSH login that works
+without a prompt. Set the port and identity in your SSH config. Leave **Socket**
+empty to let Corral find it on each connection. This runs a short script over
+SSH that only looks for the socket.
+
+**Change the look.** Show or hide the sidebar, set its width and choose an accent
+color. These and the prefix key apply at once.
+
+Corral saves to `config.toml`, keeping your comments. Command-line options apply
+to a single run. `--backend` replaces the connection list. Give each connection a
+unique name. Each accepts one `--socket` and one `--ssh` override. Local sockets
+accept `~/`. Corral also respects `HC_SOCKET` and `REX_SERVER`.
 
 ```sh
 corral --backend rex
 corral --backend home=herdr-core,lab=herdr-core --socket lab=/tmp/lab.sock
-corral --backend work=rex --ssh work=devbox --socket work=/run/user/1000/rex/server.sock
+corral --backend work=rex --ssh work=devbox
 ```
 
-For SSH, use an absolute remote socket path and a trusted OpenSSH host or alias
-that supports noninteractive login. Set the port and identity in your SSH config.
-
 <details>
-<summary><strong>Save defaults in config.toml</strong></summary>
+<summary><strong>Edit config.toml by hand</strong></summary>
 
 Use `$XDG_CONFIG_HOME/corral/config.toml`, usually `~/.config/corral/config.toml`.
 Names in `[sockets]` and `[ssh]` must match configured connections.
 
 ```toml
 prefix = "ctrl-b"
+sidebar = true
 sidebar_width = 24
+accent = "cyan"  # blue, green, magenta, yellow, red or plain
+update_check = true
+log = false
 backends = ["herdr-core", "rex", "work=rex"]
-
-[sockets]
-work = "/run/user/1000/rex/server.sock"
 
 [ssh]
 work = "devbox"
+
+[sockets]  # Optional. A remote socket must be an absolute path.
+work = "/run/user/1000/rex/server.sock"
 ```
 
 </details>

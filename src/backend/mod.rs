@@ -36,8 +36,11 @@ pub const INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub mod demo;
 pub mod herdr;
 mod inbox;
+mod remote;
 pub mod rex;
 mod server;
+#[path = "../../crates/ssh_stderr.rs"]
+mod ssh_stderr;
 pub use server::Address;
 
 pub use crate::terminal::Palette;
@@ -513,4 +516,39 @@ pub trait Backend: Send + 'static {
         requests: Receiver<Request>,
         events: Sender<Event>,
     ) -> anyhow::Result<()>;
+}
+
+pub fn adapter(connection: crate::config::Connection) -> Box<dyn Backend> {
+    use crate::config::{Connection, Kind};
+    let Connection {
+        name,
+        kind,
+        address,
+    } = connection;
+    match kind {
+        Kind::Herdr => Box::new(herdr::Herdr { name, address }),
+        Kind::Rex => Box::new(rex::Rex { name, address }),
+    }
+}
+
+/// Connect once and disconnect, without opening or resizing any terminal.
+pub async fn check(connection: crate::config::Connection) -> anyhow::Result<()> {
+    use crate::config::{Connection, Kind};
+    use server::Driver;
+    let Connection {
+        name,
+        kind,
+        address,
+    } = connection;
+    let colors = server::Colors::new(None);
+    let limit = std::time::Duration::from_secs(60);
+    tokio::time::timeout(limit, async {
+        match kind {
+            Kind::Herdr => herdr::Herdr { name, address }.connect(colors).await,
+            Kind::Rex => rex::Rex { name, address }.connect(colors).await,
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out"))??;
+    Ok(())
 }

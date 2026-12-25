@@ -6,6 +6,8 @@ use editor::Editor;
 mod position;
 mod routing;
 use routing::{Destination, Routing, Stroke};
+mod settings;
+pub use settings::Setup;
 mod update;
 mod view;
 use crate::{
@@ -183,6 +185,7 @@ impl SwitchItem {
 
 enum Overlay {
     Update,
+    Settings,
     None,
     Help(usize),
     Switch(Editor, usize),
@@ -303,6 +306,9 @@ pub struct App {
     tab_history: HashMap<Id, Id>,
     body: Rect,
     updates: Option<update::Updates>,
+    settings: Option<settings::Settings>,
+    settings_button: Rect,
+    accent: crate::config::Accent,
     pub restart: Option<std::path::PathBuf>,
     overlay: Overlay,
     presented: bool,
@@ -421,6 +427,9 @@ impl App {
             tab_history: HashMap::new(),
             body: Rect::new(0, 0, 80, 24),
             updates: None,
+            settings: None,
+            settings_button: Rect::default(),
+            accent: Default::default(),
             restart: None,
             overlay: Overlay::None,
             presented: false,
@@ -787,7 +796,10 @@ impl App {
                     self.servers[i].next_closing_sessions.clear();
                     self.servers[i].next_exits.clear();
                     if self.active == i
-                        && !matches!(self.overlay, Overlay::Switch(..) | Overlay::Update)
+                        && !matches!(
+                            self.overlay,
+                            Overlay::Switch(..) | Overlay::Update | Overlay::Settings
+                        )
                     {
                         self.cancel_overlay("Backend disconnected");
                     }
@@ -1548,6 +1560,7 @@ impl App {
             key.code,
             K::Char(
                 '?' | 'U'
+                    | 'm'
                     | 'w'
                     | 's'
                     | 'f'
@@ -1610,6 +1623,7 @@ impl App {
             K::Char(']' | '!') if self.uncertain_paste() => {
                 self.resolve_paste(key.code == K::Char(']'))
             }
+            K::Char('m') if self.settings.is_some() => self.open_settings(),
             K::Char('U') if self.updates.is_some() => self.overlay = Overlay::Update,
             K::Char('?') | K::F(1) => self.overlay = Overlay::Help(0),
             K::Char('w' | 's' | 'f') => {
@@ -1621,7 +1635,7 @@ impl App {
                 self.switch_lost = false;
                 self.overlay = Overlay::Switch(Editor::default(), index);
             }
-            K::Char('b') => self.hide_sidebar = !self.hide_sidebar,
+            K::Char('b') => self.toggle_sidebar(),
             k if Self::navigation(k) => {
                 self.route.discard_line = false;
                 self.focus_guard = None;
@@ -2052,6 +2066,10 @@ impl App {
             }
             return;
         }
+        if matches!(self.overlay, Overlay::Settings) {
+            self.settings_mouse(event);
+            return;
+        }
         if matches!(event.kind, M::Drag(_) | M::Up(_)) && self.drag.is_none() {
             return; // A consumed press must never leak a stray release.
         }
@@ -2095,6 +2113,10 @@ impl App {
             self.cancel_drag("new press");
         }
         if matches!(event.kind, M::Down(MouseButton::Left)) {
+            if self.settings_button.contains(pos) {
+                self.command(KeyEvent::new(K::Char('m'), Mod::NONE));
+                return;
+            }
             if let Some((_, i, id)) = self.links.iter().find(|(r, _, _)| r.contains(pos)) {
                 self.select(*i, id.clone());
                 return;
@@ -2243,6 +2265,7 @@ impl App {
         match self.overlay {
             Overlay::Confirm(_) => code == K::Char('y'),
             Overlay::Rename(..) | Overlay::Switch(..) => code == K::Enter,
+            Overlay::Settings => matches!(code, K::Enter | K::Char(' ' | 'r')),
             Overlay::Update => matches!(code, K::Char('s' | 'l' | 'u' | 'r')),
             Overlay::Copy(..) => matches!(code, K::Enter | K::Char('y')),
             _ => false,
@@ -2325,6 +2348,8 @@ impl App {
                     && let Some(field) = &mut self.search.field
                 {
                     field.insert(&text);
+                } else if matches!(self.overlay, Overlay::Settings) {
+                    self.settings_paste(&text);
                 } else if let Overlay::Switch(s, _)
                 | Overlay::Rename(_, s, _)
                 | Overlay::PendingRename(_, _, s) = &mut self.overlay
@@ -2350,6 +2375,9 @@ impl App {
         }
     }
     fn edit_overlay(&mut self, key: &input::Key) {
+        if matches!(self.overlay, Overlay::Settings) {
+            return self.settings_key(key);
+        }
         let action = match &mut self.overlay {
             Overlay::Rename(_, field, _) | Overlay::PendingRename(_, _, field) => {
                 field.key(key, false)
@@ -2404,7 +2432,11 @@ impl App {
         if key.kind == KeyEventKind::Repeat && self.overlay_keys.contains(&key.number) {
             if matches!(
                 self.overlay,
-                Overlay::Help(_) | Overlay::Copy(..) | Overlay::Rename(..) | Overlay::Switch(..)
+                Overlay::Help(_)
+                    | Overlay::Copy(..)
+                    | Overlay::Rename(..)
+                    | Overlay::Switch(..)
+                    | Overlay::Settings
             ) {
                 self.edit_overlay(&key);
             }
@@ -2468,7 +2500,9 @@ impl App {
             if !self.presented
                 && match self.overlay {
                     Overlay::Confirm(_) => shortcut.code == K::Char('y'),
-                    Overlay::Rename(..) | Overlay::Switch(..) => shortcut.code == K::Enter,
+                    Overlay::Rename(..) | Overlay::Switch(..) | Overlay::Settings => {
+                        shortcut.code == K::Enter
+                    }
                     Overlay::Copy(..) => matches!(shortcut.code, K::Enter | K::Char('y')),
                     _ => false,
                 }

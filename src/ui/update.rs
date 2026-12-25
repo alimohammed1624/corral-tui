@@ -215,7 +215,7 @@ impl App {
     pub(super) fn update_box(&self) -> (String, Vec<(String, Style)>, usize) {
         let state = self.updates.as_ref().unwrap();
         let normal = Style::default();
-        let action = normal.cyan().bold();
+        let action = self.accent();
         let mut lines = Vec::new();
         if state.unreachable && matches!(state.phase, Phase::Idle) {
             lines.push((

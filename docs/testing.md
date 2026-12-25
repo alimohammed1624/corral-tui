@@ -22,8 +22,11 @@ python3 tests/e2e/corral_layout.py --out /tmp/corral-layout
 python3 tests/e2e/corral_screen.py --out /tmp/corral-resize
 python3 tests/e2e/corral_screen.py --extended --out /tmp/corral-vt
 python3 tests/e2e/corral_routing.py --out /tmp/corral-routing
+python3 tests/e2e/corral_settings.py --out /tmp/corral-settings
 ```
 
+- `corral_settings.py` adds, tests and removes SSH machines and changes the
+  appearance through the settings menu. It needs tmux and `sshd`, not kitty.
 - `corral_servers.py` checks real sessions, input, graphics, layout edits,
   reconnect and detach. `--regressions` adds size ownership, close races,
   input ordering, agent exit, inherited directories, focus and stream loss.

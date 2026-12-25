@@ -68,7 +68,7 @@ fn reason(bytes: &[u8]) -> String {
         .trim_matches('@')
         .trim()
         .chars()
-        .take(240)
+        .take(1024)
         .collect()
 }
 
@@ -83,6 +83,6 @@ mod tests {
             reason(b"\x1bPermission denied\x07\r\n"),
             "Permission denied"
         );
-        assert_eq!(reason(&[b'A'; 10000]).len(), 240);
+        assert_eq!(reason(&[b'A'; 10000]).len(), 1024);
     }
 }

@@ -730,7 +730,7 @@ def recovery(s):
 
 
 @contextmanager
-def sshd(s, ms):
+def sshd(s, ms, *, sessions=False, rex=None):
     daemon = shutil.which("sshd")
     d = s.root
     for name in ("host", "client"):
@@ -739,7 +739,12 @@ def sshd(s, ms):
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     # StrictModes rejects the world-writable /tmp ancestor. All keys live
-    # in a unique mode-0700 directory. The server allows no shell sessions.
+    # in a unique mode-0700 directory. The server allows no shell sessions
+    # unless a test looks up sockets, and then names only the private ones.
+    names = {**dict(v.split("=", 1) for v in s.env[2:] if v.startswith(("HOME=", "XDG_", "REX_R"))),
+             "REX_SERVER": rex or s.uri, "HC_SOCKET": s.core}
+    limit = ("SetEnv " + " ".join(f'"{k}={v}"' for k, v in names.items()) if sessions
+             else "MaxSessions 0")
     (d / "sshd_config").write_text(f"""Port {port}
 ListenAddress 127.0.0.1
 HostKey {d}/host
@@ -751,7 +756,7 @@ KbdInteractiveAuthentication no
 StrictModes no
 UsePAM no
 AllowStreamLocalForwarding yes
-MaxSessions 0
+{limit}
 """)
     (d / "known_hosts").write_text(f"[127.0.0.1]:{port} " + (d / "host.pub").read_text())
     (d / "ssh_config").write_text(f"""Host loop

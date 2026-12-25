@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+**Settings and machines**
+
+- Ctrl-b m or a click on Settings opens a menu to add, test, edit and remove
+  machines. It lists the hosts in your SSH config.
+- Corral finds the server's socket on an SSH host, including Rex on macOS.
+  `--ssh` and `[ssh]` no longer need a matching socket.
+- Hide the sidebar for good, set its width, and choose an accent color and
+  prefix key. Changes apply at once and keep comments in `config.toml`.
+
 ## [0.1.3]
 
 **Input and focus**

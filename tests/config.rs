@@ -100,7 +100,9 @@ fn invalid_options_are_never_silently_defaulted() {
         "[ssh]\nrex=true",
         "[ssh]\nrex=''",
         "[ssh]\nrex='-unsafe'",
-        "[ssh]\nrex='missing-socket'",
+        "[ssh]\nrex='host'\n[sockets]\nrex='/has:colon'",
+        "sidebar='yes'",
+        "accent='teal'",
         "[ssh]\nrex='host'\n[sockets]\nrex='~/local'",
     ] {
         let message = check(config, &[]);
@@ -109,6 +111,11 @@ fn invalid_options_are_never_silently_defaulted() {
             "{config}: {message}"
         );
     }
+    let message = check(
+        "sidebar=false\naccent='plain'\n[ssh]\nrex='found-automatically'",
+        &[],
+    );
+    assert!(message.contains("interactive terminal"), "{message}");
     let message = check(
         "sidebar_width=0\nlog=false\nupdate_check=false\nprefix='C-a'",
         &[],

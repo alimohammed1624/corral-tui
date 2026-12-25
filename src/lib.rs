@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod config;
 pub mod graphics;
 pub mod input;
 pub mod layout;
