@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- The sidebar, Switch and settings name the server on each machine, such as
+  **rex · mba** and **herdr · mba**.
+- Adding a second server on the same machine suggests a name such as `mba-herdr`.
+
 ## [0.1.4]
 
 **Settings and machines**

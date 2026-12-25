@@ -25,7 +25,7 @@ impl Backend for Herdr {
     fn host(&self) -> Host {
         Host {
             id: self.name.clone(),
-            title: self.name.clone(),
+            title: crate::config::Kind::Herdr.title(&self.name),
             capabilities: Capabilities::all(),
         }
     }

@@ -21,7 +21,7 @@ impl Backend for Rex {
     fn host(&self) -> Host {
         Host {
             id: self.name.clone(),
-            title: self.name.clone(),
+            title: crate::config::Kind::Rex.title(&self.name),
             capabilities: Capabilities::all(),
         }
     }

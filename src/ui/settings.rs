@@ -222,6 +222,11 @@ impl Form {
         if free(&base) {
             return base;
         }
+        // Usually the other server on the same machine.
+        let named = format!("{base}-{}", self.kind.short());
+        if self.remote && free(&named) {
+            return named;
+        }
         (2..)
             .map(|n| format!("{base}-{n}"))
             .find(|name| free(name))
@@ -524,7 +529,7 @@ impl App {
                     let text = "This run uses --ssh or --socket for some machines";
                     rows.extend(wrapped(text, width, Style::default().yellow()));
                 }
-                let machine_row = |name: &str, host: Option<&str>| {
+                let machine_row = |name: &str, kind: Kind, host: Option<&str>| {
                     let (mut status, style) = self.machine_status(menu, name);
                     if width < 20 {
                         status = status.replace("after restart", "restart");
@@ -536,21 +541,22 @@ impl App {
                     };
                     // The status matters more than the place in a narrow window.
                     let place = host.map_or("this computer".into(), |h| format!("ssh {h}"));
-                    let (first, second) = if width < 50 {
-                        (width.saturating_sub(13).clamp(5, 14), 0)
-                    } else {
-                        (16, 20)
+                    let server = kind.name();
+                    let columns = match width {
+                        0..40 => vec![(name, width.saturating_sub(13).clamp(5, 14))],
+                        40..60 => vec![(name, 14), (server, 12)],
+                        _ => vec![(name, 16), (server, 12), (&*place, 14)],
                     };
-                    let mut text = column(name, first);
-                    if second > 0 {
-                        text += &column(&place, second);
+                    let mut text = String::new();
+                    let mut short = columns.len() < 3;
+                    for (value, size) in columns {
+                        text += &column(value, size);
+                        short |= value.width() >= size;
                     }
                     text += &status;
-                    let short = name.width() >= first
-                        || second > 0 && place.width() >= second
-                        || text.width() > width;
+                    short |= text.width() > width;
                     Row {
-                        full: short.then(|| format!("{name} · {place} · {status}")),
+                        full: short.then(|| format!("{name} · {server} · {place} · {status}")),
                         ..note(text, style)
                     }
                 };
@@ -560,7 +566,7 @@ impl App {
                     let host = cli.map(|(_, host)| host).or(machine.host.as_ref());
                     rows.push(Row {
                         action: Some(Action::Machine(machine.name.clone())),
-                        ..machine_row(&machine.name, host.map(String::as_str))
+                        ..machine_row(&machine.name, machine.kind, host.map(String::as_str))
                     });
                 }
                 // Only on the command line, so there is nothing to edit here.
@@ -572,7 +578,7 @@ impl App {
                         };
                         rows.push(Row {
                             action: Some(Action::Extra(connection.name.clone())),
-                            ..machine_row(&connection.name, host)
+                            ..machine_row(&connection.name, connection.kind, host)
                         });
                     }
                 }
@@ -1552,7 +1558,7 @@ mod tests {
         rig.choose("Save");
         rig.choose("+ Add a machine");
         let screen = rig.choose("ssh mba");
-        assert!(screen.contains("mba-2 (automatic)"), "{screen}");
+        assert!(screen.contains("mba-rex (automatic)"), "{screen}");
         rig.keys(&[K::Esc]);
         assert_eq!(
             rig.saved().backends,

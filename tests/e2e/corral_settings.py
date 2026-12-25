@@ -148,7 +148,7 @@ def main():
             assert saved()["ssh"] == {"loop": "loop"}, saved()
             t.shot("saved")
             t.key("r")
-            t.wait("● loop")
+            t.wait("● rex · loop")
             t.wait("● rex")
             t.shot("connected")
             print("added, tested and connected a remote Rex without naming its socket")
@@ -163,7 +163,7 @@ def main():
             t.choose("Save")
             t.wait("Restart Corral to apply")
             t.key("r")
-            t.wait("● loop-2")
+            t.wait("● herdr · loop")
             print("found a remote herdr-core on the same host")
 
             # A host that fails explains why, and can still be removed.
@@ -175,7 +175,7 @@ def main():
             t.wait("cannot answer SSH prompts")
             t.shot("failed")
             t.key("Escape")
-            for name in ("loop-2", "loop"):
+            for name in ("loop-herdr", "loop"):
                 t.choose(name + " ")
                 t.wait("Edit machine")
                 t.choose("Remove this machine")
@@ -184,7 +184,7 @@ def main():
                 t.wait("Settings ·")
             assert saved()["backends"] == ["herdr-core", "rex"], saved()
             t.key("r")
-            t.wait("● loop", absent=True)
+            t.wait("● rex · loop", absent=True)
             t.wait("● rex")
             print("explained a failing host and removed both machines")
 
@@ -226,7 +226,7 @@ def main():
             until(lambda: "98765" not in tree(), "test stopped on leaving the form")
             wrapper.write_text(real)
             t.key("r")
-            t.wait("● loop")
+            t.wait("● rex · loop")
             assert "defunct" not in tree(), tree()
             t.menu()
             t.choose("loop ")
@@ -236,7 +236,7 @@ def main():
             # An upgrade can remove the file under a running program.
             binary.rename(s.root / "moved")
             t.key("r")
-            t.wait("● loop", absent=True)
+            t.wait("● rex · loop", absent=True)
             t.wait("● rex")
             # Or still be writing the new one.
             t.menu()
@@ -249,14 +249,14 @@ def main():
             shutil.copy2(s.root / "moved", binary)
             with binary.open("r+b"):
                 t.key("r")
-                t.wait("● loop")
+                t.wait("● rex · loop")
             t.menu()
             t.choose("loop ")
             t.choose("Remove this machine")
             t.choose("Yes, remove")
             t.wait("Restart Corral to apply")
             t.key("r")
-            t.wait("● loop", absent=True)
+            t.wait("● rex · loop", absent=True)
             print("left no SSH client behind and restarted without its file")
 
             # Appearance changes show at once and survive a new start.

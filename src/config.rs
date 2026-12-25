@@ -64,6 +64,26 @@ impl Kind {
             Self::Herdr => "herdr-core",
         }
     }
+    /// Short enough for the sidebar, next to a machine name.
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Rex => "rex",
+            Self::Herdr => "herdr",
+        }
+    }
+    /// How a connection is shown: the server first, then the machine it is on.
+    /// The name can already say which server it is, as in mba-herdr.
+    pub fn title(self, name: &str) -> String {
+        if name == self.name() || name == self.short() {
+            return name.into();
+        }
+        let machine = [self.name(), self.short()]
+            .iter()
+            .find_map(|kind| name.strip_suffix(kind)?.strip_suffix('-'))
+            .filter(|rest| !rest.is_empty())
+            .unwrap_or(name);
+        format!("{} · {machine}", self.short())
+    }
     fn parse(name: &str) -> Option<Self> {
         [Self::Rex, Self::Herdr]
             .into_iter()
@@ -1126,6 +1146,21 @@ mod tests {
         fs::set_permissions(&real, fs::Permissions::from_mode(0o400)).unwrap();
         if fs::File::options().write(true).open(&real).is_err() {
             assert!(apply(&link, Edit::Set("log", false.into())).is_err());
+        }
+    }
+
+    #[test]
+    fn titles_name_the_server_and_the_machine() {
+        for (kind, name, title) in [
+            (Kind::Rex, "rex", "rex"),
+            (Kind::Herdr, "herdr-core", "herdr-core"),
+            (Kind::Rex, "mba", "rex · mba"),
+            (Kind::Herdr, "mba-herdr", "herdr · mba"),
+            (Kind::Herdr, "mba-herdr-core", "herdr · mba"),
+            (Kind::Rex, "mba-herdr", "rex · mba-herdr"),
+            (Kind::Rex, "-rex", "rex · -rex"),
+        ] {
+            assert_eq!(kind.title(name), title);
         }
     }
 
