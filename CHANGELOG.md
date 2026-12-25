@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.5]
 
 - The sidebar, Switch and settings name the server on each machine, such as
   **rex · mba** and **herdr · mba**.
